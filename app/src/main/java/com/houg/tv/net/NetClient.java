@@ -1811,6 +1811,7 @@ public final class NetClient {
                 if (v5Body != null) {
                     // 配置里可以同时声明多条播放路由（v5_playback / v5_playback_*），
                     // 依次尝试：官方换路径时只改 endpoints.json，不用重新发版。
+                    boolean spoofTried = false;
                     for (String v5Url : EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl())) {
                         JSONObject json = null;
                         try {
@@ -1826,6 +1827,26 @@ public final class NetClient {
                         if (json == null) {
                             emptyBodyCount++;
                             lastError = new Exception("播放接口空响应");
+                            // 自愈通道（2026-12-02）：真机档案被打回 200 空 body 时，
+                            // 换标准手机档案再打一次同一路由。台架对拍实测这一步能
+                            // 把「全空」变回 26KB body，代价仅一次请求。
+                            if (!spoofTried) {
+                                spoofTried = true;
+                                try {
+                                    JSONObject sp = playbackPostV5(v5Url, v5Body, true);
+                                    if (sp != null) {
+                                        JSONObject spModel = extractVideoModel(sp, vid);
+                                        if (spModel != null) {
+                                            AppLog.INSTANCE.d(TAG, "取流成功(v5/换档案自愈) 路由="
+                                                    + v5Url + " 空body=" + emptyBodyCount + " vid=" + vid);
+                                            DeviceRegister.maybeRefillBackupsAsync(client);
+                                            return spModel;
+                                        }
+                                    }
+                                } catch (Exception ignoreSpoof) {
+                                    AppLog.INSTANCE.d(TAG, "换档案自愈失败 " + ignoreSpoof.getMessage());
+                                }
+                            }
                             continue;
                         }
                         JSONObject model = extractVideoModel(json, vid);
@@ -2237,6 +2258,16 @@ public final class NetClient {
     }
 
     private JSONObject playbackPostV5(String url, byte[] gzipPayload) throws Exception {
+        return playbackPostV5(url, gzipPayload, false);
+    }
+
+    /**
+     * @param spoof true = 用「标准安卓手机档案」覆盖本机型号/系统/分辨率（自愈通道）。
+     *              2026-12-02 台架实测：同一次对拍里本机真机档案拿到 200 空 body，
+     *              换成 Redmi 档案同一 vid 立刻回 26KB —— 空 body 有相当一部分是
+     *              服务端按「设备档案可疑」抽风，换档案能救回来。
+     */
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, boolean spoof) throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
@@ -2271,6 +2302,17 @@ public final class NetClient {
             profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
             profile.put("dpi", String.valueOf(dm.densityDpi));
         } catch (Throwable ignore) {
+        }
+        if (spoof) {
+            // 自愈档案：与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
+            profile.put("device_type", "25053RT47C");
+            profile.put("device_brand", "Redmi");
+            profile.put("os_version", "16");
+            profile.put("os_api", "36");
+            profile.put("host_abi", "arm64-v8a");
+            profile.put("resolution", "1280*2772");
+            profile.put("dpi", "520");
+            profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
         }
 
         String finalUrl = url;

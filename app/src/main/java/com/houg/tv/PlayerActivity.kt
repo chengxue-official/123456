@@ -297,8 +297,8 @@ class PlayerActivity : AppCompatActivity() {
     }
     private lateinit var progress: View
     /** 加载指示器外层（含文案）：电视 ROM 上 ProgressBar 的动画常不跑，只看得到一个白块 */
-    private lateinit var progressBox: View
-    private lateinit var progressText: android.widget.TextView
+    private var progressBox: View? = null
+    private var progressText: android.widget.TextView? = null
     private var spinAnimator: android.animation.ObjectAnimator? = null
     private lateinit var errorPanel: View
     private lateinit var errorText: TextView
@@ -3512,7 +3512,7 @@ class PlayerActivity : AppCompatActivity() {
     /** loading 是否仍在等待显示（hideLoading 后置 false，防止延迟任务补弹） */
     private var loadingPending = false
     private val showLoadingRunnable = Runnable {
-        if (loadingPending) { progressBox.visibility = View.VISIBLE; startSpinIfNeeded() }
+        if (loadingPending) { progressBox?.visibility = View.VISIBLE; startSpinIfNeeded() }
     }
     private val hideLoadingRunnable = Runnable { hideLoading() }
 
@@ -3539,7 +3539,7 @@ class PlayerActivity : AppCompatActivity() {
         loadingPending = false
         handler.removeCallbacks(showLoadingRunnable)
         handler.removeCallbacks(hideLoadingRunnable)
-        progressBox.visibility = View.GONE
+        progressBox?.visibility = View.GONE
     }
 
     /* ==================== 进度刷新（500ms） ==================== */
