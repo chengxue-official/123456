@@ -1779,6 +1779,11 @@ public final class NetClient {
         // BUG-105：非「200 空 body」的网络异常（连接超时 / DNS 失败 / 5xx）单独计数。
         // 这类失败说明身份本身没问题，换身份救不了，只会白烧一次注册。
         int networkErrorCount = 0;
+        // 2026-12-02：业务码失败（如 100001）是「这条路由不吃这个请求体」，不是身份被判废。
+        // 之前把它计入 networkErrorCount，导致第 2/3 轮的换身份自愈被短路——线上电视盒子
+        // 用户因此卡死在旧身份上（日志：video_model 全空 + multi_* 全 100001 → 0 成功，
+        // 而同一台机 pm clear 换新身份后立刻 26KB 出画面）。
+        int bizErrorCount = 0;
         int attemptCount = Math.min(APP_HOST_ATTEMPTS, HostPool.size());
         int start = HostPool.currentIndex();
         // 取流策略（2026-11-11 对齐 HGTV 1.3.6.2 的「主身份 + 备用身份」模型）：
@@ -1818,10 +1823,15 @@ public final class NetClient {
                             json = playbackPostV5(v5Url, v5Body);
                         } catch (Exception e) {
                             lastError = e;
-                            networkErrorCount++;
-                            reportHostFailure(v5Url, e);
-                            AppLog.INSTANCE.d(TAG, "v5 路由失败 " + v5Url + ": "
-                                    + (e.getMessage() == null ? "" : e.getMessage()));
+                            String emsg = e.getMessage() == null ? "" : e.getMessage();
+                            if (emsg.startsWith("v5 播放接口业务码")) {
+                                // 业务码错误 = 该路由不接受这个请求体，与身份无关
+                                bizErrorCount++;
+                            } else {
+                                networkErrorCount++;
+                                reportHostFailure(v5Url, e);
+                            }
+                            AppLog.INSTANCE.d(TAG, "v5 路由失败 " + v5Url + ": " + emsg);
                             continue;
                         }
                         if (json == null) {
