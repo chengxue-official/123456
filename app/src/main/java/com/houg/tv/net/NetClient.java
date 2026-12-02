@@ -1957,6 +1957,14 @@ public final class NetClient {
                 networkErrorCount++; // BUG-105：网络级失败，不是「全空 body」指纹
             }
         }
+        // 救援矩阵（2026-12-02 线上第二批失败样本）：小米/海信/TCL 等电视盒子在
+        // /novel/player/video_model/v1/ 上恒定 200 空 body（origin=200，上游回空），
+        // 换身份、换域名、换机型档案都救不回来，但服务端对「官方 App 的请求体」
+        // 单独放行。这里按 body × 档案 × 域名 逐条试，命中即返回并把命中组合写日志。
+        if (System.currentTimeMillis() < deadline) {
+            JSONObject rescued = rescueMatrix(vid, deadline);
+            if (rescued != null) return rescued;
+        }
         } finally {
             MODEL_FETCH_LOCK.release();
         }
@@ -2257,17 +2265,76 @@ public final class NetClient {
         return body.toString().getBytes(UTF8);
     }
 
+    /** 官方 App 取流域名（2026-11-27 抓包样本）。 */
+    private static final String OFFICIAL_PLAYBACK_URL =
+            "https://reading.snssdk.com/novel/player/video_model/v1/";
+
+    /**
+     * 救援矩阵：body（我方 / 官方） × 档案（真机 / 手机 / 官方平板） × 域名（配置 / 官方）。
+     * 只在上面的正常链路全失败后调用；命中即返回，并把命中组合写进日志，
+     * 便于后续直接把该组合固化成主链路。
+     */
+    private JSONObject rescueMatrix(String vid, long deadline) {
+        byte[] official = null;
+        byte[] ours = null;
+        try {
+            official = gzip(officialBody(vid));
+        } catch (Exception ignore) {
+        }
+        try {
+            ours = gzip(buildV5Body(vid));
+        } catch (Exception ignore) {
+        }
+        String[] urls = {v5PlayerUrl(), OFFICIAL_PLAYBACK_URL};
+        int idx = 0;
+        for (int bi = 0; bi < 2; bi++) {
+            byte[] body = bi == 0 ? official : ours;
+            if (body == null) continue;
+            for (int flavor = 0; flavor <= 2; flavor++) {
+                for (String u : urls) {
+                    if (System.currentTimeMillis() >= deadline) {
+                        AppLog.INSTANCE.d(TAG, "救援矩阵超预算，中止于组合#" + idx);
+                        return null;
+                    }
+                    idx++;
+                    String combo = "#" + idx + " body=" + (bi == 0 ? "official" : "ours")
+                            + " 档案=" + flavor + " 域名=" + (OFFICIAL_PLAYBACK_URL.equals(u) ? "reading" : "config");
+                    try {
+                        JSONObject j = playbackPostV5(u, body, flavor);
+                        if (j == null) {
+                            AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> EMPTY");
+                            continue;
+                        }
+                        JSONObject m = extractVideoModel(j, vid);
+                        if (m != null) {
+                            AppLog.INSTANCE.d(TAG, "取流成功(救援矩阵) " + combo + " vid=" + vid);
+                            DeviceRegister.maybeRefillBackupsAsync(client);
+                            return m;
+                        }
+                        AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> NO_MODEL");
+                    } catch (Exception e) {
+                        AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> ERR " + e.getMessage());
+                    }
+                    sleepQuiet(120L);
+                }
+            }
+        }
+        return null;
+    }
+
     private JSONObject playbackPostV5(String url, byte[] gzipPayload) throws Exception {
-        return playbackPostV5(url, gzipPayload, false);
+        return playbackPostV5(url, gzipPayload, 0);
+    }
+
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, boolean spoof) throws Exception {
+        return playbackPostV5(url, gzipPayload, spoof ? 1 : 0);
     }
 
     /**
-     * @param spoof true = 用「标准安卓手机档案」覆盖本机型号/系统/分辨率（自愈通道）。
-     *              2026-12-02 台架实测：同一次对拍里本机真机档案拿到 200 空 body，
-     *              换成 Redmi 档案同一 vid 立刻回 26KB —— 空 body 有相当一部分是
-     *              服务端按「设备档案可疑」抽风，换档案能救回来。
+     * @param flavor 0=本机真机档案；1=标准手机档案（Redmi 25053RT47C）；
+     *               2=官方抓包档案（平板/合规字段，与 2026-11-27 抓包样本同源）。
      */
-    private JSONObject playbackPostV5(String url, byte[] gzipPayload, boolean spoof) throws Exception {
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor) throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
@@ -2303,7 +2370,7 @@ public final class NetClient {
             profile.put("dpi", String.valueOf(dm.densityDpi));
         } catch (Throwable ignore) {
         }
-        if (spoof) {
+        if (flavor == 1) {
             // 自愈档案：与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
             profile.put("device_type", "25053RT47C");
             profile.put("device_brand", "Redmi");
@@ -2313,6 +2380,14 @@ public final class NetClient {
             profile.put("resolution", "1280*2772");
             profile.put("dpi", "520");
             profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
+        } else if (flavor == 2) {
+            // 官方抓包档案：2026-11-27 从官方 7.4.5.32 抓到的 query 里独有的几个字段。
+            profile.put("dragon_device_type", "pad");
+            profile.put("is_android_pad_screen", "1");
+            profile.put("player_so_load", "1");
+            profile.put("pv_player", "74532");
+            profile.put("compliance_status", "0");
+            profile.put("need_personal_recommend", "1");
         }
 
         String finalUrl = url;
