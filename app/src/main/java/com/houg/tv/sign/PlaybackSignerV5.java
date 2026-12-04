@@ -89,7 +89,13 @@ public final class PlaybackSignerV5 {
     /** medusa 协议魔数与 license（v5 新值；license 与 v1 相同）。 */
     private static final byte[] MAGIC = hex("2d4b4fca49750d433fb5ae2c226dcc56");
     private static final String LICENSE = "646637794";
-    private static final int FIELD21 = 312;
+    /**
+     * medusa field 21（configMask）。312 → 369 对齐 HGTV 1.4.1.4（2026-12-03，
+     * release note「修复：新注册设备部分剧集无法播放」）：该版把
+     * {@code C0276x1(configMask=369L)} 与 protobuf {@code b(21, 369)} 一起改掉，
+     * 服务端自 12-02/12-03 起对新注册设备按新 mask 放行，旧 312 一律 200 空 body。
+     */
+    private static final int FIELD21 = 369;
     /** medusa 加密密钥（32 字节，v5 新值）。 */
     private static final byte[] SIGN_KEY = hex(
             "b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d");
