@@ -151,6 +151,14 @@ public final class NetClient {
      */
     private static final long APP_CHANNEL_BUDGET_MS = 25_000L;
 
+    /**
+     * 是否允许「取流全空 body 时轮换设备身份」。
+     * 2026-12-04 关掉：服务端已对新注册身份一律回 200 空 body（台架 12 组组合全空），
+     * 轮换只会把还能用的老身份换成必空的新身份（2.3.7 全量崩的直接原因）。
+     * 等确认新身份的信任条件恢复后再打开。
+     */
+    private static final boolean IDENTITY_ROTATION_ENABLED = false;
+
     /** 最近一次空包/失败的 vid（自动对拍用） */
     private static volatile String lastBlockedVid = "";
     /** 自动对拍报告：写进日志，用户上传一次即可定位 */
@@ -1906,7 +1914,16 @@ public final class NetClient {
                     // ——后两者都不是「身份被判废」的强指纹，换身份救不了（BUG-105）
                     break;
                 }
-                if (round == 1) {
+                if (!IDENTITY_ROTATION_ENABLED) {
+                    // 2026-12-04：红果已对新注册身份全面回 200 空 body（台架 12 组
+                    // body×档案×域名 组合全空、settings 预热后仍空）。此时轮换身份
+                    // 不是解药而是毒药：老身份（注册得早）偶尔能过，新身份必空，
+                    // 2.3.7 让每台设备都轮换，直接把用户推进「必空」状态。
+                    // 因此这里只退避重试，绝不再 resetIdentity / 换备用身份。
+                    AppLog.INSTANCE.e(TAG, "第 " + round + " 轮全部 200 空 body（"
+                            + emptyBodyCount + " 次）→ 保留当前身份退避重试（身份轮换已禁用）", null);
+                    sleepQuiet(round == 1 ? 1200L : 2000L);
+                } else if (round == 1) {
                     // HGTV 同款：整轮空 body 先切预注册的备用身份（免注册、免风控计数）；
                     // 没有备用身份才退避后原身份重试（空 body 也可能只是瞬时抖动）。
                     if (DeviceRegister.switchToBackup()) {
