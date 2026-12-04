@@ -1,7 +1,10 @@
 {
   "_comment": "接口配置（测试版）。接口炸了只改这里，不动代码。数据来源：官方 7.4.5.32 静态+运行时提取。",
-  "version": 7,
+  "version": 8,
   "generated_from": "novelread 7.4.5.32 (74532)",
+  "sign": {
+    "field21": 369
+  },
   "hosts": {
     "api_primary": [
       "api5-normal-sinfonlinea.fqnovel.com",

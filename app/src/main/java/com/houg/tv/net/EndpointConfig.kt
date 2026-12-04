@@ -80,7 +80,7 @@ object EndpointConfig {
             }
         }
         loaded = true
-        Log.i(TAG, "config ready v$version from $sourceTag: ${endpoints.size} endpoints, ${hostsByGroup.size} groups, min_client=$minClientVersion")
+        Log.i(TAG, "config ready v$version from $sourceTag: ${endpoints.size} endpoints, ${hostsByGroup.size} groups, min_client=$minClientVersion, field21=${com.houg.tv.sign.SignConfig.field21()}")
     }
 
     fun parse(text: String) {
@@ -111,6 +111,17 @@ object EndpointConfig {
         webPaths = mutableMapOf()
         root.optJSONObject("web_paths")?.let { w ->
             for (k in w.keys()) webPaths[k] = w.optString(k, "")
+        }
+        // 签名参数热更新：服务端收紧签名内部字段时，改这里即可生效，不用发版。
+        root.optJSONObject("sign")?.let { s ->
+            if (s.has("field21")) {
+                val v = s.optInt("field21", com.houg.tv.sign.SignConfig.DEFAULT_FIELD21)
+                if (com.houg.tv.sign.SignConfig.setField21(v)) {
+                    Log.i(TAG, "sign.field21=$v")
+                } else {
+                    Log.w(TAG, "sign.field21 invalid: $v, keep ${com.houg.tv.sign.SignConfig.field21()}")
+                }
+            }
         }
     }
 
