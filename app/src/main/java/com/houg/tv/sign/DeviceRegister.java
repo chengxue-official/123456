@@ -515,7 +515,7 @@ public final class DeviceRegister {
     private static final int BACKUP_MAX = 2;
 
     /** 备用身份有效期：超过即丢弃（服务端会周期性判废旧身份）。 */
-    private static final long BACKUP_TTL_MS = 12L * 60 * 60 * 1000;
+    private static final long BACKUP_TTL_MS = 7L * 24 * 60 * 60 * 1000;
 
     /** 两次预注册之间的最小间隔，避免频繁打注册接口触发风控。 */
     private static final long REFILL_COOLDOWN_MS = 10L * 60 * 1000;
@@ -581,6 +581,40 @@ public final class DeviceRegister {
      * <p>由取流成功路径触发：池不满、距上次预注册超过 [REFILL_COOLDOWN_MS] 时才动，
      * 守护线程执行，失败静默（不影响播放）。
      */
+    /**
+     * 切到「已养熟」的备用身份（年龄 ≥ [minAgeMs]）。
+     *
+     * <p>2026-12-04 起服务端对新注册身份一律回 200 空 body，新身份等于死身份；
+     * 只有注册了一段时间的身份才可能被放行。所以轮换只允许切老的备用身份，
+     * 绝不新注册（那只会把用户推进「必空」状态，2.3.7 全量崩的机制）。
+     *
+     * @return true 表示已切换；false 表示池里没有养熟的备用身份
+     */
+    public static boolean switchToAgedBackup(long minAgeMs) {
+        synchronized (LOCK) {
+            SharedPreferences p = poolPrefs();
+            if (p == null) return false;
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < BACKUP_MAX; i++) {
+                String dev = p.getString(slot(i, "d"), "");
+                String iid = p.getString(slot(i, "i"), "");
+                long t = p.getLong(slot(i, "t"), 0L);
+                if (dev.isEmpty() || iid.isEmpty() || t <= 0L) continue;
+                long age = now - t;
+                if (age < minAgeMs) continue;
+                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""), true));
+                p.edit()
+                        .remove(slot(i, "d")).remove(slot(i, "i"))
+                        .remove(slot(i, "c")).remove(slot(i, "t"))
+                        .apply();
+                AppLog.INSTANCE.d("DeviceRegister", "切到已养熟的备用身份 device_id=" + dev
+                        + "（已养 " + (age / 3600000L) + " 小时），剩余备用 " + backupCount() + " 个");
+                return true;
+            }
+            return false;
+        }
+    }
+
     public static void maybeRefillBackupsAsync(final OkHttpClient client) {
         if (backupCount() >= BACKUP_MAX) return;
         if (System.currentTimeMillis() - lastRefillAt < REFILL_COOLDOWN_MS) return;

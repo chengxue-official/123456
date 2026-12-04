@@ -54,6 +54,9 @@ object App {
         Thread {
             try {
                 DeviceRegister.ensureRegistered(HttpClientProvider.get())
+                // 身份池预热：新注册身份必空（2026-12-04 服务端策略），
+                // 必须提前补注册备用身份让它「养熟」，取流全空时才有老身份可切。
+                netClient.warmIdentityPool()
             } catch (t: Throwable) {
                 // 失败已记入 AppLog；下次启动或下次播放再试
             }

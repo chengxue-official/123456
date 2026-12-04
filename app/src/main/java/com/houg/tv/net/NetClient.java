@@ -159,6 +159,9 @@ public final class NetClient {
      */
     private static final boolean IDENTITY_ROTATION_ENABLED = false;
 
+    /** 只允许切「已养熟」的备用身份（注册超过 6 小时）；新注册身份必空。 */
+    private static final long AGED_IDENTITY_MIN_AGE_MS = 6L * 60 * 60 * 1000;
+
     /** 最近一次空包/失败的 vid（自动对拍用） */
     private static volatile String lastBlockedVid = "";
     /** 自动对拍报告：写进日志，用户上传一次即可定位 */
@@ -446,6 +449,21 @@ public final class NetClient {
     private volatile File seasonCacheFile;
 
     /** 注入季缓存落盘目录并恢复历史季表（App 启动时调用一次）。 */
+    /**
+     * 启动时预热身份池：注册备用身份并让它慢慢「养熟」。
+     *
+     * <p>2026-12-04 起服务端对新注册身份一律回 200 空 body，只有注册了一段时间的
+     * 身份才可能放行。备用身份必须在取流成功之外也要补，否则一次全空就再也
+     * 没有可用的替代身份（[com.houg.tv.sign.DeviceRegister#switchToAgedBackup]）。
+     */
+    public void warmIdentityPool() {
+        try {
+            DeviceRegister.maybeRefillBackupsAsync(client);
+        } catch (Throwable t) {
+            AppLog.INSTANCE.e(TAG, "预热身份池失败（忽略）", t);
+        }
+    }
+
     public void setCacheDir(File dir) {
         if (dir == null) return;
         try {
@@ -1920,9 +1938,16 @@ public final class NetClient {
                     // 不是解药而是毒药：老身份（注册得早）偶尔能过，新身份必空，
                     // 2.3.7 让每台设备都轮换，直接把用户推进「必空」状态。
                     // 因此这里只退避重试，绝不再 resetIdentity / 换备用身份。
-                    AppLog.INSTANCE.e(TAG, "第 " + round + " 轮全部 200 空 body（"
-                            + emptyBodyCount + " 次）→ 保留当前身份退避重试（身份轮换已禁用）", null);
-                    sleepQuiet(round == 1 ? 1200L : 2000L);
+                    if (round >= 2 && DeviceRegister.switchToAgedBackup(AGED_IDENTITY_MIN_AGE_MS)) {
+                        AppLog.INSTANCE.e(TAG, "第 " + round + " 轮全部 200 空 body（" + emptyBodyCount
+                                + " 次）→ 切到已养熟的备用身份 device_id=" + DeviceRegister.deviceId(), null);
+                        start = HostPool.currentIndex();
+                        sleepQuiet(600L);
+                    } else {
+                        AppLog.INSTANCE.e(TAG, "第 " + round + " 轮全部 200 空 body（"
+                                + emptyBodyCount + " 次）→ 保留当前身份退避重试（不新注册身份）", null);
+                        sleepQuiet(round == 1 ? 1200L : 2000L);
+                    }
                 } else if (round == 1) {
                     // HGTV 同款：整轮空 body 先切预注册的备用身份（免注册、免风控计数）；
                     // 没有备用身份才退避后原身份重试（空 body 也可能只是瞬时抖动）。
