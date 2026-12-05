@@ -1863,7 +1863,7 @@ public final class NetClient {
                         }
                         JSONObject json = null;
                         try {
-                            json = playbackPostV5(v5Url, v5Body);
+                            json = playbackPostV5(v5Url, v5Body, 0, deadline);
                         } catch (Exception e) {
                             lastError = e;
                             networkErrorCount++;
@@ -1881,7 +1881,7 @@ public final class NetClient {
                             if (!spoofTried) {
                                 spoofTried = true;
                                 try {
-                                    JSONObject sp = playbackPostV5(v5Url, v5Body, true);
+                                    JSONObject sp = playbackPostV5(v5Url, v5Body, 1, deadline);
                                     if (sp != null) {
                                         JSONObject spModel = extractVideoModel(sp, vid);
                                         if (spModel != null) {
@@ -2471,6 +2471,16 @@ public final class NetClient {
      * <p>返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃，业务层没执行）。
      */
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor) throws Exception {
+        return playbackPostV5(url, gzipPayload, flavor,
+                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS);
+    }
+
+    /**
+     * @param deadline 调用方（fetchVideoModel）的整条 App 通道总预算截止时刻。
+     *                 metasec 的 AP 列表等待必须受它约束，否则「等就绪」会把预算吃光。
+     */
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline)
+            throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
@@ -2544,17 +2554,31 @@ public final class NetClient {
         msUrl = withDeviceQuery(msUrl, profile);
         LinkedHashMap<String, String> msBase = msRegularHeaders(gzipPayload);
         Map<String, String> msHeaders = null;
-        try {
-            com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
-            if (!com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
-                // AP 列表采集由 native 定时器在 init 后约 17.5s 触发；采集完成前签出的
-                // Medusa 短 ~20B，服务端一律空体。宁可首播多转几秒，也不能落空。
-                boolean ready = com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(25000L);
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready);
+        // 32 位包 / 未注入 dex 的包里 metasec 结构性不可用：直接跳过，别去 init 再等
+        // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
+        if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
+            try {
+                com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
+                if (com.houg.tv.sign.metasec.MetasecSigner.supported()
+                        && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
+                    // AP 列表采集由 native 定时器在 init 后约 17.5s 触发；采集完成前签出的
+                    // Medusa 短 ~20B，服务端一律空体。宁可首播多转几秒，也不能落空。
+                    // 但等待必须受总预算约束：init 本身就吃掉几秒，固定 25s 会超支。
+                    long remain = deadline - System.currentTimeMillis() - 1500L;
+                    long waitMs = Math.max(0L, Math.min(25000L, remain));
+                    boolean ready = waitMs > 0L
+                            && com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(waitMs);
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready
+                            + " waitMs=" + waitMs);
+                }
+                if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
+                    msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(msUrl, msBase, gzipPayload);
+                }
+            } catch (Throwable t) {
+                AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec sign 异常", t);
             }
-            msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(msUrl, msBase, gzipPayload);
-        } catch (Throwable t) {
-            AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec sign 异常", t);
+        } else {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 本包不可用（无 dex/so），直接走自研签名链");
         }
         boolean msSigned = msHeaders != null && !msHeaders.isEmpty();
         if (msSigned) {

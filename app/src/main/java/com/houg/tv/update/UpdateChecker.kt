@@ -81,10 +81,25 @@ object UpdateChecker {
     /**
      * Gitee 镜像（国内直连，实测 8.5MB/6.2s ≈ 1.4MB/s，比 EdgeOne 快百倍级）。
      * 仓库只放发布物：update.json + 双 ABI APK + endpoints.json。
+     *
+     * ⚠️ Gitee raw 对 **>10MB 的单文件返回 403**（`large file require login for access.`）：
+     * 32 位包 9MB 能下，arm64 包 12.8MB 一律 403。所以它只能当 32 位包的首选，
+     * arm64 必须靠下面的 jsDelivr/GitHub 或 EdgeOne（见 [download] 的候选排序）。
      */
     const val GITEE_MIRROR = "https://gitee.com/cheng-xue-official/gengxin/raw/master"
 
-    private val HOSTS = listOf(NEW_HOST, GITEE_MIRROR, HOST)
+    /**
+     * jsDelivr 的 GitHub 加速（发布仓 hongguoA 的 public/ 目录）。
+     * 实测 arm64 12.8MB 全量 200、速度优于 EdgeOne，且不受 Gitee 的 10MB 限制。
+     */
+    const val JSDELIVR_MIRROR =
+        "https://cdn.jsdelivr.net/gh/chengxue-official/hongguoA@main/public"
+
+    /** GitHub 原始地址（国外线路，国内常被墙，仅作最后一档）。 */
+    const val GITHUB_MIRROR =
+        "https://raw.githubusercontent.com/chengxue-official/hongguoA/main/public"
+
+    private val HOSTS = listOf(NEW_HOST, GITEE_MIRROR, JSDELIVR_MIRROR, HOST)
 
     /** 清单与自举源的持久化（成功读到清单后落盘，供下次检查与日志地址使用）。 */
     private const val PREFS = "update_checker"
@@ -334,10 +349,14 @@ object UpdateChecker {
         val tmp = File(dir, "update.apk.part")
         val target = File(dir, "h\u006fnggu\u006f-${remote.versionName}.apk")
         val name = remote.apkUrl.substringAfterLast('/')
-        // 下载顺序很关键：Gitee 镜像实测 1.1MB/s，EdgeOne 最差 31KB/s，先走镜像
+        // 下载顺序：jsDelivr（实测双 ABI 都能全量取到，速度好）→ Gitee（国内最快但
+        // 对 >10MB 单文件 403，arm64 包会秒失败，不重试）→ 清单自带 URL（EdgeOne，
+        // 慢但稳）→ GitHub raw（国内常被墙，兜底）→ 自举源。
         val candidates = LinkedHashSet<String>().apply {
+            add(JSDELIVR_MIRROR.trimEnd('/') + "/" + name)
             add(GITEE_MIRROR.trimEnd('/') + "/" + name)
             add(remote.apkUrl)
+            add(GITHUB_MIRROR.trimEnd('/') + "/" + name)
             for (h in sources(context)) add(originOf(h).trimEnd('/') + "/" + name)
         }
         // 每个候选地址试 ATTEMPTS_PER_HOST 次（APK 十几 MB，边缘抖动一次就会断流），

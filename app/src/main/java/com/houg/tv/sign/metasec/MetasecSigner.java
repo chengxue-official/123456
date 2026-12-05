@@ -99,6 +99,23 @@ public final class MetasecSigner {
     }
 
     /**
+     * 本进程是否**可能**用上 metasec。
+     *
+     * <p>32 位包（只有 armeabi-v7a）里既没有 libmetasec_ml.so 也没有注入的官方
+     * classesN.dex，[init] 必抛异常、apListReady 永假。调用方若不做判断就
+     * `awaitApListReady(25000)`，每次取流白等 25 秒——正好等于整个
+     * `APP_CHANNEL_BUDGET_MS`，等于把预算全烧在等待上。
+     *
+     * <p>一旦确定不可用就永久缓存：重试没有意义（缺的是包内文件，不是时序）。
+     */
+    public static boolean supported() {
+        return !hardUnsupported;
+    }
+
+    /** 缺 dex / 缺 so 这类「结构性缺失」，重试无用，置位后 [supported] 恒 false。 */
+    private static volatile boolean hardUnsupported = false;
+
+    /**
      * 当前绑定给 metasec 的身份。native 头（Gorgon/Medusa）会内嵌 device_id，
      * 必须与请求 URL 里的 device_id 完全一致，否则网关直接静默丢弃（200 空体）。
      * 2026-12-05 实测：official 身份 + metasec 头 → 72KB 出流；our 身份 + 同一套头 → 空体。
@@ -216,6 +233,9 @@ public final class MetasecSigner {
             } catch (Throwable t) {
                 initError = "dex:" + t;
                 log("dex FAIL " + Log.getStackTraceString(t));
+                // 缺注入的官方 dex 是**结构性缺失**（32 位包、或发版脚本没注入），
+                // 重试一万次也一样，直接判本进程不支持 metasec。
+                hardUnsupported = true;
                 return false;
             }
             try {
@@ -266,6 +286,8 @@ public final class MetasecSigner {
             } catch (Throwable t) {
                 initError = "loadLibrary:" + t;
                 log("loadLibrary FAIL " + Log.getStackTraceString(t));
+                // 32 位包没有 libmetasec_ml.so：同样是结构性缺失。
+                hardUnsupported = true;
                 return false;
             }
             try {
