@@ -11,6 +11,7 @@ import com.houg.tv.sign.HostPool;
 import com.houg.tv.sign.MediaCrypto;
 import com.houg.tv.sign.PlaybackSigner;
 import com.houg.tv.sign.PlaybackSignerV5;
+import com.houg.tv.sign.SignConfig;
 import com.houg.tv.sign.SignedRequest;
 import com.houg.tv.util.AppLog;
 
@@ -164,6 +165,10 @@ public final class NetClient {
 
     /** 最近一次空包/失败的 vid（自动对拍用） */
     private static volatile String lastBlockedVid = "";
+
+    /** 本进程是否已尝试过签名参数自愈（每进程一次，避免反复扫候选）。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean selfHealTried =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     /** 自动对拍报告：写进日志，用户上传一次即可定位 */
     private static volatile String lastDiagReport = "";
     private static volatile long lastDiagAt = 0L;
@@ -1884,6 +1889,18 @@ public final class NetClient {
                         }
                         lastError = new Exception("HG播放信息为空");
                     }
+                    // 签名参数自愈（2026-12-05）：v5 路由全部返回 200 空 body 且无网络级
+                    // 异常时，先怀疑「服务端收紧了签名内部字段」（如 medusa field21）。
+                    // 这里小范围试探，命中即采纳并返回——不必发版，也不必等用户换设备。
+                    // 必须放在 v1 兜底之前：v1 路径失败会直接抛异常跳出本方法。
+                    // 判据只看「有没有任何一条非空响应」+「出现过 200 空 body」：
+                    // 其它路由上的业务码错误（如 video_detail 的 100001）不代表链路坏，
+                    // 若把它们算进来，收紧签名时自愈就会被永久跳过。
+                    if (dataResponses == 0 && emptyBodyCount > 0
+                            && !selfHealTried.getAndSet(true)) {
+                        JSONObject healed = signatureSelfHeal(vid);
+                        if (healed != null) return healed;
+                    }
                 }
             }
             for (int i = 0; i < attemptCount; i++) {
@@ -2017,6 +2034,13 @@ public final class NetClient {
         // 若仍按「未注册才报身份问题」判断，这类用户会被误导成「该集未开放」。
         // BUG-105：混入任何网络级异常都不算身份指纹（空 body 只是「没说话」，
         // 超时/DNS/5xx 说明链路本身有问题，换身份解决不了）。
+        // 签名参数自愈：全空 body 且无网络级异常时，先怀疑「服务端收紧了签名字段」。
+        // 只在本进程尝试一次，避免每次起播都扫一遍候选（每台设备只付一次成本）。
+        if (dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0
+                && !selfHealTried.getAndSet(true)) {
+            JSONObject healed = signatureSelfHeal(vid);
+            if (healed != null) return healed;
+        }
         boolean blocked = dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0;
         blockedOut.set(blocked); // BUG-104：只影响本次取流的文案判定
         if (blocked) {
@@ -2361,6 +2385,53 @@ public final class NetClient {
                 }
             }
         }
+        return null;
+    }
+
+    /**
+     * 签名参数自愈（2026-12-05）。
+     *
+     * <p>背景：服务端会随官方发版收紧签名内部字段（12-04 的 medusa field21
+     * configMask 312→369）。收紧后的表现与「设备身份被判废」完全一致——每次取流
+     * 都是 200 空 body、无异常。区别在于：身份问题换域名/换身份都救不回来，而
+     * 签名参数问题只要把值改对就立刻恢复。
+     *
+     * <p>做法：以当前值为中心小范围试探（邻域 + 历史值），每个候选用当前签名链
+     * 重签一次、发一次取流；命中非空模型即采纳并落盘，供下次冷启动使用。整个过程
+     * 只在「全空 body 且无网络级异常」时触发，且总请求数有上限，不会打爆服务端。
+     *
+     * @return 命中时返回可用模型，否则 null（并把 field21 还原成原值）
+     */
+    private JSONObject signatureSelfHeal(String vid) {
+        final int original = SignConfig.field21();
+        int[] candidates = SignConfig.healCandidates();
+        String url = v5PlayerUrl();
+        AppLog.INSTANCE.e(TAG, "签名自愈开始 | 当前 field21=" + original
+                + " | 候选 " + candidates.length + " 个", null);
+        int probed = 0;
+        for (int candidate : candidates) {
+            if (candidate == original) continue;
+            if (probed >= SignConfig.HEAL_MAX_PROBES) break;
+            if (!SignConfig.setField21(candidate)) continue;
+            probed++;
+            try {
+                byte[] body = gzip(buildV5Body(vid));
+                JSONObject json = playbackPostV5(url, body);
+                JSONObject model = extractVideoModel(json, vid);
+                if (model != null) {
+                    SignConfig.persist(candidate);
+                    AppLog.INSTANCE.e(TAG, "签名自愈成功 | field21 " + original
+                            + " -> " + candidate + " | 已落盘", null);
+                    return model;
+                }
+            } catch (Exception ignore) {
+                // 单个候选失败（网络/解析）不影响后续候选
+            }
+            sleepQuiet(80L);
+        }
+        SignConfig.setField21(original);
+        AppLog.INSTANCE.e(TAG, "签名自愈未命中 | 已还原 field21=" + original
+                + " | 探测 " + probed + " 个", null);
         return null;
     }
 

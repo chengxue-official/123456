@@ -34,6 +34,9 @@ object App {
         TncHostSource.attach(app)
         TncHostSource.refreshIfStaleAsync()
         netClient = NetClient(HttpClientProvider.get())
+        // 签名参数：先恢复本机上次自愈得到的值（冷启动不白扫），随后端配置覆盖
+        com.houg.tv.sign.SignConfig.attach(app)
+        com.houg.tv.sign.SignConfig.applyPersisted(app)
         // [测试版] 接口配置：assets 内建 -> 远端热更新（改配置不用重装 APK）
         com.houg.tv.net.EndpointConfig.load(app)
         com.houg.tv.sign.SignerChain.attach(app)
