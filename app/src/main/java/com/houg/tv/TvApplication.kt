@@ -40,7 +40,11 @@ object App {
         // [测试版] 接口配置：assets 内建 -> 远端热更新（改配置不用重装 APK）
         com.houg.tv.net.EndpointConfig.load(app)
         com.houg.tv.sign.SignerChain.attach(app)
-        com.houg.tv.net.EndpointConfig.refreshRemoteAsync(app)
+        // 远端配置刷新推迟 2s：冷启动前 1~7s 内它在后台并发 2 个 HTTPS（各 8s 超时），
+        // 与首屏 catalog 抢 DNS/TLS 建连。配置落后时下次启动会补刷，不会漏更新。
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            com.houg.tv.net.EndpointConfig.refreshRemoteAsync(app)
+        }, 2000L)
         // 注入季缓存落盘目录：同系列剧集 24h 缓存，冷启动也能复用（剧集更新极慢）
         netClient.setCacheDir(File(app.filesDir, "netcache"))
         watchHistory = WatchHistory(app)

@@ -24,6 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -51,6 +52,11 @@ class MainActivity : AppCompatActivity() {
     private val FEED_MAX_PAGES = 4
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    /** 首页首屏请求抢跑（onCreate 先发，loadPage 直接收结果）。
+
+     * 实测「启动完成 → catalog 请求发出」=150/222ms，这断时间全被 setContentView+网格装配占着；
+     * 请求提前到布局之前发出，首屏数据即可提前同样多的时间到手。 */
+    private var earlyCatalog: kotlinx.coroutines.CompletableDeferred<NetClient.CatalogPage?>? = null
     private lateinit var adapter: HomeAdapter
     private lateinit var recycler: RecyclerView
     private lateinit var progress: View
@@ -86,6 +92,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 首屏数据抢跑：请求先发、布局后做（inflate+网格装配占主线程 150~220ms）。
+        if (recEnabled(SettingsActivity.REC_NEW)) {
+            val gate = kotlinx.coroutines.CompletableDeferred<NetClient.CatalogPage?>()
+            earlyCatalog = gate
+            scope.launch(Dispatchers.IO) {
+                try {
+                    gate.complete(App.netClient.catalog("short_play", "default", 0, ""))
+                } catch (e: Exception) {
+                    gate.complete(null)
+                }
+            }
+        }
         UiScale.applyImmersive(this)
         setContentView(R.layout.activity_main)
         // [接口自检] am start ... --ez eptest true 触发，结果见 logcat -s EpTest
@@ -142,6 +160,9 @@ class MainActivity : AppCompatActivity() {
         if (recEnabled(SettingsActivity.REC_CONTINUE)) {
             adapter.setContinue(App.watchHistory.list().take(continueCount()))
         }
+        // 首屏快照：上次首屏数据先出画（网络回来后由 loadPage(true) 覆盖），
+        // 把「骨架 + 转圈等 catalog（实测 473~618ms）」变成「骨架 + 已有内容」。
+        if (recEnabled(SettingsActivity.REC_NEW)) renderHomeSnapshot()
         if (recEnabled(SettingsActivity.REC_HOT)) loadHot()
         if (recEnabled(SettingsActivity.REC_NEW)) loadPage(true)
     }
@@ -395,6 +416,52 @@ class MainActivity : AppCompatActivity() {
 
     /* ==================== 数据 ==================== */
 
+    /** 首屏快照：只存 id/title/cover，冷启动先出画（网络回来后再被真实数据覆盖）。 */
+    private fun homeSnapshotFile() = File(filesDir, "home_snapshot.json")
+
+    private fun saveHomeSnapshot(dramas: List<NetClient.Drama>) {
+        if (dramas.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val arr = org.json.JSONArray()
+                dramas.take(40).forEach { d ->
+                    arr.put(org.json.JSONObject()
+                        .put("id", d.id).put("t", d.title).put("c", d.cover))
+                }
+                homeSnapshotFile().writeText(arr.toString())
+            } catch (e: Throwable) {
+                AppLog.d("MainActivity", "首屏快照写入失败: " + (e.message ?: ""))
+            }
+        }
+    }
+
+    private fun renderHomeSnapshot() {
+        try {
+            val f = homeSnapshotFile()
+            if (!f.exists() || f.length() < 16) return
+            val arr = org.json.JSONArray(f.readText())
+            val list = ArrayList<NetClient.Drama>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id")
+                if (id.isEmpty()) continue
+                list.add(NetClient.Drama.minimal(id, o.optString("t"), o.optString("c")))
+            }
+            if (list.isEmpty()) {
+                // 字段缺失/条数为 0：静默丢弃快照，走原网络路径
+                AppLog.d("MainActivity", "首页快照失效，走网络")
+                return
+            }
+            AppLog.d("MainActivity", "首页快照命中/" + list.size + " 条（catalog 返回前先出画）")
+            adapter.submitCatalog(list)
+            adapter.setHero(list.first())
+            focusHeroPlay()
+        } catch (e: Throwable) {
+            // 读失败/解析失败：不允许因为快照把首页搞白，静默退回原网络路径
+            AppLog.d("MainActivity", "首页快照失效，走网络: " + (e.message ?: ""))
+        }
+    }
+
     private fun loadPage(reset: Boolean) {
         if (loading) return
         if (!recEnabled(SettingsActivity.REC_NEW)) return
@@ -408,14 +475,20 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    // 首页「新上架」固定用真人剧最新流（原型同款数据源）
-                    App.netClient.catalog("short_play", "default", offset, session)
+                    // reset 首页优先收 onCreate 里抢跑的结果（省掉被 inflate 挡住的 150~220ms）
+                    val gate = if (reset) earlyCatalog else null
+                    earlyCatalog = null
+                    gate?.await() ?: run {
+                        // 首页「新上架」固定用真人剧最新流（原型同款数据源）
+                        App.netClient.catalog("short_play", "default", offset, session)
+                    }
                 }
                 if (reset) {
                     adapter.submitCatalog(result.dramas)
                     adapter.setHero(result.dramas.firstOrNull())
                     recycler.scrollToPosition(0)
                     focusHeroPlay()
+                    saveHomeSnapshot(result.dramas)
                 } else {
                     adapter.appendCatalog(result.dramas)
                 }

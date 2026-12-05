@@ -115,6 +115,9 @@ public final class DeviceRegister {
     /** 注册整体失败后的冷却期：避免每次切集都重打全部主机，把网络差的电视拖到起播超时。 */
     private static final long REGISTER_COOLDOWN_MS = 60_000L;
 
+    /** 单次注册流程的总耗时上限（ms）：3 轮 × 3 host 全超时 = 254s，必须封顶。 */
+    private static final long REGISTER_TOTAL_BUDGET_MS = 20_000L;
+
     /**
      * 设备身份有效期：超过后自动弃用并注册新身份（等价于用户卸载重装）。
      *
@@ -268,8 +271,17 @@ public final class DeviceRegister {
 
     private static Result registerNowLocked(OkHttpClient client) throws Exception {
         Throwable last = null;
+        final long deadline = System.currentTimeMillis() + REGISTER_TOTAL_BUDGET_MS;
         for (int attempt = 1; attempt <= 3; attempt++) {
+            if (System.currentTimeMillis() >= deadline) {
+                AppLog.INSTANCE.e("DeviceRegister", "注册预算耗尽，放弃剩余轮次 attempt=" + attempt, null);
+                break;
+            }
             for (String host : REGISTER_HOSTS) {
+                if (System.currentTimeMillis() >= deadline) {
+                    AppLog.INSTANCE.e("DeviceRegister", "注册预算耗尽，放弃剩余主机 host=" + host, null);
+                    break;
+                }
                 try {
                     Result r = doRegister(client, host + REGISTER_PATH);
                     lastError = "";

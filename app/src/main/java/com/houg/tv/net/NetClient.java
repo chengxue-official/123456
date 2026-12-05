@@ -161,6 +161,31 @@ public final class NetClient {
      */
     private static final long APP_CHANNEL_BUDGET_MS = 25_000L;
 
+    /**
+     * 签名自愈（{@link #signatureSelfHeal}）自带的总预算（ms）。
+     *
+     * <p><b>为什么必须自带</b>：自愈是在 App 通道预算已经耗尽之后才被调用的（它是最后一搏），
+     * 若复用父 deadline 就等于永远不跑；若完全不管预算，40 个候选 ×（首发 0.3s + AP 白等
+     * 23.5s + 自研链重打 28s）≈ 51.9s，合计 ≈ 2076s ≈ 34.6 分钟，正是线上「一直转圈然后
+     * 起播失败」的主因。
+     */
+    private static final long SELF_HEAL_BUDGET_MS = 12_000L;
+
+    /** 自愈里试一个候选所需的最低剩余预算（ms）：一个 fast-fail 请求的量级。 */
+    private static final long SELF_HEAL_CANDIDATE_MIN_MS = 1_500L;
+
+    /** 进入 legacy preload 兜底阶段所需的最低剩余预算（ms）：一次 appPost 最坏 6 域名 × 2 = 12 个 HTTP。 */
+    private static final long LEGACY_PHASE_MIN_MS = 6_000L;
+
+    /** 进入救援矩阵单个组合所需的最低剩余预算（ms）。 */
+    private static final long RESCUE_COMBO_MIN_MS = 8_000L;
+
+    /** fallback_api 第二跳（{@link #getPlaybackText}）的硬上限（ms）：3 次尝试 × 裸 client 28s = 84s 太贵。 */
+    private static final long FALLBACK_TEXT_BUDGET_MS = 15_000L;
+
+    /** 发单个 HTTP 所需的最低剩余预算（ms）：裸 client 单请求最坏 8s+20s=28s，留 3s 即「还值得发一次」。 */
+    private static final long SINGLE_SEND_MIN_MS = 3_000L;
+
     /** metasec AP 列表采集的等待上限（native 定时器，实测约 17.5s 触发一次）。 */
     private static final long METASEC_APLIST_MAX_WAIT_MS = 25_000L;
 
@@ -2016,7 +2041,7 @@ public final class NetClient {
 
         // 兜底：旧 multi_video_model/preload 路径（2026-10-14 已下线，保留以防回切）
         // BUG-107：预算已耗尽就不再补这一跳（它同样要签名 + 走网络，救不回来还拖时间）。
-        if (System.currentTimeMillis() < deadline) {
+        if (!budgetExhausted(deadline, LEGACY_PHASE_MIN_MS, "legacy preload")) {
             try {
                 JSONObject legacyBiz = new JSONObject();
                 legacyBiz.put("need_all_video_definition", true);
@@ -2027,7 +2052,8 @@ public final class NetClient {
                 legacy.put("biz_param", legacyBiz);
                 legacy.put("dr_scene", "preload");
                 legacy.put("mixed_video_id_map", map);
-                JSONObject root = appPost("/novel/player/multi_video_model/preload/v1/", legacy.toString());
+                JSONObject root = appPost("/novel/player/multi_video_model/preload/v1/",
+                        legacy.toString(), false, deadline);
                 if (root == null) emptyBodyCount++; else dataResponses++;
                 JSONObject model = extractVideoModel(root, vid);
                 if (model != null) return model;
@@ -2184,6 +2210,31 @@ public final class NetClient {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** 剩余预算（ms），可能为负；所有预算判断统一走这个口径，便于日志对账。 */
+    private static long budgetLeft(long deadline) {
+        return deadline - System.currentTimeMillis();
+    }
+
+    /**
+     * 进入某个网络阶段前的预算闸门：剩余不足 {@code minMs} 就放弃该阶段（并打日志）。
+     *
+     * <p><b>为什么不能只在循环头检查</b>：单条 v5 路由最多发 3 个 HTTP
+     * （metasec 首发 + AP 就绪重签 + 自研链重打），裸 client 单请求最坏
+     * 8s(connect) + 20s(read) = 28s；「循环头刚刚通过」之后仍可能再吃 84s。
+     * 所以每个阶段入口必须有独立的最低余量门槛，宁可早放弃也不要越界。
+     *
+     * @return true = 预算已不足以进入该阶段，调用方应直接放弃（已打日志）
+     */
+    private static boolean budgetExhausted(long deadline, long minMs, String phase) {
+        long left = budgetLeft(deadline);
+        if (left < minMs) {
+            AppLog.INSTANCE.e(TAG, "取流预算耗尽，放弃阶段 " + phase
+                    + " | 剩余=" + left + "ms 需要>=" + minMs + "ms", null);
+            return true;
+        }
+        return false;
     }
 
     /** v5 播放取流端点（2026-11-24 上游迁移后的可用地址，仅 a 域名）。 */
@@ -2382,11 +2433,16 @@ public final class NetClient {
                         AppLog.INSTANCE.d(TAG, "救援矩阵超预算，中止于组合#" + idx);
                         return null;
                     }
+                    // 单个组合真实成本 = AP 列表等待（≤23.5s）+ 最多 3 个 HTTP（≤84s）。
+                    // 只剩几百毫秒还开新组合纯属浪费，直接收手。
+                    if (budgetExhausted(deadline, RESCUE_COMBO_MIN_MS, "rescueMatrix#" + (idx + 1))) {
+                        return null;
+                    }
                     idx++;
                     String combo = "#" + idx + " body=" + (bi == 0 ? "official" : "ours")
                             + " 档案=" + flavor + " 域名=" + (OFFICIAL_PLAYBACK_URL.equals(u) ? "reading" : "config");
                     try {
-                        JSONObject j = playbackPostV5(u, body, flavor);
+                        JSONObject j = playbackPostV5(u, body, flavor, deadline);
                         if (j == null) {
                             AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> EMPTY");
                             continue;
@@ -2426,17 +2482,25 @@ public final class NetClient {
         final int original = SignConfig.field21();
         int[] candidates = SignConfig.healCandidates();
         String url = v5PlayerUrl();
+        // 自愈自带预算：它通常在 App 通道 25s 已耗尽后才被调用，复用父 deadline 等于永不执行；
+        // 而不管预算就是 40 候选 × 51.9s ≈ 34.6 分钟（线上「一直转圈」的主因）。
+        final long healDeadline = System.currentTimeMillis() + SELF_HEAL_BUDGET_MS;
         AppLog.INSTANCE.e(TAG, "签名自愈开始 | 当前 field21=" + original
-                + " | 候选 " + candidates.length + " 个", null);
+                + " | 候选 " + candidates.length + " 个 | 预算 " + SELF_HEAL_BUDGET_MS + "ms", null);
         int probed = 0;
         for (int candidate : candidates) {
             if (candidate == original) continue;
             if (probed >= SignConfig.HEAL_MAX_PROBES) break;
+            if (budgetExhausted(healDeadline, SELF_HEAL_CANDIDATE_MIN_MS, "signatureSelfHeal")) {
+                AppLog.INSTANCE.e(TAG, "签名自愈提前结束 | 已探测 " + probed + "/"
+                        + candidates.length + " 个 | 剩余=" + budgetLeft(healDeadline) + "ms", null);
+                break;
+            }
             if (!SignConfig.setField21(candidate)) continue;
             probed++;
             try {
                 byte[] body = gzip(buildV5Body(vid));
-                JSONObject json = playbackPostV5(url, body);
+                JSONObject json = playbackPostV5(url, body, 0, healDeadline);
                 JSONObject model = extractVideoModel(json, vid);
                 if (model != null) {
                     SignConfig.persist(candidate);
@@ -2594,6 +2658,7 @@ public final class NetClient {
                     + " (metasec 不可用)");
         }
         // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
+        if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(首发)")) return null;
         JSONObject first = null;
         V5BizException firstBiz = null;
         try {
@@ -2615,23 +2680,27 @@ public final class NetClient {
         if (first == null && firstBiz == null && msSigned
                 && com.houg.tv.sign.metasec.MetasecSigner.supported()
                 && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
-            long remain = deadline - System.currentTimeMillis() - 1500L;
+            long remain = deadline - System.currentTimeMillis()
+                    - (SINGLE_SEND_MIN_MS + 1_000L);
             long waitMs = Math.max(0L, Math.min(METASEC_APLIST_MAX_WAIT_MS, remain));
             if (waitMs > 0L) {
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，等 AP 列表再重签 waitMs=" + waitMs);
                 boolean ready = com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(waitMs);
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
-                        + (METASEC_APLIST_MAX_WAIT_MS - Math.max(0L, remain)));
+                        + (waitMs - Math.max(0L, budgetLeft(deadline) - 1500L)) + "ms waitMs=" + waitMs);
                 if (ready) {
                     Map<String, String> re = com.houg.tv.sign.metasec.MetasecSigner.sign(
                             msUrl, msBase, gzipPayload);
                     if (re != null && !re.isEmpty()) {
                         LinkedHashMap<String, String> h2 = new LinkedHashMap<>(re);
                         h2.putAll(msBase);
-                        JSONObject again = playbackV5Send(msUrl, h2, body);
-                        if (again != null) {
-                            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
-                            return again;
+                        if (!budgetExhausted(deadline, SINGLE_SEND_MIN_MS,
+                                "v5Send(AP 就绪重签)")) {
+                            JSONObject again = playbackV5Send(msUrl, h2, body);
+                            if (again != null) {
+                                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
+                                return again;
+                            }
                         }
                     }
                 }
@@ -2658,7 +2727,10 @@ public final class NetClient {
                         altHeaders.put(e.getKey(), e.getValue());
                     }
                 }
-                JSONObject second = playbackV5Send(alt.url, altHeaders, body);
+                if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(自研链重打)")) {
+                return null;
+            }
+            JSONObject second = playbackV5Send(alt.url, altHeaders, body);
                 if (second != null) {
                     AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
                             + com.houg.tv.sign.SignerChain.activeBackend()
@@ -3426,7 +3498,9 @@ public final class NetClient {
     private VideoModel fallbackStreamModel(String vid, JSONObject model, int maxHeight,
                                            boolean allowUnsupported) throws Exception {
         String fallback = preferHevcCodec(resolveFallbackApi(model));
-        String text = getPlaybackText(fallback);
+        // 第二跳单独封顶：它不属于 App 通道预算，但也不能无限重试。
+        String text = getPlaybackText(fallback,
+                System.currentTimeMillis() + FALLBACK_TEXT_BUDGET_MS);
         JSONObject info = new JSONObject(text).optJSONObject("video_info");
         if (info != null) info = info.optJSONObject("data");
         if (info == null) throw new Exception("没有播放资源");
@@ -3615,8 +3689,19 @@ public final class NetClient {
      * 按 {@code WEB_ATTEMPTS} 次退避重试；非 200 / 空体都当失败重试。
      */
     private String getPlaybackText(String url) throws Exception {
+        return getPlaybackText(url, System.currentTimeMillis() + FALLBACK_TEXT_BUDGET_MS);
+    }
+
+    /**
+     * fallback_api 第二跳的带预算版本：3 次尝试 × 裸 client 28s = 84s，
+     * 必须由预算封顶，否则单这一跳就能吃掉用户一分半的等待。
+     */
+    private String getPlaybackText(String url, long deadline) throws Exception {
         Exception last = null;
         for (int attempt = 0; attempt < WEB_ATTEMPTS; attempt++) {
+            if (budgetExhausted(deadline, 0L, "getPlaybackText#" + (attempt + 1))) {
+                break;
+            }
             if (attempt > 0) {
                 try {
                     Thread.sleep(WEB_RETRY_BACKOFF_MS * attempt);
@@ -4679,6 +4764,19 @@ public final class NetClient {
 
     /** @param comment 评论（弹幕）接口使用专用评论签名 */
     private JSONObject appPost(String path, String jsonBody, boolean comment) throws Exception {
+        return appPost(path, jsonBody, comment,
+                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS);
+    }
+
+    /**
+     * 带预算的 App POST。取流主链路必须用它：本方法内部最坏
+     * {@code attemptCount × (EMPTY_BODY_RETRIES + 1)} = 6×2 = 12 个 HTTP，
+     * 裸 client 单请求最坏 28s，整跳最坏可达 5 分钟以上。
+     *
+     * @param deadline 调用方整条通道的总预算截止时刻；耗尽即放弃剩余域名
+     */
+    private JSONObject appPost(String path, String jsonBody, boolean comment, long deadline)
+            throws Exception {
         // 内容接口的门槛是 X-Argus（已由 SignedRequest 处理），身份不是必需；
         // 但取流 video_model/v1 必须用注册过的 device_id+install_id，所以仍在这里兜一次注册。
         try {
@@ -4691,6 +4789,9 @@ public final class NetClient {
         int start = HostPool.currentIndex();
         Exception lastError = null;
         for (int i = 0; i < attemptCount; i++) {
+            if (budgetExhausted(deadline, LEGACY_PHASE_MIN_MS, "appPost " + path)) {
+                break;
+            }
             String host = HostPool.at(start + i);
 
             // 同一域名内先按 EMPTY_BODY_RETRIES 重试「200 空 body」——

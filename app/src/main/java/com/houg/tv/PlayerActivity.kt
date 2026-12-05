@@ -1253,17 +1253,20 @@ class PlayerActivity : AppCompatActivity() {
                     startPlayback(Uri.fromFile(cached))
                     return@launch
                 }
+                // 首播降档决策：AUTO + 无缓存 + 本集未降过 → 先 720P 起播。
+                // ⚠️ 必须在 limit 计算之前：旧实现先算 limit 再设 startupCapHeight，首次取流
+                // 用的还是无限档（日志实证「上限=0P 选中=1080P size=12~15MB」），降档从未生效，
+                // 起播白等 1.7~2.8s。720P 单集约 5~6MB，下载耗时约减半。
+                if (!startupCapped && qualityIndex == QUALITY_AUTO
+                        && findCachedClearFile(vidList.getOrNull(currentPos) ?: "") == null) {
+                    startupCapHeight = STARTUP_CAP_HEIGHT
+                }
                 val limit = maxVariantHeight()
                 if (softCapActive()) {
                     AppLog.d("PlayerActivity", "软解降档：取流上限="
                             + (if (limit > 0) limit.toString() + "P" else "不限")
                             + " 依据=" + (if (decoderSoft) "手动软解" else "本集解码器为软解")
                             + " vid=" + vid)
-                }
-                // 首播降档决策：AUTO + 无缓存 + 本集未降过 → 先 720P 起播
-                if (!startupCapped && qualityIndex == QUALITY_AUTO
-                        && findCachedClearFile(vidList.getOrNull(currentPos) ?: "") == null) {
-                    startupCapHeight = STARTUP_CAP_HEIGHT
                 }
                 val video = withContext(Dispatchers.IO) {
                     // 显式选档（非「自动」）时允许试本机探测判为不可用的编码：
@@ -2102,8 +2105,10 @@ class PlayerActivity : AppCompatActivity() {
      */
     private fun logSafeDecoderCandidates() {
         try {
-            val all = androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
-                .getDecoderInfos("video/hevc", false, false)
+            // 解码器枚举要查 MediaCodecList（实测 11ms/次），重建播放器时不必重付
+            val cached = hevcCandidatesCache
+            val all = cached ?: androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                .getDecoderInfos("video/hevc", false, false).also { hevcCandidatesCache = it }
             val (safe, dropped) = HardwareRenderersFactory.filterSafe(all)
             AppLog.d("PlayerActivity", "HEVC 解码器候选="
                     + safe.joinToString { it.name }
@@ -2524,6 +2529,15 @@ class PlayerActivity : AppCompatActivity() {
         startupCapped = true
         val vid = vidList.getOrNull(currentPos) ?: return
         val target = normalMaxHeight()
+        // 已经播在高档（首播降档未生效 / 服务端回落高档）时不要再下一份同档：
+        // 日志实证 219/235 都是「选中=1080P」却仍打「首播升级 720P→0P 就绪」，
+        // 白下 12~15MB，还和紧跟着的下一集预取抢 CDN 带宽。
+        if (target > 0 && currentVariantHeight >= target) {
+            startupCapHeight = 0
+            AppLog.d("PlayerActivity", "跳过首播升级：已播 " + currentVariantHeight
+                    + "P ≥ 目标 " + target + "P vid=" + vid)
+            return
+        }
         scope.launch {
             try {
                 val video = withContext(Dispatchers.IO) {
@@ -4121,6 +4135,8 @@ class PlayerActivity : AppCompatActivity() {
 
         /** 首播降档档位（像素高）：720P 体积约为 1080P 的 1/3。 */
         private const val STARTUP_CAP_HEIGHT = 720
+        /** HEVC 解码器枚举缓存（MediaCodecList 查询实测 11ms，重建播放器不必重查） */
+        private var hevcCandidatesCache: List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>? = null
 
         /** 允许做高清升级的最低总内存（MB）：低端盒子升级只会更卡 */
         private const val BOOST_MIN_MEMORY_MB = 2048L
