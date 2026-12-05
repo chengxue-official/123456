@@ -2768,10 +2768,56 @@ public final class NetClient {
             JSONObject json = new JSONObject(text);
             int bizCode = json.optInt("Code", json.optInt("code", 0));
             if (bizCode != 0) {
-                throw new V5BizException(bizCode);
+                // 官方取流不判 code==0（_metasec/port/ERR_STRINGS.md §5）：
+                // WorksVideoPlayerContentKt$loadVideoModel$2 同步拿到 data 后直接读
+                // data.videoModel，靠 response/data/videoModel is empty 三个异常兜底。
+                // 也就是「业务码非 0 但 data 有效」官方照常播放，而我方此前任何非 0
+                // 码都 throw，比官方更严，会把本可播放的响应白白丢掉。
+                if (!hasAnyVideoModel(json)) {
+                    throw new V5BizException(bizCode);
+                }
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 业务码 " + bizCode + " 但 data 有效，按官方口径继续");
             }
             return json;
         }
+    }
+
+    /**
+     * 响应里有没有可用的 videoModel（官方口径：只看 data 下有没有 videoModel）。
+     *
+     * <p>与 {@link #extractVideoModel} 的区别：这里不知道 vid，只判断「有没有东西可播」，
+     * 用于「业务码非 0 时判官方是否会照播」这一个用途。
+     */
+    private static boolean hasAnyVideoModel(JSONObject json) {
+        return hasVideoModelIn(json.optJSONObject("data"), 0);
+    }
+
+    private static boolean hasVideoModelIn(JSONObject node, int depth) {
+        if (node == null || node.length() == 0 || depth > 3) return false;
+        if (nonEmptyVideoList(node)) return true;
+        Object vm = node.opt("video_model");
+        JSONObject model = null;
+        if (vm instanceof JSONObject) {
+            model = (JSONObject) vm;
+        } else if (vm instanceof String) {
+            try {
+                model = new JSONObject((String) vm);
+            } catch (Exception ignore) {
+                // video_model 不是合法 JSON 就当作没有
+            }
+        }
+        if (model != null && nonEmptyVideoList(model)) return true;
+        java.util.Iterator<String> keys = node.keys();
+        while (keys.hasNext()) {
+            Object v = node.opt(keys.next());
+            if (v instanceof JSONObject && hasVideoModelIn((JSONObject) v, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static boolean nonEmptyVideoList(JSONObject node) {
+        org.json.JSONArray list = node.optJSONArray("video_list");
+        return list != null && list.length() > 0;
     }
 
     /** 官方取流请求的 15 个常规头（X-SS-STUB 按实际发送体算）。 */
