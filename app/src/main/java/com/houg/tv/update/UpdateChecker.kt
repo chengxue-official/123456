@@ -381,6 +381,11 @@ object UpdateChecker {
                 AppLog.d(TAG, "下载失败 $url 第${attempt}次: $one")
                 if (error.length > 0) error.append('\n')
                 error.append("$url 第${attempt}次：").append(one)
+                if (lastFailurePermanent) {
+                    // 403/404 换源才有意义，重试同一地址纯浪费时间。
+                    AppLog.d(TAG, "确定性失败，跳过该源剩余重试: $url")
+                    break
+                }
                 if (attempt < ATTEMPTS_PER_HOST) {
                     try {
                         Thread.sleep(RETRY_DELAY_MS)
@@ -393,8 +398,16 @@ object UpdateChecker {
         return null
     }
 
+    /**
+     * 上一次 [downloadOne] 的失败是否**确定性**（403/404/410 这类再试也不会变好的）。
+     * 由外层循环读取：确定性失败立刻换源，不再把 ATTEMPTS_PER_HOST 次机会浪费在
+     * 同一个必然失败的地址上——Gitee 对 >10MB 文件恒 403，arm64 包每次都要白试 3 次。
+     */
+    private var lastFailurePermanent = false
+
     /** 下载单个 URL 到 tmp 并改名为 target。成功返回 true，否则写 [error] 返回 false。 */
     private fun downloadOne(url: String, tmp: File, target: File, error: StringBuilder): Boolean {
+        lastFailurePermanent = false
         return try {
             target.delete()
             // —— 断点续传：已有部分文件就带 Range 接着下（EdgeOne 实测支持 206）——
@@ -414,6 +427,8 @@ object UpdateChecker {
                 }
                 if (!resp.isSuccessful) {
                     error.append("下载失败：HTTP ${resp.code()}")
+                    // 4xx 是确定性拒绝：换源，不重试同一地址。
+                    lastFailurePermanent = resp.code() in 400..499
                     return false
                 }
                 val body = resp.body()
