@@ -170,7 +170,7 @@ public final class MetasecSigner {
             }
         } catch (Throwable ignore) {
         }
-        return "1756337272796826"; // 官方抓包身份兜底
+        return "1756337272796826"; // 尚未注册时的占位（注册完成后 init 会 rebind）
     }
 
     private static String currentIid() {
@@ -182,7 +182,7 @@ public final class MetasecSigner {
             }
         } catch (Throwable ignore) {
         }
-        return "1756337273341594";
+        return "1756337273341594"; // 尚未注册时的占位（注册完成后 init 会 rebind）
     }
 
     /** 逐步初始化，每步落日志。返回 true = 全链成功。 */

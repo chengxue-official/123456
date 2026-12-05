@@ -164,7 +164,13 @@ object UpdateChecker {
                         }
                         val text = resp.body()?.string() ?: ""
                         val remote = parse(text, host)
-                            ?: return CheckResult(false, null, "update.json 格式错误")
+                        if (remote == null) {
+                            // 单个源清单坏掉不能终止整条自举链：主源被投毒/截断时
+                            // 后面的镜像才是救命的那一个。记录原因后换下一个源。
+                            errors.add("$host 清单格式错误")
+                            AppLog.d(TAG, "清单格式错误 host=$host，改试下一个源")
+                            break
+                        }
                         // 落盘清单原文：mirrors 下次并入源列表，logApi 供日志上传热切换
                         rememberManifest(context, text, host)
                         AppLog.d(TAG, "检查更新成功 host=$host 第${attempt}次 远端=${remote.versionName}")

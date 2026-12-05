@@ -2743,7 +2743,9 @@ public final class NetClient {
         String rom = profile == null ? null : profile.get("rom_version");
 
         // klink_egdi 与 device_id 一一绑定：必须用本身份注册响应下发的那一份。
-        // 旧版本身份没有该字段时回退写死样例值（会空体，但至少不是崩溃）。
+        // 旧版本身份（升级用户）没有该字段——此时**宁可不带**：写死官方样例值等于
+        // 拿别人的票据配自己的 did，网关按配对失败处理，把「缺字段」伪装成
+        // 「身份被判废」，排查方向会被带偏（IDENTITY_POOL.md §3）。
         String klink = "";
         try {
             klink = DeviceRegister.klinkEgdi();
@@ -2752,8 +2754,7 @@ public final class NetClient {
         if (klink == null) klink = "";
         klink = klink.trim();
         if (klink.isEmpty()) {
-            AppLog.INSTANCE.d(TAG, "klink_egdi 缺失（旧版本身份），本次取流可能空体");
-            klink = "AAIdeeFpmykd7ht6v59qYWckHndH3IHQeNj9I_odWeLtaRCYYi7qjFv0";
+            AppLog.INSTANCE.d(TAG, "klink_egdi 缺失（旧版本身份）→ 本次不带该参数，靠签名链回退出流");
         }
 
         String[][] add = {
@@ -2812,6 +2813,7 @@ public final class NetClient {
         try (Response resp = client.newCall(rb.build()).execute()) {
             int code = resp.code();
             byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+            bytes = maybeGunzip(bytes);
             String text = new String(bytes, UTF8);
             AppLog.INSTANCE.d(TAG, "PLAYBACK -> HTTP " + code + " len=" + bytes.length
                     + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
@@ -2994,19 +2996,22 @@ public final class NetClient {
         // 这里只在「整集只有 AV1」时换一次新身份重取，普通集完全不受影响，也不会比原来
         // 「换节点重取」多打请求（原来那次重取同样要重抓 video_model）。
         if (!appBlocked.get() && AV1_ONLY_MSG.equals(appErr.getMessage())) {
-            AppLog.INSTANCE.d(TAG, "该集只下发 AV1，换新设备身份重取一次 vid=" + vid);
+            AppLog.INSTANCE.d(TAG, "该集只下发 AV1，尝试换备用身份重取一次 vid=" + vid);
             // 必须连 video_model 一起重取：缓存里的 fallback_api 指向旧身份的同一批
             // AV1 档，只重放这一跳拿到的还是 AV1。
-            invalidatePlayModel(vid);
             try {
-                // 优先切预注册的备用身份（免注册）；没有备用身份才重置 + 重新注册。
+                // 只用预注册的备用身份（免注册、免风控计数）。没有备用身份就放弃这次
+                // AV1 重取——resetIdentity+registerNow 会消耗一个新身份，而 2026-12-04
+                // 的事故正是「新注册身份一律空体」：为一个非必需的档位换新身份不划算
+                // （IDENTITY_POOL.md 漏点 1）。放弃后继续往下走网页兜底。
                 if (!DeviceRegister.switchToBackup()) {
-                    DeviceRegister.resetIdentity();
-                    DeviceRegister.registerNow(client);
+                    AppLog.INSTANCE.d(TAG, "AV1 重取跳过：无可用备用身份，不新注册身份");
+                } else {
+                    invalidatePlayModel(vid);
+                    AppLog.INSTANCE.d(TAG, "AV1 重取换身份 新 device_id=" + DeviceRegister.deviceId());
+                    Thread.sleep(300L);
+                    return appVideoModel(vid, maxHeight, allowUnsupported, appBlocked);
                 }
-                AppLog.INSTANCE.d(TAG, "AV1 重取换身份 新 device_id=" + DeviceRegister.deviceId());
-                Thread.sleep(300L);
-                return appVideoModel(vid, maxHeight, allowUnsupported, appBlocked);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } catch (Exception retryErr) {
@@ -3449,6 +3454,7 @@ public final class NetClient {
                         continue;
                     }
                     byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                    bytes = maybeGunzip(bytes);
                     if (bytes.length == 0) {
                         last = new Exception("播放地址响应为空");
                         continue;
@@ -3754,6 +3760,7 @@ public final class NetClient {
                     throw new Exception("HG建议接口 HTTP " + resp.code());
                 }
                 byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                bytes = maybeGunzip(bytes);
                 String text = new String(bytes, UTF8);
                 if (text.isEmpty()) {
                     lastError = new Exception("HG建议接口无响应");
@@ -4521,6 +4528,8 @@ public final class NetClient {
                 try (Response resp = client.newCall(rb.build()).execute()) {
                     int code = resp.code();
                     byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                    // 手写 accept-encoding 的路径拿不到 OkHttp 透明解压，这里按 magic 兜一次。
+                    bytes = maybeGunzip(bytes);
                     String text = new String(bytes, UTF8);
                     AppLog.INSTANCE.d(TAG, "POST " + path + " -> HTTP " + code
                             + " host=" + req.baseUrl
@@ -4588,6 +4597,8 @@ public final class NetClient {
                 try (Response resp = client.newCall(rb.build()).execute()) {
                     int code = resp.code();
                     byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                    // 手写 accept-encoding 的路径拿不到 OkHttp 透明解压，这里按 magic 兜一次。
+                    bytes = maybeGunzip(bytes);
                     String text = new String(bytes, UTF8);
                     AppLog.INSTANCE.d(TAG, "GET " + pathAndQuery + " -> HTTP " + code
                             + " host=" + req.baseUrl
@@ -4713,6 +4724,8 @@ public final class NetClient {
                         continue;
                     }
                     byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                    // 手写 accept-encoding 的路径拿不到 OkHttp 透明解压，这里按 magic 兜一次。
+                    bytes = maybeGunzip(bytes);
                     String text = new String(bytes, UTF8);
                     if (text.isEmpty()) {
                         lastError = new Exception("HG接口无响应");

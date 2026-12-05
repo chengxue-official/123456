@@ -594,9 +594,17 @@ public final class DeviceRegister {
                 String dev = p.getString(slot(i, "d"), "");
                 String iid = p.getString(slot(i, "i"), "");
                 long t = p.getLong(slot(i, "t"), 0L);
-                if (dev.isEmpty() || iid.isEmpty() || t <= 0L || now - t > BACKUP_TTL_MS) continue;
-                // klink_egdi 必须随身份一起切换：丢它等于换了个「缺凭据」的身份，
-                // 取流必然 200 空 body（备用池会从救命稻草变成负资产）。
+                if (dev.isEmpty() || iid.isEmpty() || t <= 0L || now - t > BACKUP_TTL_MS) {
+                    // 过期槽必须回收：storeBackup 只看「d 非空」，backupCount 却按 TTL 算，
+                    // 槽不清理就会「池满但可用为 0」，预注册永远被 maybeRefillBackupsAsync
+                    // 的 `backupCount() >= BACKUP_MAX` 挡掉（IDENTITY_POOL.md 漏点 2）。
+                    if (!dev.isEmpty()) {
+                        p.edit().remove(slot(i, "d")).remove(slot(i, "i"))
+                                .remove(slot(i, "c")).remove(slot(i, "t"))
+                                .remove(slot(i, "k")).apply();
+                    }
+                    continue;
+                }
                 save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""),
                         p.getString(slot(i, "k"), ""), true));
                 p.edit()
