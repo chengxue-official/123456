@@ -2593,12 +2593,26 @@ public final class NetClient {
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
                     + " (metasec 不可用)");
         }
-        JSONObject first = playbackV5Send(finalUrl, headers, body);
+        // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
+        JSONObject first = null;
+        V5BizException firstBiz = null;
+        try {
+            first = playbackV5Send(finalUrl, headers, body);
+        } catch (V5BizException e) {
+            // 业务码不再直接穿透：先判它是不是「签名/风控类」。
+            // 参数类（100001 ParamInvalid 等）说明网关已放行、业务层已执行过，
+            // 换签名栈只会再拿一次同样的码，白烧一次请求还多记一次风控。
+            if (!isSignatureBizCode(e.bizCode)) {
+                throw e;
+            }
+            firstBiz = e;
+        }
         // 空体兜底顺序（2026-12-05 实测）：
         // ① metasec 刚启动时 AP 列表还没采集完，Medusa 偏短可能被裁空 —— 等一次采集完成
-        //    再重签重发（只等剩余预算，且只等一次）；
-        // ② 仍空体就换自研链重打，新栈不能让用户倒退。
-        if (first == null && msSigned
+        //    再重签重发（只等剩余预算，且只等一次）；业务码回退不走这一步（码已经证明
+        //    请求过了闸门，AP 列表补全不会把 100/110 变成 0）。
+        // ② 仍空体 / 签名类业务码 → 换自研链重打一次，新栈不能让用户倒退。
+        if (first == null && firstBiz == null && msSigned
                 && com.houg.tv.sign.metasec.MetasecSigner.supported()
                 && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
             long remain = deadline - System.currentTimeMillis() - 1500L;
@@ -2623,17 +2637,93 @@ public final class NetClient {
                 }
             }
         }
-        if (first == null && msSigned) {
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 空 body，回退自研签名链重试");
-            PlaybackSignerV5.Request alt = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
-            JSONObject second = playbackV5Send(alt.url, alt.headers, body);
-            if (second != null) {
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
+        // 换栈回退只允许一次：本方法内只有这一处换签名栈重发，
+        // 分支内部不再递归、也不在回退失败后再回退第二次。
+        if (msSigned && (first == null || firstBiz != null)) {
+            AppLog.INSTANCE.d(TAG, firstBiz != null
+                    ? "PLAYBACK-V5 metasec 业务码 " + firstBiz.bizCode + "（签名类），回退自研签名链重试"
+                    : "PLAYBACK-V5 metasec 空 body，回退自研签名链重试");
+            try {
+                PlaybackSignerV5.Request alt =
+                        com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
+                // 常规头只能补齐、不能 putAll 覆盖：
+                // builtin 的 User-Agent / x-ss-req-ticket / x-reading-request /
+                // x-tt-store-region 本身参与它自己的 gorgon/argus 计算，
+                // 覆盖它们会让「签的」与「发的」不一致 → 必然还是 200 空体。
+                // 这里只补 metasec 有、builtin 没有的常规头，把两栈差异收敛到
+                // 「签名头 + 参与签名的动态头」。
+                LinkedHashMap<String, String> altHeaders = new LinkedHashMap<>(alt.headers);
+                for (Map.Entry<String, String> e : msBase.entrySet()) {
+                    if (!containsHeader(altHeaders, e.getKey())) {
+                        altHeaders.put(e.getKey(), e.getValue());
+                    }
+                }
+                JSONObject second = playbackV5Send(alt.url, altHeaders, body);
+                if (second != null) {
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
+                            + com.houg.tv.sign.SignerChain.activeBackend()
+                            + (firstBiz != null ? " 起因=业务码" + firstBiz.bizCode : " 起因=空body"));
+                    return second;
+                }
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退仍空 body signer="
                         + com.houg.tv.sign.SignerChain.activeBackend());
+            } catch (Exception e) {
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退异常 " + e.getMessage());
+                if (firstBiz != null) {
+                    throw firstBiz;
+                }
+                throw e;
             }
-            return second;
+        }
+        if (firstBiz != null) {
+            throw firstBiz;
         }
         return first;
+    }
+
+    /**
+     * v5 播放接口的业务码异常：把「签名/风控类」与「参数/内容类」区分开，回退判定要用。
+     *
+     * <p>刻意继承 RuntimeException 而不是 Exception：playbackV5Send 声明的是
+     * throws Exception，若用受检异常，外层 catch (V5BizException) 会被 javac 判成
+     * 「该异常在 try 中不可能抛出」而直接编译失败；改成非受检异常既能让
+     * catch 合法，也不需要改动任何 throws 声明。逃逸路径行为不变：
+     * fetchVideoModel 的 catch (Exception) 照样捕获它，仍是 networkErrorCount++。
+     */
+    private static final class V5BizException extends RuntimeException {
+        final int bizCode;
+
+        V5BizException(int bizCode) {
+            super("v5 播放接口业务码 " + bizCode);
+            this.bizCode = bizCode;
+        }
+    }
+
+    /**
+     * 签名/风控类业务码白名单。判定依据只有一条：出现这个码时，请求是否已经过了签名闸门。
+     *
+     * <p>官方枚举 com.dragon.read.rpc.model.VideoErr：
+     * 100 FastReject / 110 IllegalAccess / 111 HitVerifyCode / 112 AppReject 是 App 级拒绝
+     * 与验签/风控拒绝 —— 签名不合法时服务端回的就是这一类，换签名栈才有意义；
+     * 300001 I18nVideoModelRiskControlError 是风控拒绝，同理。
+     *
+     * <p>101000 ServiceError 不列入：它是服务端内部错误，重发只会放大。
+     * <p>明确排除 100001 ParamInvalid：实测 2003 次 100001 全部带
+     * debug_info=series_ids invalid / video_id invalid，说明网关已放行、业务层已执行，
+     * 换签名栈只会再拿一次同样的码。
+     */
+    private static boolean isSignatureBizCode(int code) {
+        return code == 100 || code == 110 || code == 111 || code == 112 || code == 300001;
+    }
+
+    /** header 名大小写不敏感判存在（OkHttp 的 Headers 语义）。 */
+    private static boolean containsHeader(Map<String, String> headers, String name) {
+        for (String k : headers.keySet()) {
+            if (k.equalsIgnoreCase(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2678,7 +2768,7 @@ public final class NetClient {
             JSONObject json = new JSONObject(text);
             int bizCode = json.optInt("Code", json.optInt("code", 0));
             if (bizCode != 0) {
-                throw new Exception("v5 播放接口业务码 " + bizCode);
+                throw new V5BizException(bizCode);
             }
             return json;
         }
