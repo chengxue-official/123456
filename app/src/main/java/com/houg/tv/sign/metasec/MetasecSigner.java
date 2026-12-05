@@ -1,0 +1,1040 @@
+package com.houg.tv.sign.metasec;
+
+import android.content.Context;
+import android.util.Log;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.Map;
+
+import dalvik.system.InMemoryDexClassLoader;
+
+/**
+ * 官方 libmetasec_ml.so 移植签名器（仅 D:\hongguo\HougTime-apitest 隔离验证用）。
+ *
+ * 资源：app/src/main/jniLibs/arm64-v8a/libmetasec_ml.so（官方原样提取）
+ *      app/src/main/assets/metasec/metasec_ms.bin（ms/bd/** + com.bytedance.mobsec 199 类合并 dex）
+ *
+ * 全部反射调用（本工程不引入官方类做编译期依赖），调用链照抄官方：
+ *  加载：InMemoryDexClassLoader -> System.loadLibrary("metasec_ml")
+ *  init：k3.a(16777219, 0, 0, null, appCtx)                 // 官方 i3.b
+ *        MSConfig$Builder("8662", license).setClientType(0).build()
+ *        MSManagerUtils.init(ctx, cfg) -> k3.a(67108865..)   // 官方 i3.c
+ *        取 handle：k3.a(67108866, 0, 0, null, null)
+ *  签名：k3.a(100663297, 0, handle, null, String[]{"metasec", url})   // https 分支
+ *        备用 k3.a(0x20002, 0, tsSec, "http_sign_gen_all", String[]{url})
+ *
+ * 任何一步失败都打全栈（tag MetasecPort），返回 null 让上层回退自研签名。
+ */
+public final class MetasecSigner {
+
+    private static final String TAG = "MetasecPort";
+    private static final String DEX_ASSET = "metasec/metasec_ms.bin";
+
+    /** 官方 AppProperty.getAppIdString() = String.valueOf(0x21d6)（e3.smali） */
+    public static final String OFFICIAL_APP_ID = "8662";
+
+    /** 官方 e3.smali 硬编码 license（7.4.7.32）。 */
+    private static final String LICENSE =
+            "10CS/42gNkYsyh4LRwuHcdVaVjG2i5BUsDfHUqCVBaxa/Bx60+MQutso9T7Ps/7BndgAAaVpcAAujIDjnIJHII740GgosokBd09F6HCAKmqaazJTJ2rc04TNl663tZDc6cEiCsesc73XvCq/XcM0s5BbW8VhXBjzutaaL+a9WT3a5mtor2CRVX3DT5KKaSSVqNXsH9JW+LnbyzIZeLlzHvvhhigsIgRC0K4ANnZAR49HZswPeF73VDxugL2v8aWxtx2jAA0wuFsx6fN5oMDk5aG0RMVzgu0RIyoMGQaF3LK7ezON";
+
+    private static volatile boolean initialized = false;
+    private static volatile long handle = 0L;
+    private static volatile String initError = null;
+    private static volatile String sdkVersion = "?";
+    private static volatile String stageLog = "";
+
+    private static volatile Method k3a;
+    private static volatile Class<?> k3Class;
+    private static volatile ClassLoader dexLoader;
+    /** AP 列表采集完成的就绪标志（native 回调 onApListResult 时置位）。 */
+    private static volatile boolean apListReady = false;
+    private static volatile long apListReadyElapsed = -1L;
+    /** init 起点，用于算"冷启动到就绪"的耗时。 */
+    private static volatile long initAnchorMs = 0L;
+    /** 交给 SwitchManager 的两个设置回调（官方 g3.a() 里就是这么接的）。 */
+    private static volatile Object appSetFetcher;
+    private static volatile Object appSetChecker;
+    /** 就绪之前发生过多少次签名尝试（线上评估"被时序坑到"的比例）。 */
+    private static final java.util.concurrent.atomic.AtomicInteger signBeforeReady =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private MetasecSigner() {
+    }
+
+    public static String initError() {
+        String e = initError;
+        return e == null ? "" : e;
+    }
+
+    public static String stageLog() {
+        return stageLog;
+    }
+
+    public static String sdkVersion() {
+        return sdkVersion;
+    }
+
+    /** B 组实验：0=false(默认) / 1=true；只有显式 1 才放行 AP list 采集（其它值一律当 0，F4） */
+    public static volatile int COMPLIANCE_MODE = 1;
+
+    /** F1 开关：是否允许 InMemoryDexClassLoader 回退（默认 false，防双 k3 崩） */
+    public static final boolean ALLOW_INMEMORY_DEX = false;
+
+    /**
+     * 采集档位：取值域只有 5（隐私未确认）/290（青少年）/99999（正常超额采集）。
+     * 官方 e3.java:83-118 构造时传 99999，运行期不再改；我方此前传 1 属越界值，
+     * native 会把「需要联网/需要 AP 列表/需要设备信息」的字段整段裁掉，
+     * Medusa 因此长期停在 851~861B（官方 920~971B）。见 _metasec/MSCONFIG_DIFF.md P0。
+     */
+    public static int collectMode() {
+        return COMPLIANCE_MODE == 0 ? 5 : 99999;
+    }
+
+    public static boolean ready() {
+        return initialized;
+    }
+
+    /**
+     * 当前绑定给 metasec 的身份。native 头（Gorgon/Medusa）会内嵌 device_id，
+     * 必须与请求 URL 里的 device_id 完全一致，否则网关直接静默丢弃（200 空体）。
+     * 2026-12-05 实测：official 身份 + metasec 头 → 72KB 出流；our 身份 + 同一套头 → 空体。
+     */
+    private static volatile String boundDid = null;
+    private static volatile String boundIid = null;
+
+    /**
+     * 台架身份注入（仅 bench 用）：非 null 时 native 头绑定这两个值，
+     * 用于在 40s 内验证「任意新注册 did」是否被放行，不必改 prefs 重装。
+     */
+    public static volatile String INJECT_DID = null;
+    public static volatile String INJECT_IID = null;
+
+    /** 官方 dex 里的 MSManagerUtils 类（init 成功后留存，供换身份时复用）。 */
+    private static volatile Class<?> msUtilsClass;
+
+    /**
+     * 只换身份、不重跑整链初始化。
+     *
+     * <p>MSManagerUtils.init 在同进程二次调用会返回 false（13:56 实测 rebind 后
+     * msinit=false 直接判失败），所以换 did 只能走官方 post-init setter 那条路。
+     * native 侧 boundDid 随之更新，后续签出的安全头内嵌的就是新 did。
+     */
+    private static void applyIdentityToManager() {
+        Class<?> utils = msUtilsClass;
+        if (utils == null) {
+            log("applyIdentity skip: MSManagerUtils 未就绪");
+            return;
+        }
+        try {
+            Object mgr = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
+            if (mgr == null || mgr instanceof Boolean) {
+                log("applyIdentity skip: manager=" + mgr);
+                return;
+            }
+            Class<?> mc = mgr.getClass();
+            StringBuilder sok = new StringBuilder();
+            String[][] sv = {
+                    {"setDeviceID", boundDid},
+                    {"setInstallID", boundIid},
+                    {"setBDDeviceID", boundDid},
+                    {"setMsSettingConfig", "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA=="}
+            };
+            for (String[] kv : sv) {
+                try {
+                    mc.getMethod(kv[0], String.class).invoke(mgr, kv[1]);
+                    sok.append(kv[0]).append("=ok;");
+                } catch (Throwable t) {
+                    sok.append(kv[0]).append("=FAIL;");
+                }
+            }
+            log("IDENTITY applied did=" + boundDid + " iid=" + boundIid + " " + sok);
+        } catch (Throwable t) {
+            log("applyIdentity FAIL " + Log.getStackTraceString(t));
+        }
+    }
+
+    public static String boundDid() {
+        return boundDid;
+    }
+
+    private static String currentDid() {
+        String inject = INJECT_DID;
+        if (inject != null && !inject.trim().isEmpty()) return inject.trim();
+        try {
+            if (com.houg.tv.sign.DeviceRegister.registered()) {
+                return com.houg.tv.sign.DeviceRegister.deviceId();
+            }
+        } catch (Throwable ignore) {
+        }
+        return "1756337272796826"; // 官方抓包身份兜底
+    }
+
+    private static String currentIid() {
+        String inject = INJECT_IID;
+        if (inject != null && !inject.trim().isEmpty()) return inject.trim();
+        try {
+            if (com.houg.tv.sign.DeviceRegister.registered()) {
+                return com.houg.tv.sign.DeviceRegister.installId();
+            }
+        } catch (Throwable ignore) {
+        }
+        return "1756337273341594";
+    }
+
+    /** 逐步初始化，每步落日志。返回 true = 全链成功。 */
+    public static synchronized boolean init(Context ctx) {
+        // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
+        // 若一直不重绑，native 头里嵌的 did 与 URL 里的 did 不一致，取流永远空体。
+        final String wantDid = currentDid();
+        final String wantIid = currentIid();
+        if (initialized && !wantDid.equals(boundDid)) {
+            log("IDENTITY rebind " + boundDid + " -> " + wantDid);
+            boundDid = wantDid;
+            boundIid = wantIid;
+            // ★ 不能整链重初始化：MSManagerUtils.init 在同进程二次调用返回 false
+            //（13:56 实测：rebind 后 msinit=false，bench 直接判失败）。官方换身份的做法
+            // 就是 post-init setter，这里走同一条路，native 侧 boundDid 随之更新。
+            applyIdentityToManager();
+            return true;
+        }
+        if (initialized) return true;
+        boundDid = wantDid;
+        boundIid = wantIid;
+        long t0 = System.currentTimeMillis();
+        if (initAnchorMs == 0L) initAnchorMs = t0;
+        StringBuilder stages = new StringBuilder();
+        try {
+            Context app = ctx.getApplicationContext();
+            ClassLoader cl;
+            try {
+                cl = loadOfficialDex(app);
+                stages.append("dex:").append(System.currentTimeMillis() - t0).append("ms;");
+            } catch (Throwable t) {
+                initError = "dex:" + t;
+                log("dex FAIL " + Log.getStackTraceString(t));
+                return false;
+            }
+            try {
+                Class<?> k3 = Class.forName("ms.bd.c.k3", true, cl);
+                Method a = k3.getDeclaredMethod("a",
+                        int.class, int.class, long.class, String.class, Object.class);
+                a.setAccessible(true);
+                k3a = a;
+                k3Class = k3;
+                stages.append("k3rt:").append(System.currentTimeMillis() - t0).append("ms;");
+                // F6：注册侧与使用侧必须是同一个 Class 对象（双 k3 崩溃的判别点）
+                log("k3.cl=" + k3.hashCode() + " loader=" + k3.getClassLoader()
+                        + " appLoader=" + MetasecSigner.class.getClassLoader());
+            } catch (Throwable t) {
+                initError = "k3rt:" + t;
+                log("k3 lookup FAIL " + Log.getStackTraceString(t));
+                return false;
+            }
+            try {
+                System.loadLibrary("metasec_ml");
+                // 给 libmetasec_ml 的 RegisterNatives 留准备时间（官方 JNI_OnLoad 是
+                // 异步起线程做初始化的，立刻调用会 UnsatisfiedLinkError；超 2s 即判失败）
+                long dl0 = System.currentTimeMillis();
+                boolean regOk = false;
+                while (System.currentTimeMillis() - dl0 < 2000L) {
+                    try {
+                        k3a.invoke(null, 67108867, 0, 0L, null, null);
+                        regOk = true;
+                        break;
+                    } catch (Throwable probe) {
+                        Throwable c = probe;
+                        while (c.getCause() != null) c = c.getCause();
+                        if (!(c instanceof UnsatisfiedLinkError)) {
+                            regOk = true;
+                            break;
+                        }
+                        Thread.sleep(100L);
+                    }
+                }
+                stages.append("probe:").append(regOk).append(":").append(System.currentTimeMillis() - dl0).append("ms;");
+                log("register-natives probe=" + regOk);
+                log("k3LoadedNative=" + regOk + " collectMode=" + collectMode());
+                if (!regOk) {
+                    initError = "RegisterNatives probe timeout(2s)";
+                    log("k3.a still Unresolved after 2s -> native never registered");
+                    return false;
+                }
+            } catch (Throwable t) {
+                initError = "loadLibrary:" + t;
+                log("loadLibrary FAIL " + Log.getStackTraceString(t));
+                return false;
+            }
+            try {
+                Object r = k3a.invoke(null, 16777219, 0, 0L, null, app);
+                stages.append("ninit:").append(r).append(";");
+                log("k3.a(16777219)=" + r);
+            } catch (Throwable t) {
+                initError = "nativeinit:" + t;
+                log("k3.a(16777219) FAIL " + Log.getStackTraceString(t));
+                return false;
+            }
+            boolean ok;
+            try {
+                ok = initMs(app, cl, stages);
+            } catch (Throwable t) {
+                initError = "msInit:" + Log.getStackTraceString(t);
+                log("MSManagerUtils.init FAIL " + Log.getStackTraceString(t));
+                return false;
+            }
+            stages.append("msinit:").append(ok).append(";");
+            log("MSManagerUtils.init=" + ok);
+            if (!ok) {
+                initError = "MSManagerUtils.init=false";
+                return false;
+            }
+            try {
+                Object h = k3a.invoke(null, 67108866, 0, 0L, null, null);
+                handle = (h instanceof Number) ? ((Number) h).longValue() : 0L;
+                stages.append("handle:").append(handle).append(";");
+            } catch (Throwable t) {
+                log("handle FAIL " + Log.getStackTraceString(t));
+            }
+            try {
+                Class<?> u = Class.forName("com.bytedance.mobsec.metasec.ml.MSManagerUtils", true, cl);
+                sdkVersion = String.valueOf(u.getMethod("versionInfo").invoke(null));
+            } catch (Throwable ignore) {
+            }
+            initialized = true;
+            initError = null;
+            stageLog = stages.toString();
+            log("INIT DONE " + stageLog + " sdk=" + sdkVersion);
+        final ClassLoader clF = cl;
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() { armProbe(clF, "A12s"); }
+        }, 12000L);
+            kickEventSequence(cl);
+            armSwitchManager(cl);
+            return true;
+        } catch (Throwable t) {
+            initError = t.getClass().getSimpleName() + ":" + t.getMessage();
+            log("init FAIL " + Log.getStackTraceString(t));
+            return false;
+        }
+    }
+
+    /**
+     * 产出安全头（6 个）。完全照抄官方
+     * com.bytedance.frameworks.baselib.network.http.NetworkParams.tryAddSecurityFactor：
+     *  http  分支：k3.a(50331649, 0, handle, url, String[]{k1,v1,k2,v2,...})
+     *  https 分支：headers 追加 dec("e98f5f",{65,9,103}) 与 url 后
+     *              k3.a(100663297, 0, handle, null, String[]{...,const,url})
+     * 失败返回 null（上层回退自研）。
+     */
+    public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
+        Method a = k3a;
+        if (!initialized || a == null) return null;
+        // NetworkParams 回调真正传给 native 的是 b3.a（h5 实例）的 long a 字段
+        long h = realHandle();
+        long ts = System.currentTimeMillis() / 1000L;
+        // 严格复刻官方 tryAddSecurityFactor 的第 5 参：[k1,v1,...,kn,vn,"URL",url]
+        java.util.ArrayList<String> list = new java.util.ArrayList<>();
+        if (headers != null) {
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    list.add(e.getKey());
+                    list.add(e.getValue());
+                }
+            }
+        }
+        list.add("URL");
+        list.add(url);
+        String[] arr = list.toArray(new String[0]);
+        // ★ 严格官方口径：NetworkParams.java:699 的 http/https 分支只传 [k1,v1,...,kn,vn]，
+        //   "URL"+url 只在 100663297 分支追加（700-703）。之前多塞 2 个元素 = 输入不同。
+        java.util.ArrayList<String> listS = new java.util.ArrayList<>();
+        if (headers != null) {
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    listS.add(e.getKey());
+                    listS.add(e.getValue());
+                }
+            }
+        }
+        String[] arrStrict = listS.toArray(new String[0]);
+        log("sign url=" + url + " arrPairs=" + (arr.length / 2) + " strictPairs=" + (arrStrict.length / 2));
+        long hh = realHandle();
+        log("h5.a=" + hh + " native=" + handle);
+        Map<String, String> fallback = null;
+        // Path 0（严格官方）：k3.a(50331649, 0, h5.a, url, [pairs]) —— 无 "URL" 尾对
+        if (hh != 0L) {
+            try {
+                Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
+                Map<String, String> m = pairsToMap(r, "strict3000001", System.currentTimeMillis());
+                if (m != null && isSecurity(m)) { dumpHeaders("strict3000001", m); return m; }
+                if (m != null && fallback == null) fallback = m;
+            } catch (Throwable t) {
+                log("sign[strict3000001] FAIL " + Log.getStackTraceString(t));
+            }
+        }
+        // ★ 唯一能产全 6 个安全头的调用：官方 http 分支 k3.a(50331649, 0, h5.a, url, String[]{pairs})
+        // h5.a 必须是 SDK init 时自己写入的值（1296957xx 段）；写 native session 值必崩。
+        // 所以这里【绝不】调 a3.a(long) setter，只读 realHandle() 原始值。
+        if (hh != 0L) {
+            try {
+                Object r = a.invoke(null, 50331649, 0, hh, url, arr);
+                Map<String, String> m = pairsToMap(r, "0x3000001", System.currentTimeMillis());
+                if (m != null && isSecurity(m)) { dumpHeaders("0x3000001", m); return m; }
+                if (m != null && fallback == null) fallback = m;
+            } catch (Throwable t) {
+                log("sign[0x3000001] FAIL " + Log.getStackTraceString(t));
+            }
+        }        // Path D（首选）：官方 frameSign —— k3.a(33554442, flag, sessionHandle, path, null) -> String[]{k,v,...}
+        String relPath = url;
+        try {
+            int hostEnd = url.indexOf('/', url.indexOf("//") + 2);
+            if (hostEnd > 0) relPath = url.substring(hostEnd);
+        } catch (Throwable ignore) {
+        }
+        String relNoQuery = relPath;
+        int qi = relPath.indexOf('?');
+        if (qi > 0) relNoQuery = relPath.substring(0, qi);
+        // 官方 f3.frameSign(str,i) 用的是 k3.a(67108866) 返回的 native session（字段 handle），
+        // 不是 b3.a(h5).a；两个都试，且每次调用前先落日志（native 崩了也能看到是哪个参数组）
+
+        String[] frameArgs = {relNoQuery, relPath, url};
+        String[] frameNames = {"path", "path+query", "fullUrl"};
+        long[] frameHandles = {handle};   // h5 的 long a 字段会让 native 段错误（0xdead1007/锁非法指针），只用 native session
+        for (int hi = 0; hi < frameHandles.length; hi++) {
+            if (frameHandles[hi] == 0L) continue;
+            for (int i = 0; i < frameArgs.length; i++) {
+                for (int flag = 0; flag <= 1; flag++) {
+                    String tag = "frameSign h" + (hi == 0 ? "native" : "h5") + "="
+                            + frameHandles[hi] + " flag=" + flag + " arg=" + frameNames[i];
+                    log("TRY " + tag + " str=" + frameArgs[i]);
+                    try {
+                        Object r = a.invoke(null, 33554442, flag, frameHandles[hi], frameArgs[i], null);
+                        log(tag + " -> " + (r == null ? "null"
+                                : r.getClass().getName() + " len=" + java.lang.reflect.Array.getLength(r)));
+                        Map<String, String> m = pairsToMap(r, tag, System.currentTimeMillis());
+                        if (m != null) {
+                            if (isSecurity(m)) return m;
+                            fallback = m;   // frameSign 的 frametype/lid/signinfo 不是安全头，继续找
+                        }
+                    } catch (Throwable t) {
+                        log(tag + " FAIL " + Log.getStackTraceString(t));
+                    }
+                }
+            }
+        }
+        // Path A：dyn 实测内层调用（mg5 抓到 tryAddSecurityFactor 链内的 131074/http_sign_gen_all）
+        // ——用 native handle（frameSign 已证明它有效）与 ts=X-Khronos 秒
+        try {
+            Object r = a.invoke(null, 131074, 0, ts, "http_sign_gen_all", arr);
+            Map<String, String> m = pairsToMap(r, "131074", System.currentTimeMillis());
+            if (m != null && isSecurity(m)) return m;
+            if (m != null && fallback == null) fallback = m;
+        } catch (Throwable t) {
+            log("sign[131074] FAIL " + Log.getStackTraceString(t));
+        }
+        // Path F：getFeatureHash（33554438, str=path, obj=body）
+        try {
+            Object r = a.invoke(null, 33554438, 0, handle, relNoQuery, body);
+            Map<String, String> m = pairsToMap(r, "0x2000006", System.currentTimeMillis());
+            if (m != null && isSecurity(m)) return m;
+            if (m != null && fallback == null) fallback = m;
+        } catch (Throwable t) {
+            log("sign[0x2000006] FAIL " + Log.getStackTraceString(t));
+        }
+        if (fallback != null) {
+            log("sign: 无安全头，返回 fallback(" + fallback.size() + " 项) " + fallback.keySet());
+            return fallback;
+        }
+        initError = "sign: all paths failed";
+        return null;
+    }
+
+    /** 是否含真正的安全头（X-Helios/X-Medusa 是服务端强校验项）。 */
+    private static boolean isSecurity(Map<String, String> m) {
+        return m.containsKey("X-Helios") || m.containsKey("X-Medusa")
+                || m.containsKey("X-Gorgon") || m.containsKey("X-Argus");
+    }
+
+    /** 逐头打印 + base64 解码长度（字节级对拍用）。 */
+    private static void dumpHeaders(String tag, Map<String, String> m) {
+        try {
+            String[] names = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
+            StringBuilder sb = new StringBuilder("hdrs[" + tag + "]");
+            for (String n : names) {
+                String v = m.get(n);
+                if (v == null) { sb.append(' ').append(n).append("=ABSENT"); continue; }
+                int bl = -1;
+                try { bl = android.util.Base64.decode(v, android.util.Base64.DEFAULT).length; } catch (Throwable ig) {}
+                sb.append(' ').append(n).append('=').append(v).append(" (b64=").append(v.length())
+                  .append(" raw=").append(bl).append(')');
+            }
+            log(sb.toString());
+        } catch (Throwable t) {
+            log("dumpHeaders FAIL " + t);
+        }
+    }
+
+    /** 读官方 b3.a（h5 实例）的 long a 字段（NetworkParams 回调里真正传给 native 的句柄）。 */
+    private static long realHandle() {
+        try {
+            Class<?> b3 = Class.forName("ms.bd.c.b3");
+            Object h5inst = b3.getField("a").get(null);
+            return h5inst.getClass().getField("a").getLong(h5inst);
+        } catch (Throwable t) {
+            log("realHandle FAIL " + t + " -> fallback myhandle");
+            return handle;
+        }
+    }
+
+    /** k3.a(16777217,0,0,key,salt) 官方字符串解密原语。 */
+    /** diagnostics: expose native string decrypt to confirm gate conditions. */
+    public static String decPublic(String key, byte[] salt) {
+        return dec(key, salt);
+    }
+
+    private static String dec(String key, byte[] salt) {
+        try {
+            Object o = k3a.invoke(null, 16777217, 0, 0L, key, salt);
+            return o == null ? null : String.valueOf(o);
+        } catch (Throwable t) {
+            log("dec(" + key + ") FAIL " + t);
+            return null;
+        }
+    }
+
+    /** 兼容旧入口：不带请求头。 */
+    public static synchronized Map<String, String> sign(String url, byte[] body) {
+        return sign(url, null, body);
+    }
+
+    /**
+     * 专项探针：单独跑官方 frameSign 矩阵 k3.a(33554442, flag, handle, str, null)，
+     * 不受 0x3000001 早退影响。flag=0/1 × str={path, path+query, fullUrl} × handle={native session}。
+     * 全量打印返回的键值对（含长度），用于判断它是否产 Helios/Medusa。
+     */
+    public static synchronized Map<String, String> probeFrameSign(String url) {
+        Method a = k3a;
+        if (!initialized || a == null) {
+            log("probeFrameSign skip: initialized=" + initialized);
+            return null;
+        }
+        String relPath = url;
+        try {
+            int hostEnd = url.indexOf('/', url.indexOf("//") + 2);
+            if (hostEnd > 0) relPath = url.substring(hostEnd);
+        } catch (Throwable ignore) {
+        }
+        String relNoQuery = relPath;
+        int qi = relPath.indexOf('?');
+        if (qi > 0) relNoQuery = relPath.substring(0, qi);
+        String[] args = {relNoQuery, relPath, url};
+        String[] names = {"path", "path+query", "fullUrl"};
+        Map<String, String> found = null;
+        log("probeFrameSign native=" + handle + " h5=" + realHandle());
+        for (int i = 0; i < args.length; i++) {
+            for (int flag = 0; flag <= 1; flag++) {
+                long t0 = System.currentTimeMillis();
+                String tag = "FS flag=" + flag + " arg=" + names[i];
+                try {
+                    Object r = a.invoke(null, 33554442, flag, handle, args[i], null);
+                    Map<String, String> m = pairsToMap(r, tag, t0);
+                    if (m != null && !m.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (Map.Entry<String, String> e : m.entrySet()) {
+                            sb.append(e.getKey()).append("(len=").append(e.getValue().length())
+                                    .append(")=").append(e.getValue()).append('\n');
+                        }
+                        log("FSDUMP " + tag + "\n" + sb);
+                        if (hasHeliosOrMedusa(m)) found = m;
+                    }
+                } catch (Throwable t) {
+                    log(tag + " FAIL " + t);
+                }
+            }
+        }
+        return found;
+    }
+
+    private static boolean hasHeliosOrMedusa(Map<String, String> m) {
+        for (String k : m.keySet()) {
+            if (k == null) continue;
+            String lk = k.toLowerCase();
+            if (lk.contains("helios") || lk.contains("medusa")) return true;
+        }
+        return false;
+    }
+
+    private static Map<String, String> pairsToMap(Object r, String tag, long t0) {
+        log("sign[" + tag + "] -> " + (r == null ? "null" : r.getClass().getName())
+                + " @" + (System.currentTimeMillis() - t0) + "ms");
+        StringBuilder sb = new StringBuilder();
+        Map<String, String> out = new HashMap<>();
+        if (r instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) r).entrySet()) {
+                Object k = e.getKey(), v = e.getValue();
+                if (k == null || v == null) continue;
+                String s = String.valueOf(v);
+                out.put(String.valueOf(k), s);
+                sb.append(k).append('=').append(s, 0, Math.min(30, s.length())).append(' ');
+            }
+        } else if (r instanceof String[]) {
+            String[] kv = (String[]) r;
+            for (int i = 0; i + 1 < kv.length; i += 2) {
+                if (kv[i] == null) continue;
+                String s = kv[i + 1] == null ? "" : kv[i + 1];
+                out.put(kv[i], s);
+                sb.append(kv[i]).append('=').append(s, 0, Math.min(30, s.length())).append(' ');
+            }
+        }
+        if (out.isEmpty()) {
+            initError = "sign[" + tag + "]: no pairs (" + (r == null ? "null" : r.getClass().getName()) + ")";
+            return null;
+        }
+        log("hdrs[" + tag + "]: " + sb);
+        return out;
+    }
+
+    private static void invokeIfHas(Class<?> cls, Object target, String name, String arg) {
+        try {
+            cls.getMethod(name, String.class).invoke(target, arg);
+        } catch (Throwable t) {
+            log("builder." + name + " skip: " + t);
+        }
+    }
+
+    /** 官方 e3 的初始化：MSConfig$Builder(appID, license) -> setClientType(0) -> build -> init。 */
+    private static boolean initMs(Context app, ClassLoader cl, StringBuilder stages) throws Exception {
+        Class<?> builder = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder", true, cl);
+        Object b;
+        try {
+            b = builder.getConstructor(String.class, String.class, int.class)
+                    .newInstance(OFFICIAL_APP_ID, LICENSE, 99999);
+            stages.append("ctor3:true;");
+        } catch (Throwable t) {
+            b = builder.getConstructor(String.class, String.class)
+                    .newInstance(OFFICIAL_APP_ID, LICENSE);
+            stages.append("ctor3:false;");
+        }
+        builder.getMethod("setClientType", int.class).invoke(b, 0);
+        builder.getMethod("setChannel", String.class).invoke(b, "ry_hongguo_offlinestore_11");
+        // 官方通过 setFetchedDidInterface 回调把 did/iid 喂给 SDK；这里直接静态注入同一组
+        // 官方设备号（与请求 URL 里 device_id/iid 完全一致），让 native 态与 URL 绑定一致。
+        invokeIfHas(builder, b, "setDeviceID", boundDid);
+        invokeIfHas(builder, b, "setInstallID", boundIid);
+        invokeIfHas(builder, b, "setBDDeviceID", boundDid);
+        invokeIfHas(builder, b, "setDefaultReportHost", "https://mssdk.zijieapi.com");
+        try {
+            builder.getMethod("setOVRegionType", int.class).invoke(b, 1);
+            stages.append("ovr:true;");
+        } catch (Throwable t) {
+            stages.append("ovr:false;");
+        }
+        try {
+            java.util.HashMap<String, String> ci = new java.util.HashMap<String, String>();
+            ci.put("host_aid", "8662");
+            ci.put("sdk_aid", "8662");
+            builder.getMethod("setCustomInfo", java.util.Map.class).invoke(b, ci);
+            stages.append("cstm:true;");
+        } catch (Throwable t) {
+            stages.append("cstm:false;");
+        }
+        // metasec 网络门禁实验：喂官方等价回调（did/appsettings），让 native 侧允许发请求。
+        try {
+            Class<?> didItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchedDid", true, cl);
+            Object didProxy = java.lang.reflect.Proxy.newProxyInstance(didItf.getClassLoader(), new Class<?>[]{didItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            log("DID intf " + m.getName() + " -> " + boundDid);
+                            return boundDid;
+                        }
+                    });
+            builder.getMethod("setFetchedDidInterface", didItf).invoke(b, didProxy);
+            stages.append("did:true;");
+        } catch (Throwable t) {
+            stages.append("did:false;");
+            log("setFetchedDidInterface skip: " + t);
+        }
+        try {
+            Class<?> fetchItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchAppSettingsByKey", true, cl);
+            Class<?> chkItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$ICheckAppSettingsUpdated", true, cl);
+            Object fetchProxy = java.lang.reflect.Proxy.newProxyInstance(fetchItf.getClassLoader(), new Class<?>[]{fetchItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            String key = args != null && args.length > 0 ? String.valueOf(args[0]) : "?";
+                            log("APPSETTINGS fetch key=" + key);
+                            if ("ms_settings_prefix_8".equals(key)) {
+                                return "{\"type\":0,\"value\":1}";
+                            }
+                            log("APPSETTINGS fill key=" + key + " -> 1");
+                            return "1";
+                        }
+                    });
+            Object chkProxy = java.lang.reflect.Proxy.newProxyInstance(chkItf.getClassLoader(), new Class<?>[]{chkItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            log("APPSETTINGS checkUpdated -> true");
+                            return Boolean.TRUE;
+                        }
+                    });
+            builder.getMethod("setFetchAppSettingsByKeyInterface", fetchItf).invoke(b, fetchProxy);
+            builder.getMethod("setCheckAppSettingsUpdatedInterface", chkItf).invoke(b, chkProxy);
+            appSetFetcher = fetchProxy;
+            appSetChecker = chkProxy;
+            stages.append("appset:true;");
+            log("MSARM fetch=1..18 checkUpdated=true did=" + boundDid);
+        } catch (Throwable t) {
+            stages.append("appset:false;");
+            log("appsettings intf skip: " + t);
+        }
+        // 官方 e3：setMsSettingConfig 返回固定 base64（native 解出的开关容器）
+        try {
+            Class<?> scItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IMsSettingConfig", true, cl);
+            Object scProxy = java.lang.reflect.Proxy.newProxyInstance(scItf.getClassLoader(), new Class<?>[]{scItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            log("SETTINGCONFIG -> base64(126)");
+                            return "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA==";
+                        }
+                    });
+            builder.getMethod("setMsSettingConfig", scItf).invoke(b, scProxy);
+            stages.append("scfg:true;");
+        } catch (Throwable t) {
+            stages.append("scfg:false;");
+            log("setMsSettingConfig skip: " + t);
+        }
+        // 官方 e3.a：IMsComplianceScene
+        try {
+            Class<?> csItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IMsComplianceScene", true, cl);
+            Object csProxy = java.lang.reflect.Proxy.newProxyInstance(csItf.getClassLoader(), new Class<?>[]{csItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            if ("shouldCollectApList".equals(m.getName())) {
+                                boolean cv = COMPLIANCE_MODE == 1;
+                                log("COMPLIANCE shouldCollectApList -> " + cv + " (mode=" + COMPLIANCE_MODE + ")");
+                                return Boolean.valueOf(cv);
+                            }
+                            log("COMPLIANCE " + m.getName());
+                            // 除 shouldCollectApList 外的任何回调（onApListResult 等）
+                            // = native 已经走完 AP 采集，此时签名才带完整环境。
+                            if (!apListReady) {
+                                apListReady = true;
+                                long a = initAnchorMs;
+                                apListReadyElapsed = a == 0L ? -1L
+                                        : System.currentTimeMillis() - a;
+                                log("[READY] apList ready @+" + apListReadyElapsed
+                                        + "ms (via " + m.getName() + ") signBeforeReady="
+                                        + signBeforeReady.get());
+                            }
+                            return null;
+                        }
+                    });
+            builder.getMethod("setMsComplianceScene", csItf).invoke(b, csProxy);
+            stages.append("compl:true;");
+        } catch (Throwable t) {
+            stages.append("compl:false;");
+            log("setMsComplianceScene skip: " + t);
+        }
+        // 打开 SDK 内部日志（IALogProxy），把 native 侧决策吐到 logcat
+        try {
+            Class<?> alItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IALogProxy", true, cl);
+            Object alProxy = java.lang.reflect.Proxy.newProxyInstance(alItf.getClassLoader(), new Class<?>[]{alItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            StringBuilder sb = new StringBuilder("SDKLOG ");
+                            if (args != null) {
+                                for (Object o : args) sb.append(o).append(" | ");
+                            }
+                            log(sb.toString());
+                            return null;
+                        }
+                    });
+            builder.getMethod("setALogProxy", alItf).invoke(b, alProxy);
+            stages.append("alog:true;");
+        } catch (Throwable t) {
+            stages.append("alog:false;");
+            log("setALogProxy skip: " + t);
+        }
+        Object cfg = builder.getMethod("build").invoke(b);
+        stages.append("cfg:").append(cfg != null).append(";");
+        Class<?> cfgCls = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig", true, cl);
+        Class<?> utils = Class.forName("com.bytedance.mobsec.metasec.ml.MSManagerUtils", true, cl);
+        msUtilsClass = utils;
+        Object r = utils.getMethod("init", Context.class, cfgCls).invoke(null, app, cfg);
+        log("init(" + OFFICIAL_APP_ID + ")=" + r);
+        if (COMPLIANCE_MODE != 0) {
+            try {
+                Object m3 = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
+                m3.getClass().getMethod("setCollectMode", int.class).invoke(m3, collectMode());
+                log("COLLECTMODE set " + collectMode() + " ok");
+            } catch (Throwable t) {
+                log("COLLECTMODE fail " + t);
+            }
+        }
+        // A: host spoofing via MSManager post-init setters (official 7.4.7.32 device values)
+        try {
+            Object mgr2 = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
+            if (mgr2 != null && !(mgr2 instanceof Boolean)) {
+                Class<?> mc = mgr2.getClass();
+                String[][] sv = {
+                        {"setDeviceID", boundDid},
+                        {"setInstallID", boundIid},
+                        {"setBDDeviceID", boundDid},
+                        {"setMsSettingConfig", "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA=="}
+                        // , {"setSessionID", "1756337276068000"}  // A/B: 伪造 sessionID 怀疑导致 getToken->null
+                };
+                StringBuilder sok = new StringBuilder();
+                for (int i = 0; i < sv.length; i++) {
+                    try {
+                        mc.getMethod(sv[i][0], String.class).invoke(mgr2, sv[i][1]);
+                        sok.append(sv[i][0]).append("=ok;");
+                    } catch (Throwable t) {
+                        sok.append(sv[i][0]).append("=FAIL;");
+                    }
+                }
+                stages.append("mgrset:").append(sok);
+                log("MSManager post-init setters: " + sok);
+                armProbe(cl, "A0");
+            }
+        } catch (Throwable t) {
+            log("MSManager post-init fail " + t);
+        }
+        // 主动触发 SDK 自身网络（官方在 fb3.n/e3 里调 MSManager.getToken()/report()）
+        try {
+            Object mgr = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
+            stages.append("mgr:").append(mgr != null).append(";");
+            if (mgr instanceof Boolean) {
+                log("get(appID) -> Boolean, no manager");
+            } else if (mgr != null) {
+                try {
+                    Object tok = mgr.getClass().getMethod("getToken").invoke(mgr);
+                    log("getToken -> " + tok);
+                } catch (Throwable t) {
+                    log("getToken fail: " + t);
+                }
+                try {
+                    mgr.getClass().getMethod("report", String.class).invoke(mgr, "bench");
+                    log("report(bench) invoked");
+                } catch (Throwable t) {
+                    log("report fail: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            stages.append("mgr:false;");
+            log("get(appID) fail " + t);
+        }
+        return r instanceof Boolean && (Boolean) r;
+    }
+
+    /** assets/metasec/metasec_ms.bin -> InMemoryDexClassLoader，父加载器 = app 的加载器。
+     *  F1：默认关闭 InMemory 回退。双 k3 结构会让 native RegisterNatives 绑定的 Class
+     *  （主 dexPathList 侧）与运行时反射用的 Class（InMemory 侧）不是同一个对象，
+     *  进而 native 在自建线程 FindClass 拿 null -> "java_class == null in GetStaticMethodID" abort。
+     *  宁可 init 失败也不能崩：找不到 k3 直接抛错。 */
+    private static ClassLoader loadOfficialDex(Context app) throws Exception {
+        ClassLoader mine = MetasecSigner.class.getClassLoader();
+        try {
+            Class.forName("ms.bd.c.k3", false, mine);
+            log("dexL=1 (k3 in app dexPathList; InMemoryDexClassLoader 不使用)");
+            return mine;
+        } catch (ClassNotFoundException ignore) {
+        }
+        log("dexL=2 (k3 NOT in dexPathList: 安装包缺 classes4.dex)");
+        if (!ALLOW_INMEMORY_DEX) {
+            throw new IllegalStateException(
+                    "k3 不在 dexPathList 且 InMemoryDexClassLoader 回退已被禁用(F1)；请用 build_install.ps1 注入 classes4.dex");
+        }
+        InputStream in = null;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try {
+            in = app.getAssets().open(DEX_ASSET);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        } finally {
+            if (in != null) in.close();
+        }
+        byte[] dex = bos.toByteArray();
+        log("dex bytes=" + dex.length);
+        ClassLoader cl = new InMemoryDexClassLoader(ByteBuffer.wrap(dex), mine);
+        dexLoader = cl;
+        Class.forName("ms.bd.c.k3", true, cl);
+        return cl;
+    }
+
+    private static void log(String s) {
+        Log.i(TAG, s);
+        try {
+            com.houg.tv.util.AppLog.INSTANCE.d(TAG, s);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /**
+     * 预热时序（生产路径）：init 之后立刻把"采集开关 + 业务事件"喂给 native，
+     * 让 AP 列表采集尽早开始，而不是等 12s 的慢序列。
+     * 打点：行首 [EV] / [READY]。就绪时置 apListReady。
+     */
+    /**
+     * 提前 arming SwitchManager：官方 g3.a() 要等 did/设置就绪后（实测 ~12s）才调
+     * SwitchManager.a().b(fetcher, checker)，在此之前所有 sw 查询都因
+     * "setupProxy first" 直接返回 false，AP 列表采集也就排到 12s 之后。
+     * 这里在 init 之后立刻补一次，让 switch 6/7（采集/场景开关）提前 sync。
+     */
+    private static void armSwitchManager(final ClassLoader cl) {
+        try {
+            Class<?> sw = Class.forName("com.bytedance.mobsec.metasec.core.SwitchManager", true, cl);
+            Object swi = sw.getMethod("a").invoke(null);
+            Object fetcher = appSetFetcher;
+            Object checker = appSetChecker;
+            if (swi == null || fetcher == null || checker == null) {
+                log("[ARM] skip (sw=" + (swi != null) + " fetcher=" + (fetcher != null)
+                        + " checker=" + (checker != null) + ")");
+                return;
+            }
+            Class<?> fItf = Class.forName(
+                    "com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchAppSettingsByKey", true, cl);
+            Class<?> cItf = Class.forName(
+                    "com.bytedance.mobsec.metasec.ml.MSConfig$Builder$ICheckAppSettingsUpdated", true, cl);
+            sw.getMethod("b", fItf, cItf).invoke(swi, fetcher, checker);
+            log("[ARM] SwitchManager.b() invoked @+" + sinceInit() + "ms armed="
+                    + sw.getField("c").get(swi));
+        } catch (Throwable t) {
+            log("[ARM] fail " + t);
+        }
+    }
+    private static void kickEventSequence(final ClassLoader cl) {
+        try {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Class<?> utils2 = Class.forName(
+                                "com.bytedance.mobsec.metasec.ml.MSManagerUtils", true,
+                                MetasecSigner.class.getClassLoader());
+                        Object m2 = utils2.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
+                        if (m2 == null || m2 instanceof Boolean) {
+                            log("[EV] no manager, skip");
+                            return;
+                        }
+                        Class<?> mc = m2.getClass();
+                        // 1) 先开采集，再喂事件（native 侧先知道 compliance=1 才会走 AP 分支）
+                        try {
+                            mc.getMethod("setCollectMode", int.class).invoke(m2, collectMode());
+                            log("[EV] setCollectMode(" + collectMode() + ") invoked @+"
+                                    + sinceInit() + "ms");
+                        } catch (Throwable t) {
+                            log("[EV] setCollectMode fail " + t);
+                        }
+                        // 2) 业务事件（不等 3s，压缩到 150ms，官方也只是异步上报）
+                        String[][] evs = {
+                                {"report", "login"},
+                                {"report", "reading"},
+                                {"report", "launch"}
+                        };
+                        for (int i = 0; i < evs.length; i++) {
+                            try {
+                                mc.getMethod(evs[i][0], String.class).invoke(m2, evs[i][1]);
+                                log("[EV] " + evs[i][0] + "(" + evs[i][1] + ") invoked @+"
+                                        + sinceInit() + "ms");
+                            } catch (Throwable t) {
+                                log("[EV] " + evs[i][0] + " fail " + t);
+                            }
+                            sleepQuiet(150L);
+                        }
+                        // 3) 拉 token（触发场景查询）+ 队列 flush → native 开始采集 AP
+                        try {
+                            mc.getMethod("getToken").invoke(m2);
+                            log("[EV] getToken(2) invoked @+" + sinceInit() + "ms");
+                        } catch (Throwable t) {
+                            log("[EV] getToken2 fail " + t);
+                        }
+                        try {
+                            Class<?> q = Class.forName("ms.bd.c.q", true,
+                                    MetasecSigner.class.getClassLoader());
+                            q.getMethod("b", int.class).invoke(null, 1);
+                            log("[EV] q.b(1) invoked @+" + sinceInit() + "ms");
+                        } catch (Throwable t) {
+                            log("[EV] q.b fail " + t);
+                        }
+                        // 4) 兜底：再拉一次 token / 事件，直到就绪或 8s 超时
+                        for (int i = 0; i < 16 && !apListReady; i++) {
+                            sleepQuiet(500L);
+                            if (apListReady) break;
+                            if (i == 3 || i == 7) {
+                                try {
+                                    mc.getMethod("getToken").invoke(m2);
+                                    log("[EV] getToken(retry" + i + ") @+" + sinceInit() + "ms");
+                                } catch (Throwable ignored) { }
+                            }
+                        }
+                        log("[EV] seq done @+" + sinceInit() + "ms ready=" + apListReady);
+                    } catch (Throwable t) {
+                        log("[EV] seq fail " + t);
+                    }
+                }
+            }, "ms-event-kick").start();
+        } catch (Throwable t) {
+            log("[EV] setup fail " + t);
+        }
+    }
+
+    private static long sinceInit() {
+        long a = initAnchorMs;
+        return a == 0L ? -1L : System.currentTimeMillis() - a;
+    }
+
+    private static void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
+    }
+
+    /** 播放前等 AP 采集就绪；返回是否就绪，最多等 maxMs。 */
+    public static boolean awaitApListReady(long maxMs) {
+        long t0 = System.currentTimeMillis();
+        while (!apListReady && System.currentTimeMillis() - t0 < maxMs) {
+            sleepQuiet(50L);
+        }
+        long waited = System.currentTimeMillis() - t0;
+        log("[READY] awaitApListReady -> " + apListReady + " waited=" + waited
+                + "ms (readyAt=+" + apListReadyElapsed + "ms)");
+        return apListReady;
+    }
+
+    /** 记一次"还没就绪就签名"的尝试，返回累计次数。 */
+    public static int noteSignBeforeReady() {
+        return signBeforeReady.incrementAndGet();
+    }
+
+    public static int signBeforeReadyCount() {
+        return signBeforeReady.get();
+    }
+
+    public static boolean isApListReady() {
+        return apListReady;
+    }
+
+    public static long apListReadyElapsed() {
+        return apListReadyElapsed;
+    }
+    /** [ARM] 开关门自检：直接读 SwitchManager.d 的 c(armed)/a(fetch)/b(check) 真实状态。 */
+    private static void armProbe(ClassLoader cl, String tag) {
+        try {
+            Class<?> swCls = Class.forName("com.bytedance.mobsec.metasec.core.SwitchManager", true, cl);
+            java.lang.reflect.Field fd = swCls.getField("d");
+            Object swd = fd.get(null);
+            if (swd == null) {
+                log("MSARM " + tag + " SwitchManager.d == null (never constructed)");
+                return;
+            }
+            Object armedObj = swCls.getField("c").get(swd);
+            boolean armed = ((java.util.concurrent.atomic.AtomicBoolean) armedObj).get();
+            Object fa = swCls.getField("a").get(swd);
+            Object fb = swCls.getField("b").get(swd);
+            log("MSARM " + tag + " SwitchManager.d armed=" + armed + " fetch=" + (fa != null) + " chk=" + (fb != null));
+        } catch (Throwable t) {
+            log("MSARM " + tag + " introspect fail " + t);
+        }
+    }
+
+}

@@ -139,14 +139,26 @@ public final class DeviceRegister {
         public final String installId;
         public final String deviceToken;   // 可能为空
         public final String cookieHeader;  // 拼好的 Cookie 头值（可能为空）
+        /**
+         * 注册响应里的 klink_egdi：SDK 按设备签发的不透明串，与 device_id 一一绑定。
+         * 取流 query 必须带与本请求 did 配对的那一份，否则网关静默丢弃
+         * （HTTP 200 + Content-Length 0，业务层根本没执行）。
+         */
+        public final String klinkEgdi;     // 可能为空（旧版本身份无此字段）
         public final boolean alreadyRegistered;
 
         Result(String deviceId, String installId, String deviceToken,
                String cookieHeader, boolean alreadyRegistered) {
+            this(deviceId, installId, deviceToken, cookieHeader, "", alreadyRegistered);
+        }
+
+        Result(String deviceId, String installId, String deviceToken,
+               String cookieHeader, String klinkEgdi, boolean alreadyRegistered) {
             this.deviceId = deviceId;
             this.installId = installId;
             this.deviceToken = deviceToken;
             this.cookieHeader = cookieHeader;
+            this.klinkEgdi = klinkEgdi == null ? "" : klinkEgdi;
             this.alreadyRegistered = alreadyRegistered;
         }
     }
@@ -187,6 +199,23 @@ public final class DeviceRegister {
         if (ctx == null) return "";
         try {
             return prefs().getString("cdid", "");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 当前身份对应的 klink_egdi（注册响应下发，与 device_id 一一绑定）。
+     *
+     * <p>取流 query 里的 klink_egdi 必须与 device_id 配对：用写死的官方样例值配自注册
+     * did，网关会静默丢弃（HTTP 200 + Content-Length 0）。未注册/旧版本身份返回空串，
+     * 调用方自行决定回退策略。
+     */
+    public static String klinkEgdi() {
+        Context ctx = appContext;
+        if (ctx == null) return "";
+        try {
+            return prefs().getString("registered-klink-egdi", "");
         } catch (Throwable t) {
             return "";
         }
@@ -393,7 +422,9 @@ public final class DeviceRegister {
                         + " install_id=" + iid + " body=" + excerpt(raw));
             }
             String token = jo.optString("device_token", "");
-            return new Result(dev, iid, token, cookieHeader(resp), false);
+            // klink_egdi 与 device_id 一一绑定，必须随身份一起持久化，取流 query 要用它。
+            String klink = jo.optString("klink_egdi", "");
+            return new Result(dev, iid, token, cookieHeader(resp), klink, false);
         } finally {
             resp.close();
         }
@@ -450,7 +481,8 @@ public final class DeviceRegister {
         }
         Result r = new Result(dev, iid,
                 p.getString("registered-token", ""),
-                p.getString("registered-cookie", ""), true);
+                p.getString("registered-cookie", ""),
+                p.getString("registered-klink-egdi", ""), true);
         cached = r;
         return r;
     }
@@ -499,6 +531,7 @@ public final class DeviceRegister {
                 .putString("registered-install-id", r.installId)
                 .putString("registered-token", r.deviceToken)
                 .putString("registered-cookie", r.cookieHeader)
+                .putString("registered-klink-egdi", r.klinkEgdi)
                 .putLong("registered-time", System.currentTimeMillis())
                 .apply();
     }
@@ -562,10 +595,14 @@ public final class DeviceRegister {
                 String iid = p.getString(slot(i, "i"), "");
                 long t = p.getLong(slot(i, "t"), 0L);
                 if (dev.isEmpty() || iid.isEmpty() || t <= 0L || now - t > BACKUP_TTL_MS) continue;
-                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""), true));
+                // klink_egdi 必须随身份一起切换：丢它等于换了个「缺凭据」的身份，
+                // 取流必然 200 空 body（备用池会从救命稻草变成负资产）。
+                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""),
+                        p.getString(slot(i, "k"), ""), true));
                 p.edit()
                         .remove(slot(i, "d")).remove(slot(i, "i"))
                         .remove(slot(i, "c")).remove(slot(i, "t"))
+                        .remove(slot(i, "k"))
                         .apply();
                 AppLog.INSTANCE.d("DeviceRegister", "切到备用身份 device_id=" + dev
                         + "（剩余备用 " + backupCount() + " 个）");
@@ -602,10 +639,12 @@ public final class DeviceRegister {
                 if (dev.isEmpty() || iid.isEmpty() || t <= 0L) continue;
                 long age = now - t;
                 if (age < minAgeMs) continue;
-                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""), true));
+                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""),
+                        p.getString(slot(i, "k"), ""), true));
                 p.edit()
                         .remove(slot(i, "d")).remove(slot(i, "i"))
                         .remove(slot(i, "c")).remove(slot(i, "t"))
+                        .remove(slot(i, "k"))
                         .apply();
                 AppLog.INSTANCE.d("DeviceRegister", "切到已养熟的备用身份 device_id=" + dev
                         + "（已养 " + (age / 3600000L) + " 小时），剩余备用 " + backupCount() + " 个");
@@ -658,6 +697,7 @@ public final class DeviceRegister {
                         .putString(slot(i, "d"), r.deviceId)
                         .putString(slot(i, "i"), r.installId)
                         .putString(slot(i, "c"), r.cookieHeader)
+                        .putString(slot(i, "k"), r.klinkEgdi)
                         .putLong(slot(i, "t"), System.currentTimeMillis())
                         .apply();
                 return true;

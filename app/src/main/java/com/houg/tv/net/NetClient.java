@@ -103,6 +103,15 @@ public final class NetClient {
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 "
                     + "(KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
 
+    /**
+     * 桌面 UA：网页端按 UA 分档发「免费集配额」——移动 UA 只给前 3 集，
+     * 桌面 UA（或不发 UA）给 5 集。详情页必须用桌面 UA，否则第 4/5 集连 vid
+     * 都拿不到（历史注释「accessible_episode_cnt 恒为 3」就是移动 UA 测出来的）。
+     */
+    private static final String WEB_UA_DESKTOP =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
     private static final Pattern ROUTER_DATA = Pattern.compile(
             "(?s)(?:window\\.)?_ROUTER_DATA\\s*=\\s*");
 
@@ -1688,7 +1697,9 @@ public final class NetClient {
     /** 网页版详情：seriesDetail.vid_list 字符串数组，集号按下标 + 1。 */
     private SeriesDetail webDetail(String seriesId) throws Exception {
         String url = EndpointConfig.INSTANCE.webBase() + "/detail?series_id=" + encode(seriesId);
-        JSONObject root = fetchRouterData(url);
+        // 桌面 UA：网页端按 UA 分档发免费集配额（移动 UA 3 集 / 桌面 UA 5 集），
+        // 用移动 UA 会凭空少 2 集，且第 4 集起连 vid 都拿不到。
+        JSONObject root = fetchRouterData(url, webClient, WEB_UA_DESKTOP);
         JSONObject pageObj = findLoaderPage(root, "detail_page", "detail_");
         if (pageObj == null) {
             throw new Exception("HG详情数据不可用");
@@ -1844,6 +1855,12 @@ public final class NetClient {
                     // 依次尝试：官方换路径时只改 endpoints.json，不用重新发版。
                     boolean spoofTried = false;
                     for (String v5Url : EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl())) {
+                        // 预算检查：18 条路由 × 每次最多 28s 超时会吃掉几分钟，
+                        // 用户看到的是「一直转圈」。超预算立刻收手走兜底。
+                        if (System.currentTimeMillis() >= deadline) {
+                            AppLog.INSTANCE.d(TAG, "v5 路由预算耗尽，剩余路由跳过");
+                            break;
+                        }
                         JSONObject json = null;
                         try {
                             json = playbackPostV5(v5Url, v5Body);
@@ -2447,6 +2464,12 @@ public final class NetClient {
      * @param flavor 0=本机真机档案；1=标准手机档案（Redmi 25053RT47C）；
      *               2=官方抓包档案（平板/合规字段，与 2026-11-27 抓包样本同源）。
      */
+    /**
+     * v5 播放器签名通道：优先走 metasec 原生栈（官方 libmetasec_ml.so + 官方 dex，
+     * 六头现场产出），不可用或空体时回退 {@link SignerChain}（自研 → 签名 dex → so）。
+     *
+     * <p>返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃，业务层没执行）。
+     */
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor) throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
@@ -2506,10 +2529,72 @@ public final class NetClient {
         String finalUrl = url;
         LinkedHashMap<String, String> headers;
         byte[] body = gzipPayload;
-        // 走可插拔签名链：自研 → 官方 dex → 官方 so（材料缺失自动回退）
-        PlaybackSignerV5.Request req = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
-        finalUrl = req.url;
-        headers = req.headers;
+        // ★ 2026-12-05 取流打通的关键三步（顺序不能改）：
+        // ① query 必须补齐官方那 5 个 SDK 注入参数（is_64_runtime/is_64_device/
+        //    is_x86_device/rom_version/klink_egdi），缺它们的请求被网关静默丢成
+        //    200 空体，业务层根本不执行；
+        // ② klink_egdi 必须与本次 did 配对（注册响应下发的那一份），写死官方样例值
+        //    配自注册 did 一律空体；
+        // ③ 「签什么就发什么」——常规头先备齐再整份拿去签，签完不许再 putAll 覆盖，
+        //    否则签名集合 ≠ 发送集合，同样是静默 200 空体。
+        String msUrl = url;
+        if (msUrl.indexOf('?') < 0) {
+            msUrl = msUrl + "?" + PlaybackSignerV5.encodeQuery(profile);
+        }
+        msUrl = withDeviceQuery(msUrl, profile);
+        LinkedHashMap<String, String> msBase = msRegularHeaders(gzipPayload);
+        Map<String, String> msHeaders = null;
+        try {
+            com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
+            if (!com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
+                // AP 列表采集由 native 定时器在 init 后约 17.5s 触发；采集完成前签出的
+                // Medusa 短 ~20B，服务端一律空体。宁可首播多转几秒，也不能落空。
+                boolean ready = com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(25000L);
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready);
+            }
+            msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(msUrl, msBase, gzipPayload);
+        } catch (Throwable t) {
+            AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec sign 异常", t);
+        }
+        boolean msSigned = msHeaders != null && !msHeaders.isEmpty();
+        if (msSigned) {
+            finalUrl = msUrl;
+            headers = new LinkedHashMap<>(msHeaders);
+            headers.putAll(msBase);
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=metasec headers=" + headers.size()
+                    + " pairs=" + msHeaders.size()
+                    + " boundDid=" + com.houg.tv.sign.metasec.MetasecSigner.boundDid()
+                    + " urlDid=" + profile.get("device_id"));
+        } else {
+            // 回退可插拔签名链：自研 → 官方 dex → 官方 so（材料缺失自动回退）
+            PlaybackSignerV5.Request req = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
+            finalUrl = req.url;
+            headers = req.headers;
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
+                    + " (metasec 不可用)");
+        }
+        JSONObject first = playbackV5Send(finalUrl, headers, body);
+        // 新栈不能让用户倒退：metasec 产出「200 空体」时立刻用自研链重打一次。
+        // 空体是网关行为、不是业务码，重试安全，只多一次往返。
+        if (first == null && msSigned) {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 空 body，回退自研签名链重试");
+            PlaybackSignerV5.Request alt = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
+            JSONObject second = playbackV5Send(alt.url, alt.headers, body);
+            if (second != null) {
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
+                        + com.houg.tv.sign.SignerChain.activeBackend());
+            }
+            return second;
+        }
+        return first;
+    }
+
+    /**
+     * 打一次 v5 取流请求。返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃），
+     * 由调用方决定是换签名链重试还是走兜底。
+     */
+    private JSONObject playbackV5Send(String finalUrl, Map<String, String> headers, byte[] body)
+            throws Exception {
         Request.Builder rb = new Request.Builder().url(finalUrl);
         for (Map.Entry<String, String> e : headers.entrySet()) {
             rb.header(e.getKey(), e.getValue());
@@ -2523,8 +2608,14 @@ public final class NetClient {
         try (Response resp = client.newCall(rb.build()).execute()) {
             int code = resp.code();
             byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+            // 我们的常规头里写了 accept-encoding: gzip，而 OkHttp 只在它自己添加该头时
+            // 才做透明解压——手动设头后它把原始 gzip 字节原样交给调用方。不解压就会
+            // 把「已经放行」误判成「仍然空体」（JSON 解析抛异常 → 上层报无效数据）。
+            byte[] raw = bytes;
+            bytes = maybeGunzip(bytes);
             String text = new String(bytes, UTF8);
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + bytes.length
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + raw.length
+                    + (raw.length != bytes.length ? "(gunzip " + bytes.length + ")" : "")
                     + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
             checkClockSkew(resp.header("Date"));
             if (code != 200) {
@@ -2544,6 +2635,144 @@ public final class NetClient {
             }
             return json;
         }
+    }
+
+    /** 官方取流请求的 15 个常规头（X-SS-STUB 按实际发送体算）。 */
+    private LinkedHashMap<String, String> msRegularHeaders(byte[] gzBody) {
+        LinkedHashMap<String, String> h = new LinkedHashMap<>();
+        h.put("accept", "application/json; charset=utf-8,application/x-protobuf");
+        h.put("accept-encoding", "gzip");
+        h.put("content-encoding", "gzip");
+        h.put("content-type", "application/json; charset=utf-8");
+        h.put("lc", "101");
+        h.put("passport-sdk-version", "5051452");
+        h.put("sdk-version", "2");
+        h.put("user-agent",
+                "com.phoenix.read/74732 (Linux; U; Android " + android.os.Build.VERSION.RELEASE
+                        + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
+                        + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")
+                        + ";tt-ok/3.12.13.20)");
+        h.put("x-tt-store-region", "cn-hb");
+        h.put("x-tt-store-region-src", "did");
+        h.put("x-vc-bdturing-sdk-version", "4.0.3.cn");
+        h.put("x-xs-from-web", "0");
+        h.put("x-reading-request", System.currentTimeMillis() + "-1591252686");
+        h.put("x-ss-req-ticket", String.valueOf(System.currentTimeMillis()));
+        h.put("x-ss-stub", stubOf(gzBody));
+        return h;
+    }
+
+    /**
+     * 响应体可能是 gzip 压缩体（我们手写的常规头里带 accept-encoding: gzip，
+     * OkHttp 手动设头后不再透明解压）。按 gzip magic（1f 8b）判断后解压。
+     */
+    private static byte[] maybeGunzip(byte[] b) {
+        if (b == null || b.length < 3) return b;
+        if (b[0] != 0x1f || b[1] != (byte) 0x8b) return b;
+        try (java.util.zip.GZIPInputStream gz =
+                     new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(b))) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(Math.max(1024, b.length * 4));
+            byte[] tb = new byte[8192];
+            int n;
+            while ((n = gz.read(tb)) > 0) bo.write(tb, 0, n);
+            return bo.toByteArray();
+        } catch (Throwable t) {
+            AppLog.INSTANCE.d(TAG, "gunzip FAIL " + t.getClass().getSimpleName() + ":" + t.getMessage()
+                    + " head=" + hexHead(b, 16) + " len=" + b.length);
+            return b;
+        }
+    }
+
+    /** 二进制头若干字节的 hex（排查响应编码用）。 */
+    private static String hexHead(byte[] b, int n) {
+        if (b == null) return "null";
+        int k = Math.min(n, b.length);
+        StringBuilder sb = new StringBuilder(k * 3);
+        for (int i = 0; i < k; i++) {
+            sb.append(String.format("%02x", b[i] & 0xFF));
+            if (i + 1 < k) sb.append(' ');
+        }
+        return sb.toString();
+    }
+
+    /** X-SS-STUB = 大写 MD5(实际发送的压缩体)。 */
+    private static String stubOf(byte[] body) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("MD5").digest(body);
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte x : d) {
+                sb.append(String.format("%02X", x & 0xFF));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 补齐官方 query 里的 5 个「SDK 注入」参数。缺它们的请求被网关静默丢弃
+     * （HTTP 200 + 空 body），业务层根本不执行。
+     */
+    private String withDeviceQuery(String url, Map<String, String> profile) {
+        if (url == null || url.isEmpty()) return url;
+        StringBuilder sb = new StringBuilder(url);
+        char sep = url.indexOf('?') >= 0 ? '&' : '?';
+        if (url.endsWith("&") || url.endsWith("?")) sep = '\u0000';
+
+        boolean is64Runtime = false;
+        try {
+            is64Runtime = android.os.Process.is64Bit();
+        } catch (Throwable ignore) {
+        }
+        boolean is64Device = false;
+        try {
+            is64Device = android.os.Build.SUPPORTED_64_BIT_ABIS != null
+                    && android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0;
+        } catch (Throwable ignore) {
+        }
+        boolean isX86 = false;
+        try {
+            for (String abi : android.os.Build.SUPPORTED_ABIS) {
+                if (abi != null && abi.startsWith("x86")) {
+                    isX86 = true;
+                    break;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        String rom = profile == null ? null : profile.get("rom_version");
+
+        // klink_egdi 与 device_id 一一绑定：必须用本身份注册响应下发的那一份。
+        // 旧版本身份没有该字段时回退写死样例值（会空体，但至少不是崩溃）。
+        String klink = "";
+        try {
+            klink = DeviceRegister.klinkEgdi();
+        } catch (Throwable ignore) {
+        }
+        if (klink == null) klink = "";
+        klink = klink.trim();
+        if (klink.isEmpty()) {
+            AppLog.INSTANCE.d(TAG, "klink_egdi 缺失（旧版本身份），本次取流可能空体");
+            klink = "AAIdeeFpmykd7ht6v59qYWckHndH3IHQeNj9I_odWeLtaRCYYi7qjFv0";
+        }
+
+        String[][] add = {
+                {"is_64_runtime", is64Runtime ? "true" : "false"},
+                {"is_64_device", is64Device ? "true" : "false"},
+                {"is_x86_device", isX86 ? "true" : "false"},
+                {"rom_version", rom == null || rom.isEmpty() ? null : rom},
+                {"klink_egdi", klink},
+        };
+        for (String[] kv : add) {
+            if (kv[1] == null || kv[1].isEmpty()) continue;
+            if (url.contains(kv[0] + "=")) continue;
+            if (sep != '\u0000') {
+                sb.append(sep);
+                sep = '&';
+            }
+            sb.append(kv[0]).append('=').append(android.net.Uri.encode(kv[1]));
+        }
+        return sb.toString();
     }
 
     /**
@@ -2743,11 +2972,13 @@ public final class NetClient {
         // 起播与预取下一集并发时，实例字段会被另一路请求的结果覆盖。
         AtomicBoolean appBlocked = new AtomicBoolean(false);
         // App 通道：video_model/v1（需注册身份 + Cookie）。
-        // 2026-11-01 移除网页版公开直链兜底：该直链只开放前 accessible_episode_cnt 集
-        //（实测恒为 3），第 4 集起一律 404——于是 App 通道的任何抖动（DNS 失败 /
-        // 空 body / 超时）都会被兜底那句「该集未开放免费观看」误导成版权限制
-        //（模拟器实测：第 3→4 集连播正因此弹提示，BUG-128 复盘）。
-        // 本项目口径是全剧集免费，兜底链只剩反作用；失败直接把 App 通道的真实原因上抛。
+        // 2026-11-01 曾移除网页版公开直链兜底（当时结论是「只开放前 3 集，兜底反而
+        // 把网关抖动误报成版权限制」）。2026-12-05 复核后恢复，并修正两点前提：
+        // ① 配额不是恒为 3——它按 UA 分档，桌面 UA 给 5 集，移动 UA 才给 3 集
+        //   （所以详情页改用 WEB_UA_DESKTOP 取 vid_list）；
+        // ② 兜底只在「网页 ID 体系（v1_ 前缀）」下可用，App 数字 vid 打同一地址必 404，
+        //   因此它只在 App 通道彻底失败、且本集确实是 v1_ vid 时才接管，不会掩盖
+        //   网关抖动（日志里同时保留 App 通道的真实异常）。
         Exception appErr;
         try {
             return appVideoModel(vid, maxHeight, allowUnsupported, appBlocked);
@@ -2783,6 +3014,18 @@ public final class NetClient {
             }
         }
         AppLog.INSTANCE.e(TAG, "App 取流失败 vid=" + vid, appErr);
+        // 网页公开流兜底（免签名/免身份/免 Cookie）。只在 App 通道彻底失败后才试，
+        // 且只对网页 ID 体系（v1_ 前缀）生效——数字 vid 打这条链必 404，不会误接管。
+        // 失败保持静默：App 通道的真实异常才是用户该看到的原因。
+        try {
+            VideoModel pub = webPublicStreamModel(vid);
+            if (pub != null) {
+                AppLog.INSTANCE.d(TAG, "兜底命中网页公开流 vid=" + vid);
+                return pub;
+            }
+        } catch (Exception pubErr) {
+            AppLog.INSTANCE.d(TAG, "网页公开流兜底失败 vid=" + vid + " err=" + pubErr.getMessage());
+        }
         if (appBlocked.get()) {
             // App 通道被「200 空 body」全拦 → 本机设备身份问题（非该集版权限制），
             // 文案指引用户自救（UI 按该文案显示「重试」= 换新身份，BUG-114）。
@@ -2928,6 +3171,58 @@ public final class NetClient {
             return url.replaceAll("([?&])codec_type=\\d+", "$1codec_type=1");
         }
         return url + (url.contains("?") ? "&" : "?") + "codec_type=1";
+    }
+
+    /**
+     * 网页公开流兜底：{@code GET <webBase>/video/public/<v1_vid>/360p.mp4}。
+     *
+     * <p>这条链<b>完全免签名、免身份、免 Cookie</b>，返回标准明文 H.264+AAC MP4
+     * （实测扫盒：ftyp/moov/mdat/avc1/mp4a 全命中，pssh/encv/tenc 全无 ⇒ 没有 CENC
+     * 加密）。是「App 通道被服务端判死」时唯一还能让用户看到画面的路。
+     *
+     * <p><b>只接受 {@code v1_} 前缀的 vid</b>：网页 ID 体系（{@code v1_xxx}）与 App
+     * 纯数字 vid 不通用，数字 vid 打这个地址一律 404。
+     *
+     * @return 可用时返回只含 360p 单档的 {@link VideoModel}；不可用返回 {@code null}
+     */
+    private VideoModel webPublicStreamModel(String vid) throws Exception {
+        if (vid == null) return null;
+        String v = vid.trim();
+        if (!v.startsWith("v1_")) return null;
+        String base = EndpointConfig.INSTANCE.webBase();
+        String url = base + "/video/public/" + encode(v) + "/360p.mp4";
+        Request req = new Request.Builder().url(url)
+                .header("User-Agent", WEB_UA_DESKTOP)
+                .header("Accept-Language", "zh-CN,zh;q=0.9")
+                .get()
+                .build();
+        try (Response resp = webClient.newCall(req).execute()) {
+            if (resp.code() != 200) {
+                AppLog.INSTANCE.d(TAG, "公开流不可用 HTTP " + resp.code() + " vid=" + v);
+                return null;
+            }
+            String type = resp.header("Content-Type", "");
+            long len = resp.body() == null ? -1 : resp.body().contentLength();
+            // 只有 video/mp4 且长度可观才算「真能播」，避免把 HTML 错误页交给播放器
+            if (type != null && !type.startsWith("video/")) {
+                AppLog.INSTANCE.d(TAG, "公开流返回非视频类型 " + type + " vid=" + v);
+                return null;
+            }
+            if (len >= 0 && len < 10240) {
+                AppLog.INSTANCE.d(TAG, "公开流体积异常 " + len + "B vid=" + v);
+                return null;
+            }
+        }
+        List<String> urls = new ArrayList<>();
+        urls.add(url);
+        List<Variant> variants = new ArrayList<>();
+        // 公开流只有 360p（短剧竖屏实际 360x640）
+        variants.add(new Variant("h264", 360, 640, urls, null, false));
+        java.util.Set<Integer> heights = new java.util.HashSet<>();
+        heights.add(360);
+        AppLog.INSTANCE.d(TAG, "公开流兜底可用 vid=" + v + " url=" + url);
+        return new VideoModel(v, urls, 0, base + "/", null, false,
+                variants, heights, "h264", 360);
     }
 
     /**
@@ -4339,6 +4634,11 @@ public final class NetClient {
 
     /** 同上，可指定客户端（搜索页用短超时的 {@link #searchClient}）。 */
     private JSONObject fetchRouterData(String url, OkHttpClient http) throws Exception {
+        return fetchRouterData(url, http, WEB_UA);
+    }
+
+    /** 同上，并指定 User-Agent（详情页要用桌面 UA 才拿得到 5 集配额）。 */
+    private JSONObject fetchRouterData(String url, OkHttpClient http, String ua) throws Exception {
         Exception lastError = null;
         for (int attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0) {
@@ -4350,7 +4650,7 @@ public final class NetClient {
                 }
             }
             try {
-                String html = getText(url, http);
+                String html = getText(url, http, ua);
                 if (html == null || html.isEmpty()) {
                     throw new Exception("HG接口无响应");
                 }
@@ -4385,6 +4685,11 @@ public final class NetClient {
 
     /** 同上，可指定客户端（搜索用 {@link #searchClient}，单次封顶 5s）。 */
     private String getText(String url, OkHttpClient http) throws Exception {
+        return getText(url, http, WEB_UA);
+    }
+
+    /** 同上，并指定 User-Agent（网页详情用桌面 UA 换更高的免费集配额）。 */
+    private String getText(String url, OkHttpClient http, String ua) throws Exception {
         Exception lastError = null;
         for (int attempt = 0; attempt < WEB_ATTEMPTS; attempt++) {
             if (attempt > 0) {
@@ -4397,7 +4702,7 @@ public final class NetClient {
             }
             try {
                 Request.Builder rb = new Request.Builder().url(url)
-                        .header("User-Agent", WEB_UA)
+                        .header("User-Agent", ua)
                         .header("Referer", EndpointConfig.INSTANCE.webBase() + "/")
                         .header("Accept-Language", "zh-CN,zh;q=0.9");
                 try (Response resp = http.newCall(rb.build()).execute()) {

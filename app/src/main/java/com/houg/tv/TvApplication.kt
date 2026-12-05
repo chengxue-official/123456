@@ -71,5 +71,18 @@ class TvApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         App.init(this)
+        // [metasec] 官方签名器预热（后台线程，失败不影响主链路，日志 tag=MetasecPort）。
+        // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。
+        Thread {
+            val prev = Thread.currentThread().uncaughtExceptionHandler
+            Thread.currentThread().uncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
+            try {
+                com.houg.tv.sign.metasec.MetasecSigner.init(this)
+            } catch (t: Throwable) {
+                android.util.Log.w("MetasecPort", "warmup fail", t)
+            } finally {
+                Thread.currentThread().uncaughtExceptionHandler = prev
+            }
+        }.start()
     }
 }
