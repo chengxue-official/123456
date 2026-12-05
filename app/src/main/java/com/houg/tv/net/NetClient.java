@@ -161,6 +161,9 @@ public final class NetClient {
      */
     private static final long APP_CHANNEL_BUDGET_MS = 25_000L;
 
+    /** metasec AP 列表采集的等待上限（native 定时器，实测约 17.5s 触发一次）。 */
+    private static final long METASEC_APLIST_MAX_WAIT_MS = 25_000L;
+
     /**
      * 是否允许「取流全空 body 时轮换设备身份」。
      * 2026-12-04 关掉：服务端已对新注册身份一律回 200 空 body（台架 12 组组合全空），
@@ -2559,18 +2562,11 @@ public final class NetClient {
         if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
             try {
                 com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
-                if (com.houg.tv.sign.metasec.MetasecSigner.supported()
-                        && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
-                    // AP 列表采集由 native 定时器在 init 后约 17.5s 触发；采集完成前签出的
-                    // Medusa 短 ~20B，服务端一律空体。宁可首播多转几秒，也不能落空。
-                    // 但等待必须受总预算约束：init 本身就吃掉几秒，固定 25s 会超支。
-                    long remain = deadline - System.currentTimeMillis() - 1500L;
-                    long waitMs = Math.max(0L, Math.min(25000L, remain));
-                    boolean ready = waitMs > 0L
-                            && com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(waitMs);
-                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready
-                            + " waitMs=" + waitMs);
-                }
+                // ★ 2026-12-05 实测：AP 列表还没采集完（apListReady=false）时签出的
+                // Medusa 确实短约 20B，但网关照样放行 —— 实测 200 + gunzip 25269B 真体。
+                // 原来这里无条件 awaitApListReady(25s)，日志坐实每次白等 23508ms
+                // （readyAt=+-1ms，永远等不到），等于每集起播先黑屏半分钟。
+                // 改成「先签先发」：真空体时再回来等 AP 列表重签（见 first == null 分支）。
                 if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
                     msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(msUrl, msBase, gzipPayload);
                 }
@@ -2598,8 +2594,35 @@ public final class NetClient {
                     + " (metasec 不可用)");
         }
         JSONObject first = playbackV5Send(finalUrl, headers, body);
-        // 新栈不能让用户倒退：metasec 产出「200 空体」时立刻用自研链重打一次。
-        // 空体是网关行为、不是业务码，重试安全，只多一次往返。
+        // 空体兜底顺序（2026-12-05 实测）：
+        // ① metasec 刚启动时 AP 列表还没采集完，Medusa 偏短可能被裁空 —— 等一次采集完成
+        //    再重签重发（只等剩余预算，且只等一次）；
+        // ② 仍空体就换自研链重打，新栈不能让用户倒退。
+        if (first == null && msSigned
+                && com.houg.tv.sign.metasec.MetasecSigner.supported()
+                && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
+            long remain = deadline - System.currentTimeMillis() - 1500L;
+            long waitMs = Math.max(0L, Math.min(METASEC_APLIST_MAX_WAIT_MS, remain));
+            if (waitMs > 0L) {
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，等 AP 列表再重签 waitMs=" + waitMs);
+                boolean ready = com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(waitMs);
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
+                        + (METASEC_APLIST_MAX_WAIT_MS - Math.max(0L, remain)));
+                if (ready) {
+                    Map<String, String> re = com.houg.tv.sign.metasec.MetasecSigner.sign(
+                            msUrl, msBase, gzipPayload);
+                    if (re != null && !re.isEmpty()) {
+                        LinkedHashMap<String, String> h2 = new LinkedHashMap<>(re);
+                        h2.putAll(msBase);
+                        JSONObject again = playbackV5Send(msUrl, h2, body);
+                        if (again != null) {
+                            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
+                            return again;
+                        }
+                    }
+                }
+            }
+        }
         if (first == null && msSigned) {
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 空 body，回退自研签名链重试");
             PlaybackSignerV5.Request alt = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
