@@ -13,6 +13,9 @@ import com.houg.tv.net.NetClient
 import com.houg.tv.net.SessionStore
 import com.houg.tv.util.AppLog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -27,6 +30,8 @@ import kotlinx.coroutines.withContext
 class ProfileActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    /** series_id → 卡片缓存（本次进程内有效，重复进入秒开）。 */
+    private val cache = HashMap<String, NetClient.Drama>()
     private lateinit var adapter: DramaAdapter
     private lateinit var empty: TextView
     private var tab = TAB_HISTORY
@@ -115,29 +120,51 @@ class ProfileActivity : AppCompatActivity() {
         }
     }
 
-    /** 云历史 → 剧卡片：拿 series_id 拉详情补标题封面。 */
-    private fun loadDramas(): List<NetClient.Drama> {
-        val out = ArrayList<NetClient.Drama>()
-        if (tab == TAB_HISTORY) {
-            val list = App.netClient.fetchCloudHistory(12)
-            for (it in list) {
-                try {
-                    val page = App.netClient.detail(it.seriesId)
-                    // 用当前集 vid 反查集号，副标题显示「看到第 N 集」
-                    val idx = page.episodes.firstOrNull { ep -> ep.vid == it.itemId }?.index ?: 0
-                    val remark = if (idx > 0) "看到第 " + idx + " 集" else ""
-                    out.add(NetClient.Drama.minimalWithRemark(
-                        it.seriesId, page.title, page.cover, remark))
-                } catch (e: Exception) {
-                    AppLog.d("Profile", "详情失败 " + it.seriesId + ": " + e.message)
-                }
-            }
-        } else {
-            for (e in App.watchHistory.favorites()) {
-                out.add(NetClient.Drama.minimal(e.seriesId, e.title, e.cover))
+    /** 云历史 → 剧卡片：并发拉详情，带内存缓存，避免 10 次串行等待。 */
+    private suspend fun loadDramas(): List<NetClient.Drama> {
+        if (tab == TAB_FAVORITE) {
+            return App.watchHistory.favorites().map {
+                NetClient.Drama.minimal(it.seriesId, it.title, it.cover)
             }
         }
-        return out
+        val t0 = System.currentTimeMillis()
+        val list = App.netClient.fetchCloudHistory(12)
+        // 缓存命中直接用，未命中的并发拉
+        val cached = list.map { cache[it.seriesId] }
+        val result = coroutineScope {
+            list.mapIndexed { i, item ->
+                async(Dispatchers.IO) {
+                    val hit = cached[i]
+                    if (hit != null) {
+                        val idx = 0
+                        NetClient.Drama.minimalWithRemark(
+                            hit.id, hit.title, hit.cover, remarkOf(item, hit.id))
+                    } else {
+                        try {
+                            val page = App.netClient.detail(item.seriesId)
+                            val remark = remarkOf(item, item.seriesId, page)
+                            val d = NetClient.Drama.minimalWithRemark(
+                                item.seriesId, page.title, page.cover, remark)
+                            cache[item.seriesId] = d
+                            d
+                        } catch (e: Exception) {
+                            AppLog.d("Profile", "详情失败 " + item.seriesId + ": " + e.message)
+                            null
+                        }
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
+        AppLog.d("Profile", "云历史 " + result.size + " 条，耗时 " +
+                (System.currentTimeMillis() - t0) + "ms")
+        return result
+    }
+
+    /** 用当前集 vid 反查集号。 */
+    private fun remarkOf(item: NetClient.CloudHistoryItem, seriesId: String,
+                         page: NetClient.SeriesDetail? = null): String {
+        val idx = page?.episodes?.firstOrNull { it.vid == item.itemId }?.index ?: 0
+        return if (idx > 0) "看到第 $idx 集" else ""
     }
 
     private fun openDetail(d: NetClient.Drama) {
