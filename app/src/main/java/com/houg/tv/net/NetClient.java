@@ -3141,6 +3141,108 @@ public final class NetClient {
         }
     }
 
+    /**
+     * 拉云端观看历史（需已扫码登录）。
+     *
+     * GET /reading/bookapi/read_progress/recent/v → data.data_list
+     * 每条 {book_id: series_id, progress_rate_info:[{item_id: 集 vid, read_timestamp_ms, book_type:2}]}
+     * 必须带全套 cookie；只带 sessionid_ss 会返回 error_code 13「会话过期」。
+     */
+    public java.util.List<CloudHistoryItem> fetchCloudHistory(int count) throws Exception {
+        android.content.Context ctx = com.houg.tv.App.INSTANCE.getInstance();
+        String cookie = SessionStore.cookie(ctx);
+        if (cookie.isEmpty()) throw new Exception("未登录");
+        String url = "https://api5-normal-lq.fqnovel.com/reading/bookapi/read_progress/recent/v"
+                + "?aid=8662&app_name=novelread&device_platform=android"
+                + "&version_code=74332&version_name=7.4.3.32"
+                + "&count=" + count + "&offset=0";
+        okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("Cookie", cookie);
+        try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
+            byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
+            if (raw.length == 0) throw new Exception("云历史空响应");
+            JSONObject jo = new JSONObject(new String(raw, "UTF-8"));
+            JSONObject data = jo.optJSONObject("data");
+            java.util.List<CloudHistoryItem> out = new java.util.ArrayList<>();
+            if (data == null) return out;
+            JSONArray arr = data.optJSONArray("data_list");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                JSONArray info = o.optJSONArray("progress_rate_info");
+                JSONObject first = info != null && info.length() > 0 ? info.optJSONObject(0) : null;
+                out.add(new CloudHistoryItem(o.optString("book_id"),
+                        first == null ? "" : first.optString("item_id"),
+                        first == null ? 0L : first.optLong("read_timestamp_ms"),
+                        first == null ? 0 : first.optInt("book_type")));
+            }
+            AppLog.INSTANCE.d(TAG, "云历史 " + out.size() + " 条");
+            return out;
+        }
+    }
+
+    /** 账号信息（头像/昵称/红果号），需已扫码登录。 */
+    public AccountInfo fetchAccountInfo() throws Exception {
+        android.content.Context ctx = com.houg.tv.App.INSTANCE.getInstance();
+        String cookie = SessionStore.cookie(ctx);
+        if (cookie.isEmpty()) throw new Exception("未登录");
+        String url = "https://api5-normal-lq.fqnovel.com/passport/account/info/v2/"
+                + "?aid=8662&app_name=novelread&device_platform=android&language=zh";
+        okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("Cookie", cookie);
+        try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
+            byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
+            if (raw.length == 0) throw new Exception("账号信息空响应");
+            JSONObject jo = new JSONObject(new String(raw, "UTF-8"));
+            JSONObject data = jo.optJSONObject("data");
+            if (data == null) throw new Exception("账号信息格式异常");
+            if (data.optInt("error_code") != 0) {
+                throw new Exception("账号信息错误 " + data.optInt("error_code")
+                        + " " + data.optString("description"));
+            }
+            String name = data.optString("screen_name");
+            if (name.isEmpty()) name = data.optString("user_name");
+            AccountInfo info = new AccountInfo(
+                    data.optString("avatar_url"), name,
+                    data.optString("user_id_str"), data.optString("unique_id"));
+            AppLog.INSTANCE.d(TAG, "账号信息 昵称=" + info.name + " uid=" + info.userId);
+            return info;
+        }
+    }
+
+    /** 登录账号的最小画像。 */
+    public static final class AccountInfo {
+        public final String avatarUrl;
+        public final String name;
+        public final String userId;
+        public final String uniqueId;
+
+        public AccountInfo(String avatarUrl, String name, String userId, String uniqueId) {
+            this.avatarUrl = avatarUrl;
+            this.name = name;
+            this.userId = userId;
+            this.uniqueId = uniqueId;
+        }
+    }
+
+    /** 一条云端观看记录。 */
+    public static final class CloudHistoryItem {
+        public final String seriesId;
+        public final String itemId;
+        public final long readTimestampMs;
+        public final int bookType;
+
+        public CloudHistoryItem(String seriesId, String itemId, long readTimestampMs, int bookType) {
+            this.seriesId = seriesId;
+            this.itemId = itemId;
+            this.readTimestampMs = readTimestampMs;
+            this.bookType = bookType;
+        }
+    }
+
     private JSONObject extractVideoModel(JSONObject root, String vid) {
         if (root == null) return null;
         JSONObject data = root.optJSONObject("data");

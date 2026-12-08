@@ -311,6 +311,11 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        // 扫码登录
+        findViewById<TextView>(R.id.btn_qr_login).setOnClickListener {
+            startActivity(android.content.Intent(this, QrLoginActivity::class.java))
+        }
+
         // 重置偏好：只恢复刷短剧类型偏好，收藏与观看记录不动（对齐 HGTV 的「只重置偏好」）
         findViewById<TextView>(R.id.btn_feed_reset).setOnClickListener {
             p.edit().putInt(FEED_GENRE, 0).apply()

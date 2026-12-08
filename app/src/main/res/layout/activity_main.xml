@@ -262,6 +262,21 @@
                     android:id="@+id/dock_settings_bar"
                     style="@style/DockBar" />
             </LinearLayout>
+            <LinearLayout
+                android:id="@+id/dock_profile"
+                style="@style/DockItem"
+                android:tag="profile"
+                android:layout_marginStart="24dp">
+
+                <TextView
+                    android:id="@+id/dock_profile_label"
+                    style="@style/DockLabel"
+                    android:text="@string/dock_profile" />
+
+                <View
+                    android:id="@+id/dock_profile_bar"
+                    style="@style/DockBar" />
+            </LinearLayout>
         </LinearLayout>
     </HorizontalScrollView>
 

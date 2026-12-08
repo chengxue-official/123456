@@ -65,6 +65,8 @@
     <string name="home_headline">今日主打</string>
     <string name="home_play">立即播放</string>
     <string name="home_join_list">加入影单</string>
+    <string name="set_qr_login">扫码登录</string>
+    <string name="set_qr_login_hint">用手机红果 App 扫码，登录后可同步观看记录</string>
     <string name="set_feed_pref">刷短剧偏好</string>
     <string name="set_feed_pref_hint">按类型过滤推荐流，越窄越对口味但内容更少</string>
     <string name="set_feed_reset">重置偏好</string>
@@ -83,6 +85,7 @@
     <string name="dock_home">首页</string>
     <string name="dock_fav">影单</string>
     <string name="dock_settings">设置</string>
+    <string name="dock_profile">我的</string>
     <string name="home_ep_total">全 %1$s 集</string>
 
     <!-- 收藏 -->

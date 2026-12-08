@@ -294,7 +294,8 @@ class MainActivity : AppCompatActivity() {
                 )
             },
             // 设置入口：播放偏好 / 外观形态 / 内容推荐 / 系统高级
-            "settings" to { startActivity(Intent(this, SettingsActivity::class.java)) }
+            "settings" to { startActivity(Intent(this, SettingsActivity::class.java)) },
+            "profile" to { startActivity(Intent(this, ProfileActivity::class.java)) }
         )
         data class DockEntry(val key: String, val itemId: Int, val labelId: Int, val barId: Int)
         listOf(
@@ -306,7 +307,8 @@ class MainActivity : AppCompatActivity() {
             DockEntry("search", R.id.dock_search, R.id.dock_search_label, R.id.dock_search_bar),
             DockEntry("fav", R.id.dock_fav, R.id.dock_fav_label, R.id.dock_fav_bar),
             DockEntry("history", R.id.dock_history, R.id.dock_history_label, R.id.dock_history_bar),
-            DockEntry("settings", R.id.dock_settings, R.id.dock_settings_label, R.id.dock_settings_bar)
+            DockEntry("settings", R.id.dock_settings, R.id.dock_settings_label, R.id.dock_settings_bar),
+            DockEntry("profile", R.id.dock_profile, R.id.dock_profile_label, R.id.dock_profile_bar)
         ).forEach { entry ->
             val item = findViewById<View>(entry.itemId)
             val label = item.findViewById<TextView>(entry.labelId)

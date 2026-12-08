@@ -44,6 +44,22 @@ class HistoryActivity : AppCompatActivity() {
         tabFavorite = findViewById(R.id.tab_favorite)
         btnClear = findViewById(R.id.btn_clear)
 
+        // 已登录：拉一次云端观看记录（验证登录态与接口）
+        if (com.houg.tv.net.SessionStore.loggedIn(this)) {
+            Thread {
+                try {
+                    val list = App.netClient.fetchCloudHistory(10)
+                    com.houg.tv.util.AppLog.d("History", "云端历史 " + list.size + " 条")
+                    for (it in list.take(3)) {
+                        com.houg.tv.util.AppLog.d("History",
+                            "  series=" + it.seriesId + " item=" + it.itemId + " ts=" + it.readTimestampMs)
+                    }
+                } catch (e: Exception) {
+                    com.houg.tv.util.AppLog.d("History", "云端历史失败: " + e.message)
+                }
+            }.start()
+        }
+
         tabHistory.setOnClickListener { switchTab(TAB_HISTORY) }
         tabFavorite.setOnClickListener { switchTab(TAB_FAVORITE) }
         btnClear.setOnClickListener { confirmClear() }
