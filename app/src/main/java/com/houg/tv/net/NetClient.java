@@ -633,6 +633,11 @@ public final class NetClient {
         public static Drama minimal(String id, String title, String cover) {
             return new Drama(id, title, cover, "", "", "", Collections.<String>emptyList());
         }
+
+        /** 带副标题（如「看到第 3 集」）的轻量卡片。 */
+        public static Drama minimalWithRemark(String id, String title, String cover, String remark) {
+            return new Drama(id, title, cover, "", "", remark, Collections.<String>emptyList());
+        }
     }
 
     public static final class Episode {

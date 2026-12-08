@@ -48,8 +48,11 @@ class ProfileActivity : AppCompatActivity() {
                 SessionStore.clear(this)
                 findViewById<TextView>(R.id.name).text = "未登录"
                 findViewById<TextView>(R.id.sub).text = "登录后可同步云端观看历史"
+                findViewById<TextView>(R.id.btn_login_state).text = "扫码登录"
+                findViewById<ImageView>(R.id.avatar).setImageDrawable(null)
                 adapter.submit(emptyList())
                 empty.visibility = View.VISIBLE
+                empty.text = "未登录，点右上角扫码登录"
             } else {
                 startActivity(Intent(this, QrLoginActivity::class.java))
             }
@@ -120,7 +123,11 @@ class ProfileActivity : AppCompatActivity() {
             for (it in list) {
                 try {
                     val page = App.netClient.detail(it.seriesId)
-                    out.add(NetClient.Drama.minimal(it.seriesId, page.title, page.cover))
+                    // 用当前集 vid 反查集号，副标题显示「看到第 N 集」
+                    val idx = page.episodes.firstOrNull { ep -> ep.vid == it.itemId }?.index ?: 0
+                    val remark = if (idx > 0) "看到第 " + idx + " 集" else ""
+                    out.add(NetClient.Drama.minimalWithRemark(
+                        it.seriesId, page.title, page.cover, remark))
                 } catch (e: Exception) {
                     AppLog.d("Profile", "详情失败 " + it.seriesId + ": " + e.message)
                 }
