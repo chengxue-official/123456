@@ -123,6 +123,29 @@ class ProfileActivity : AppCompatActivity() {
     /** 云历史 → 剧卡片：并发拉详情，带内存缓存，避免 10 次串行等待。 */
     private suspend fun loadDramas(): List<NetClient.Drama> {
         if (tab == TAB_FAVORITE) {
+            // 已登录用云端收藏，未登录退回本地
+            if (SessionStore.loggedIn(this)) {
+                runCatching {
+                    val favs = App.netClient.fetchCloudFavorites(50)
+                    if (favs.isNotEmpty()) {
+                        return coroutineScope {
+                            favs.map { f ->
+                                async(Dispatchers.IO) {
+                                    cache[f.seriesId] ?: try {
+                                        val page = App.netClient.detail(f.seriesId)
+                                        val d = NetClient.Drama.minimal(
+                                            f.seriesId, page.title, page.cover)
+                                        cache[f.seriesId] = d
+                                        d
+                                    } catch (e: Exception) {
+                                        null
+                                    }
+                                }
+                            }.awaitAll().filterNotNull()
+                        }
+                    }
+                }
+            }
             return App.watchHistory.favorites().map {
                 NetClient.Drama.minimal(it.seriesId, it.title, it.cover)
             }

@@ -3233,6 +3233,54 @@ public final class NetClient {
         }
     }
 
+    /**
+     * 拉云端收藏（书架）。
+     *
+     * GET /reading/bookapi/bookshelf/video/list/v → data.video_shelf_info
+     * 每条 {series_id, book_type:2, collect_time}
+     */
+    public java.util.List<CloudFavorite> fetchCloudFavorites(int count) throws Exception {
+        android.content.Context ctx = com.houg.tv.App.INSTANCE.getInstance();
+        String cookie = SessionStore.cookie(ctx);
+        if (cookie.isEmpty()) throw new Exception("未登录");
+        String url = "https://api5-normal-lq.fqnovel.com/reading/bookapi/bookshelf/video/list/v"
+                + "?aid=8662&app_name=novelread&device_platform=android"
+                + "&version_code=74332&version_name=7.4.3.32"
+                + "&count=" + count + "&offset=0";
+        okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("Cookie", cookie);
+        try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
+            byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
+            if (raw.length == 0) throw new Exception("收藏空响应");
+            JSONObject jo = new JSONObject(new String(raw, "UTF-8"));
+            JSONObject data = jo.optJSONObject("data");
+            java.util.List<CloudFavorite> out = new java.util.ArrayList<>();
+            if (data == null) return out;
+            JSONArray arr = data.optJSONArray("video_shelf_info");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                out.add(new CloudFavorite(o.optString("series_id"),
+                        o.optLong("collect_time")));
+            }
+            AppLog.INSTANCE.d(TAG, "云收藏 " + out.size() + " 条");
+            return out;
+        }
+    }
+
+    /** 一条云端收藏。 */
+    public static final class CloudFavorite {
+        public final String seriesId;
+        public final long collectTime;
+
+        public CloudFavorite(String seriesId, long collectTime) {
+            this.seriesId = seriesId;
+            this.collectTime = collectTime;
+        }
+    }
+
     /** 一条云端观看记录。 */
     public static final class CloudHistoryItem {
         public final String seriesId;
