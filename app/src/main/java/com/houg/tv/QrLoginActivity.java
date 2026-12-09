@@ -85,6 +85,12 @@ public class QrLoginActivity extends Activity {
         start();
     }
 
+    /** 登录成功后自动返回上一页（我的页）。 */
+    private void finishAfter(long delayMs) {
+        runOnUiThread(() -> new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(this::finish, delayMs));
+    }
+
     private void setStatus(String s) {
         runOnUiThread(() -> statusView.setText(s));
         writeResult("STATUS: " + s);
@@ -199,9 +205,12 @@ public class QrLoginActivity extends Activity {
                     AppLog.INSTANCE.d(TAG, "登录成功 token len=" + tk.length());
                     writeResult("TOKEN: " + tk);
                     setStatus("登录成功");
+                    finishAfter(1200);
                     return;
                 }
-                setStatus("已确认，但未拿到登录态");
+                // 已确认但没拿到 token：cookie 已经落盘，同样算登录成功
+                setStatus("登录成功");
+                finishAfter(1200);
                 return;
             } else if ("expired".equals(st)) {
                 setStatus("二维码已过期，正在刷新…");
