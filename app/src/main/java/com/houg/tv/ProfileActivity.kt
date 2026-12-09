@@ -1,6 +1,7 @@
 package com.houg.tv
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.widget.ImageView
@@ -13,28 +14,33 @@ import com.houg.tv.net.NetClient
 import com.houg.tv.net.SessionStore
 import com.houg.tv.util.AppLog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 我的（个人中心）：展示扫码登录的账号与云端观看历史。
+ * 我的（个人中心）：账号 + 历史/收藏/点赞/预约 + 全部/未看完/已看完 筛选。
  *
- * 数据来源：passport/account/info/v2（账号）+ read_progress/recent/v（云历史），
- * 都要求已扫码登录且带上全套 cookie。
+ * 历史走 read_history/list/v?book_type=2（缺 book_type 恒空），返回体已含
+ * 剧名/封面/集号/总集数，无需再查详情；分页为 count+offset，next_offset 给起点。
  */
 class ProfileActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    /** series_id → 卡片缓存（本次进程内有效，重复进入秒开）。 */
     private val cache = HashMap<String, NetClient.Drama>()
     private lateinit var adapter: DramaAdapter
     private lateinit var empty: TextView
+    private lateinit var recycler: RecyclerView
+
     private var tab = TAB_HISTORY
+    private var filter = FILTER_ALL
+    private val allDramas = ArrayList<NetClient.Drama>()
+    /** 已看完判定：最后一集且播放进度接近片尾。 */
+    private val finishedIds = HashSet<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,76 +48,113 @@ class ProfileActivity : AppCompatActivity() {
         UiScale.applyImmersive(this)
 
         findViewById<View>(R.id.btn_back).setOnClickListener { finish() }
-        empty = findViewById<TextView>(R.id.empty)
-        val recycler = findViewById<RecyclerView>(R.id.recycler)
+        empty = findViewById(R.id.empty)
+        recycler = findViewById(R.id.recycler)
         adapter = DramaAdapter { d -> openDetail(d) }
         recycler.layoutManager = GridLayoutManager(this, 3)
         recycler.adapter = adapter
 
+        findViewById<View>(R.id.tab_history).setOnClickListener { switchTab(TAB_HISTORY) }
+        findViewById<View>(R.id.tab_favorite).setOnClickListener { switchTab(TAB_FAVORITE) }
+
+        findViewById<View>(R.id.filter_all).setOnClickListener { switchFilter(FILTER_ALL) }
+        findViewById<View>(R.id.filter_unfinished).setOnClickListener { switchFilter(FILTER_UNFINISHED) }
+        findViewById<View>(R.id.filter_finished).setOnClickListener { switchFilter(FILTER_FINISHED) }
+
+        findViewById<View>(R.id.btn_refresh).setOnClickListener {
+            cache.clear()
+            load()
+        }
         findViewById<View>(R.id.btn_login_state).setOnClickListener {
             if (SessionStore.loggedIn(this)) {
                 SessionStore.clear(this)
-                findViewById<TextView>(R.id.name).text = "未登录"
-                findViewById<TextView>(R.id.sub).text = "登录后可同步云端观看历史"
-                findViewById<TextView>(R.id.btn_login_state).text = "扫码登录"
-                findViewById<ImageView>(R.id.avatar).setImageDrawable(null)
-                adapter.submit(emptyList())
-                empty.visibility = View.VISIBLE
-                empty.text = "未登录，点右上角扫码登录"
+                clearUi()
             } else {
                 startActivity(Intent(this, QrLoginActivity::class.java))
             }
         }
 
-        findViewById<View>(R.id.tab_history).setOnClickListener { switchTab(TAB_HISTORY) }
-        findViewById<View>(R.id.tab_favorite).setOnClickListener { switchTab(TAB_FAVORITE) }
-
-        load()
+        switchTab(TAB_HISTORY)
     }
 
     override fun onResume() {
         super.onResume()
-        // 从登录页返回后刷新
         if (SessionStore.loggedIn(this)) load()
+    }
+
+    private fun toast(s: String) {
+        android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun paintChip(id: Int, on: Boolean) {
+        findViewById<TextView>(id).apply {
+            isSelected = on
+            setTextColor(if (on) getColor(R.color.text_primary) else getColor(R.color.text_secondary))
+        }
     }
 
     private fun switchTab(t: Int) {
         tab = t
-        findViewById<TextView>(R.id.tab_history).setTextColor(
-            if (t == TAB_HISTORY) getColor(R.color.text_primary) else getColor(R.color.text_secondary))
-        findViewById<TextView>(R.id.tab_favorite).setTextColor(
-            if (t == TAB_FAVORITE) getColor(R.color.text_primary) else getColor(R.color.text_secondary))
+        paintChip(R.id.tab_history, t == TAB_HISTORY)
+        paintChip(R.id.tab_favorite, t == TAB_FAVORITE)
         load()
+    }
+
+    private fun switchFilter(f: Int) {
+        filter = f
+        paintChip(R.id.filter_all, f == FILTER_ALL)
+        paintChip(R.id.filter_unfinished, f == FILTER_UNFINISHED)
+        paintChip(R.id.filter_finished, f == FILTER_FINISHED)
+        applyFilter()
+    }
+
+    private fun applyFilter() {
+        val list = when (filter) {
+            FILTER_FINISHED -> allDramas.filter { finishedIds.contains(it.id) }
+            FILTER_UNFINISHED -> allDramas.filter { !finishedIds.contains(it.id) }
+            else -> allDramas
+        }
+        adapter.submit(list)
+        empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+        if (list.isEmpty()) empty.text = "暂无记录"
+    }
+
+    private fun clearUi() {
+        findViewById<TextView>(R.id.name).text = "未登录"
+        findViewById<TextView>(R.id.btn_login_state).text = "扫码登录"
+        findViewById<ImageView>(R.id.avatar).setImageDrawable(null)
+        allDramas.clear()
+        finishedIds.clear()
+        adapter.submit(emptyList())
+        empty.visibility = View.VISIBLE
+        empty.text = "未登录，点右上角扫码登录"
     }
 
     private fun load() {
         val loggedIn = SessionStore.loggedIn(this)
-        findViewById<TextView>(R.id.btn_login_state).text = if (loggedIn) "退出登录" else "扫码登录"
+        findViewById<TextView>(R.id.btn_login_state).text =
+            if (loggedIn) "退出登录" else "扫码登录"
         if (!loggedIn) {
-            empty.visibility = View.VISIBLE
-            empty.text = "未登录，点右上角扫码登录"
-            adapter.submit(emptyList())
+            clearUi()
             return
         }
         scope.launch {
             try {
                 if (tab == TAB_HISTORY) {
-                    val info = withContext(Dispatchers.IO) { App.netClient.fetchAccountInfo() }
-                    findViewById<TextView>(R.id.name).text =
-                        info.name.ifEmpty { "已登录" }
-                    findViewById<TextView>(R.id.sub).text = "已同步云端历史"
-                    if (info.avatarUrl.isNotEmpty()) {
-                        Glide.with(this@ProfileActivity)
-                            .load(info.avatarUrl)
-                            .circleCrop()
-                            .into(findViewById(R.id.avatar))
+                    runCatching {
+                        val info = withContext(Dispatchers.IO) { App.netClient.fetchAccountInfo() }
+                        findViewById<TextView>(R.id.name).text = info.name.ifEmpty { "已登录" }
+                        if (info.avatarUrl.isNotEmpty()) {
+                            Glide.with(this@ProfileActivity)
+                                .load(info.avatarUrl).circleCrop()
+                                .into(findViewById(R.id.avatar))
+                        }
                     }
-                    AppLog.d("Profile", "账号 " + info.name)
                 }
                 val dramas = withContext(Dispatchers.IO) { loadDramas() }
-                adapter.submit(dramas)
-                empty.visibility = if (dramas.isEmpty()) View.VISIBLE else View.GONE
-                empty.text = if (dramas.isEmpty()) "暂无记录" else ""
+                allDramas.clear()
+                allDramas.addAll(dramas)
+                applyFilter()
             } catch (e: Exception) {
                 AppLog.d("Profile", "加载失败: " + e.message)
                 empty.visibility = View.VISIBLE
@@ -120,10 +163,8 @@ class ProfileActivity : AppCompatActivity() {
         }
     }
 
-    /** 云历史 → 剧卡片：并发拉详情，带内存缓存，避免 10 次串行等待。 */
     private suspend fun loadDramas(): List<NetClient.Drama> {
         if (tab == TAB_FAVORITE) {
-            // 已登录用云端收藏，未登录退回本地
             if (SessionStore.loggedIn(this)) {
                 runCatching {
                     val favs = App.netClient.fetchCloudFavorites(50)
@@ -150,44 +191,31 @@ class ProfileActivity : AppCompatActivity() {
                 NetClient.Drama.minimal(it.seriesId, it.title, it.cover)
             }
         }
-        val t0 = System.currentTimeMillis()
-        val list = App.netClient.fetchCloudHistory(12)
-        // 缓存命中直接用，未命中的并发拉
-        val cached = list.map { cache[it.seriesId] }
-        val result = coroutineScope {
-            list.mapIndexed { i, item ->
-                async(Dispatchers.IO) {
-                    val hit = cached[i]
-                    if (hit != null) {
-                        val idx = 0
-                        NetClient.Drama.minimalWithRemark(
-                            hit.id, hit.title, hit.cover, remarkOf(item, hit.id))
-                    } else {
-                        try {
-                            val page = App.netClient.detail(item.seriesId)
-                            val remark = remarkOf(item, item.seriesId, page)
-                            val d = NetClient.Drama.minimalWithRemark(
-                                item.seriesId, page.title, page.cover, remark)
-                            cache[item.seriesId] = d
-                            d
-                        } catch (e: Exception) {
-                            AppLog.d("Profile", "详情失败 " + item.seriesId + ": " + e.message)
-                            null
-                        }
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-        AppLog.d("Profile", "云历史 " + result.size + " 条，耗时 " +
-                (System.currentTimeMillis() - t0) + "ms")
-        return result
-    }
+        if (tab != TAB_HISTORY) return emptyList()
 
-    /** 用当前集 vid 反查集号。 */
-    private fun remarkOf(item: NetClient.CloudHistoryItem, seriesId: String,
-                         page: NetClient.SeriesDetail? = null): String {
-        val idx = page?.episodes?.firstOrNull { it.vid == item.itemId }?.index ?: 0
-        return if (idx > 0) "看到第 $idx 集" else ""
+        val t0 = System.currentTimeMillis()
+        val list = App.netClient.fetchCloudHistory(200, 0)
+        finishedIds.clear()
+        val out = list.map { it ->
+            val remark = buildString {
+                if (it.episodeIndex > 0) append("第").append(it.episodeIndex).append("集")
+                if (it.episodeCount > 0) {
+                    if (isNotEmpty()) append("/")
+                    append(it.episodeCount).append("集")
+                }
+                if (it.episodeIndex <= 0 && it.episodeCount <= 0) append("")
+            }
+            // 已看完：最后一集且进度接近片尾（>95%）
+            if (it.episodeCount > 0 && it.episodeIndex >= it.episodeCount &&
+                it.durationMs > 0 && it.playPositionMs * 100 / it.durationMs >= 95) {
+                finishedIds.add(it.seriesId)
+            }
+            val d = NetClient.Drama.minimalWithRemark(it.seriesId, it.title, it.cover, remark)
+            cache[it.seriesId] = d
+            d
+        }
+        AppLog.d("Profile", "云历史 " + out.size + " 条，耗时 " + (System.currentTimeMillis() - t0) + "ms")
+        return out
     }
 
     private fun openDetail(d: NetClient.Drama) {
@@ -202,5 +230,9 @@ class ProfileActivity : AppCompatActivity() {
     companion object {
         private const val TAB_HISTORY = 0
         private const val TAB_FAVORITE = 1
+
+        private const val FILTER_ALL = 0
+        private const val FILTER_UNFINISHED = 1
+        private const val FILTER_FINISHED = 2
     }
 }
