@@ -37,10 +37,7 @@ class ProfileActivity : AppCompatActivity() {
     private lateinit var recycler: RecyclerView
 
     private var tab = TAB_HISTORY
-    private var filter = FILTER_ALL
     private val allDramas = ArrayList<NetClient.Drama>()
-    /** 已看完判定：最后一集且播放进度接近片尾。 */
-    private val finishedIds = HashSet<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,9 +54,6 @@ class ProfileActivity : AppCompatActivity() {
         findViewById<View>(R.id.tab_history).setOnClickListener { switchTab(TAB_HISTORY) }
         findViewById<View>(R.id.tab_favorite).setOnClickListener { switchTab(TAB_FAVORITE) }
 
-        findViewById<View>(R.id.filter_all).setOnClickListener { switchFilter(FILTER_ALL) }
-        findViewById<View>(R.id.filter_unfinished).setOnClickListener { switchFilter(FILTER_UNFINISHED) }
-        findViewById<View>(R.id.filter_finished).setOnClickListener { switchFilter(FILTER_FINISHED) }
 
         findViewById<View>(R.id.btn_refresh).setOnClickListener {
             cache.clear()
@@ -100,23 +94,10 @@ class ProfileActivity : AppCompatActivity() {
         load()
     }
 
-    private fun switchFilter(f: Int) {
-        filter = f
-        paintChip(R.id.filter_all, f == FILTER_ALL)
-        paintChip(R.id.filter_unfinished, f == FILTER_UNFINISHED)
-        paintChip(R.id.filter_finished, f == FILTER_FINISHED)
-        applyFilter()
-    }
-
     private fun applyFilter() {
-        val list = when (filter) {
-            FILTER_FINISHED -> allDramas.filter { finishedIds.contains(it.id) }
-            FILTER_UNFINISHED -> allDramas.filter { !finishedIds.contains(it.id) }
-            else -> allDramas
-        }
-        adapter.submit(list)
-        empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-        if (list.isEmpty()) empty.text = "暂无记录"
+        adapter.submit(allDramas)
+        empty.visibility = if (allDramas.isEmpty()) View.VISIBLE else View.GONE
+        if (allDramas.isEmpty()) empty.text = "暂无记录"
     }
 
     private fun clearUi() {
@@ -124,7 +105,6 @@ class ProfileActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.btn_login_state).text = "扫码登录"
         findViewById<ImageView>(R.id.avatar).setImageDrawable(null)
         allDramas.clear()
-        finishedIds.clear()
         adapter.submit(emptyList())
         empty.visibility = View.VISIBLE
         empty.text = "未登录，点右上角扫码登录"
@@ -195,7 +175,6 @@ class ProfileActivity : AppCompatActivity() {
 
         val t0 = System.currentTimeMillis()
         val list = App.netClient.fetchCloudHistory(200, 0)
-        finishedIds.clear()
         val out = list.map { it ->
             val remark = buildString {
                 if (it.episodeIndex > 0) append("第").append(it.episodeIndex).append("集")
@@ -204,11 +183,6 @@ class ProfileActivity : AppCompatActivity() {
                     append(it.episodeCount).append("集")
                 }
                 if (it.episodeIndex <= 0 && it.episodeCount <= 0) append("")
-            }
-            // 已看完：最后一集且进度接近片尾（>95%）
-            if (it.episodeCount > 0 && it.episodeIndex >= it.episodeCount &&
-                it.durationMs > 0 && it.playPositionMs * 100 / it.durationMs >= 95) {
-                finishedIds.add(it.seriesId)
             }
             val d = NetClient.Drama.minimalWithRemark(it.seriesId, it.title, it.cover, remark)
             cache[it.seriesId] = d
@@ -231,8 +205,5 @@ class ProfileActivity : AppCompatActivity() {
         private const val TAB_HISTORY = 0
         private const val TAB_FAVORITE = 1
 
-        private const val FILTER_ALL = 0
-        private const val FILTER_UNFINISHED = 1
-        private const val FILTER_FINISHED = 2
     }
 }

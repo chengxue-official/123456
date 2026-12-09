@@ -100,45 +100,6 @@
             android:textColor="@color/text_primary"
             android:textSize="13sp" />
 
-        <TextView
-            android:id="@+id/filter_all"
-            android:layout_width="wrap_content"
-            android:layout_height="32dp"
-            android:layout_marginStart="16dp"
-            android:background="@drawable/filter_chip_bg"
-            android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
-            android:text="全部"
-            android:textColor="@color/text_primary"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/filter_unfinished"
-            android:layout_width="wrap_content"
-            android:layout_height="32dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/filter_chip_bg"
-            android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
-            android:text="未看完"
-            android:textColor="@color/text_secondary"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/filter_finished"
-            android:layout_width="wrap_content"
-            android:layout_height="32dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/filter_chip_bg"
-            android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
-            android:text="已看完"
-            android:textColor="@color/text_secondary"
-            android:textSize="11sp" />
-
         <View
             android:layout_width="0dp"
             android:layout_height="1dp"
