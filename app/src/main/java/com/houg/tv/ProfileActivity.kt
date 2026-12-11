@@ -69,6 +69,8 @@ class ProfileActivity : AppCompatActivity() {
         }
 
         switchTab(TAB_HISTORY)
+        // 进页面先把焦点给「历史」标签，遥控器才有起点
+        findViewById<View>(R.id.tab_history).requestFocus()
     }
 
     override fun onResume() {
