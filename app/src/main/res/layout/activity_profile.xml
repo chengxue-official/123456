@@ -149,6 +149,49 @@
         android:textSize="11sp" />
     </LinearLayout>
 
+    <!-- 未登录：居中大按钮（遥控器一进页面就在这上面） -->
+    <LinearLayout
+        android:id="@+id/login_panel"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:gravity="center"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="登录红果账号"
+            android:textColor="@color/text_primary"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="登录后可同步云端观看历史与收藏"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/btn_center_login"
+            android:layout_width="wrap_content"
+            android:layout_height="64dp"
+            android:layout_marginTop="28dp"
+            android:background="@drawable/chip_focus_bg"
+            android:focusable="true"
+            android:focusableInTouchMode="false"
+            android:gravity="center"
+            android:minWidth="240dp"
+            android:paddingStart="48dp"
+            android:paddingEnd="48dp"
+            android:text="扫码登录"
+            android:textColor="@color/text_primary"
+            android:textSize="19sp" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/empty"
         android:layout_width="match_parent"

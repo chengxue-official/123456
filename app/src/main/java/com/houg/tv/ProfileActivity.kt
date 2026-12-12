@@ -45,6 +45,9 @@ class ProfileActivity : AppCompatActivity() {
         UiScale.applyImmersive(this)
 
         findViewById<View>(R.id.btn_back).setOnClickListener { finish() }
+        findViewById<View>(R.id.btn_center_login).setOnClickListener {
+            startActivity(Intent(this, QrLoginActivity::class.java))
+        }
         empty = findViewById(R.id.empty)
         recycler = findViewById(R.id.recycler)
         adapter = DramaAdapter { d -> openDetail(d) }
@@ -102,24 +105,43 @@ class ProfileActivity : AppCompatActivity() {
         if (allDramas.isEmpty()) empty.text = "暂无记录"
     }
 
+    /** 未登录：只显示居中的大按钮；已登录：显示列表。 */
+    private fun showLoginPanel(show: Boolean) {
+        findViewById<View>(R.id.login_panel).visibility = if (show) View.VISIBLE else View.GONE
+        recycler.visibility = if (show) View.GONE else View.VISIBLE
+        empty.visibility = View.GONE
+        // 未登录时标签与刷新都没意义，一并隐藏，只留中间的大按钮
+        val gone = if (show) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.tab_history).visibility = gone
+        findViewById<View>(R.id.tab_favorite).visibility = gone
+        findViewById<View>(R.id.btn_refresh).visibility = gone
+        if (show) {
+            // 布局完成后再请求焦点，否则会落在「返回」上
+            findViewById<View>(R.id.btn_center_login).post {
+                findViewById<View>(R.id.btn_center_login).requestFocus()
+            }
+        }
+    }
+
     private fun clearUi() {
         findViewById<TextView>(R.id.name).text = "未登录"
-        findViewById<TextView>(R.id.btn_login_state).text = "扫码登录"
+        findViewById<TextView>(R.id.btn_login_state).visibility = View.GONE
         findViewById<ImageView>(R.id.avatar).setImageDrawable(null)
         allDramas.clear()
         adapter.submit(emptyList())
-        empty.visibility = View.VISIBLE
-        empty.text = "未登录，点右上角扫码登录"
+        showLoginPanel(true)
     }
 
     private fun load() {
         val loggedIn = SessionStore.loggedIn(this)
-        findViewById<TextView>(R.id.btn_login_state).text =
-            if (loggedIn) "退出登录" else "扫码登录"
+        findViewById<TextView>(R.id.btn_login_state).text = "退出登录"
+        findViewById<View>(R.id.btn_login_state).visibility =
+            if (loggedIn) View.VISIBLE else View.GONE
         if (!loggedIn) {
             clearUi()
             return
         }
+        showLoginPanel(false)
         scope.launch {
             try {
                 if (tab == TAB_HISTORY) {
