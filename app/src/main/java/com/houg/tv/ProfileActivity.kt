@@ -51,8 +51,14 @@ class ProfileActivity : AppCompatActivity() {
         empty = findViewById(R.id.empty)
         recycler = findViewById(R.id.recycler)
         adapter = DramaAdapter { d -> openDetail(d) }
-        recycler.layoutManager = GridLayoutManager(this, 3)
+        recycler.layoutManager = GridLayoutManager(this, 6)
         recycler.adapter = adapter
+        recycler.addItemDecoration(GridSpacingDecoration(UiScale.gapPx(this)))
+        // 电视横屏放 6 列，手机竖屏自动收窄（与首页同一套 gridPlan）
+        recycler.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            recycler.post { recomputeSpan() }
+        }
+        recycler.post { recomputeSpan() }
 
         findViewById<View>(R.id.tab_history).setOnClickListener { switchTab(TAB_HISTORY) }
         findViewById<View>(R.id.tab_favorite).setOnClickListener { switchTab(TAB_FAVORITE) }
@@ -79,6 +85,19 @@ class ProfileActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (SessionStore.loggedIn(this)) load()
+    }
+
+    /** 按可用宽度算列数：电视横屏 6 列，手机竖屏约 3 列。 */
+    private fun recomputeSpan() {
+        val avail = recycler.width - recycler.paddingLeft - recycler.paddingRight
+        if (avail <= 0) return
+        val gapPx = UiScale.gapPx(this)
+        val targetPx = (UiScale.coverWidthDp(this) * resources.displayMetrics.density).toInt()
+        val plan = gridPlan(avail, gapPx, targetPx, 2, 12)
+        val lm = recycler.layoutManager as? GridLayoutManager
+        if (lm == null || lm.spanCount != plan.columns) {
+            recycler.layoutManager = GridLayoutManager(this, plan.columns)
+        }
     }
 
     private fun toast(s: String) {
