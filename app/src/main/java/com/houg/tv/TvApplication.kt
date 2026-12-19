@@ -81,6 +81,7 @@ class TvApplication : Application() {
             val prev = Thread.currentThread().uncaughtExceptionHandler
             Thread.currentThread().uncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
             try {
+                com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(this)
                 com.houg.tv.sign.metasec.MetasecSigner.init(this)
             } catch (t: Throwable) {
                 android.util.Log.w("MetasecPort", "warmup fail", t)
