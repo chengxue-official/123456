@@ -2,6 +2,7 @@ package com.houg.tv.util
 
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import java.io.File
 import java.util.Locale
 
@@ -31,8 +32,44 @@ object DeviceInfo {
             .append(" px (").append(widthDp).append('x').append(heightDp).append(" dp, density=")
             .append(density).append(")\n")
         sb.append("CPU ABI: ").append(abis).append('\n')
+        sb.append("应用进程位数: ").append(processBitness()).append('\n')
         sb.append("总内存: ").append(totalMemoryMb()).append(" MB")
         return sb.toString()
+    }
+
+    private fun processBitness(): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (Process.is64Bit()) "64 位" else "32 位"
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                val header = ByteArray(5)
+                File("/proc/self/exe").inputStream().use { input ->
+                    var offset = 0
+                    while (offset < header.size) {
+                        val count = input.read(header, offset, header.size - offset)
+                        if (count <= 0) return "未知"
+                        offset += count
+                    }
+                }
+                val isElf = header[0] == 0x7f.toByte() &&
+                    header[1] == 'E'.code.toByte() &&
+                    header[2] == 'L'.code.toByte() &&
+                    header[3] == 'F'.code.toByte()
+                if (!isElf) {
+                    "未知"
+                } else {
+                    when (header[4].toInt() and 0xff) {
+                        1 -> "32 位"
+                        2 -> "64 位"
+                        else -> "未知"
+                    }
+                }
+            } else {
+                "未知"
+            }
+        } catch (e: Exception) {
+            "未知"
+        }
     }
 
     /**
