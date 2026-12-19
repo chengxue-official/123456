@@ -42,7 +42,6 @@ import com.houg.tv.playback.CencMp4Parser
 import com.houg.tv.playback.CencMp4Remuxer
 import com.houg.tv.playback.ClearKeyDrmCallback
 import com.houg.tv.playback.HgDataSourceFactory
-import com.houg.tv.sign.DeviceRegister
 import com.houg.tv.util.AppLog
 import com.houg.tv.util.DeviceInfo
 import kotlinx.coroutines.CoroutineScope
@@ -300,10 +299,7 @@ class PlayerActivity : AppCompatActivity() {
     private var spinAnimator: android.animation.ObjectAnimator? = null
     private lateinit var errorPanel: View
     private lateinit var errorText: TextView
-    /** 失败提示上的「重试」：实际是换新设备身份后重播（见 retryWithNewIdentity）。 */
     private lateinit var errorRetry: TextView
-    /** 在途的重试任务：防止用户连点重复换身份（BUG-114）。 */
-    private var retryIdentityJob: Job? = null
     private lateinit var danmakuView: DanmakuView
 
     // ===== 刷短剧（feed）模式：抖音式连续流 =====
@@ -412,12 +408,6 @@ class PlayerActivity : AppCompatActivity() {
      */
     @Volatile private var mediaCooldownUntil = 0L
     @Volatile private var mediaCooldownActive = false
-    /**
-     * 当前错误面板是否由媒体限流（429）引起：此时「重试」只重播、不换设备身份——
-     * 429 与身份无关，换身份反而在限流窗口内多发一次注册请求（QA BUG-005）。
-     * 每次 playCurrent 入口复位。
-     */
-    @Volatile private var retryLimited429 = false
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -912,7 +902,7 @@ class PlayerActivity : AppCompatActivity() {
         errorPanel = findViewById(R.id.error_panel)
         errorText = findViewById(R.id.error_text)
         errorRetry = findViewById(R.id.btn_error_retry)
-        errorRetry.setOnClickListener { retryWithNewIdentity() }
+        errorRetry.setOnClickListener { retryPlayback() }
         danmakuView = findViewById(R.id.danmaku_view)
 
         epPickerRoot = findViewById(R.id.ep_picker_root)
@@ -1055,11 +1045,11 @@ class PlayerActivity : AppCompatActivity() {
             // 手机端没有菜单键：菜单展开时点画面先收起菜单，其余情况维持点按暂停
             when {
                 menuPanel.visibility == View.VISIBLE -> hideMenu()
-                // 失败提示带「重试」时，点画面/按确定键 = 换新身份重播。
+                // 失败提示带「重试」时，点画面/按确定键直接重播。
                 // 注意：遥控器确定键会先被这个 click 监听消费（不会走到 onKeyDown），
                 // 所以这里必须优先判定错误态，否则 OK 键会被当成「暂停/继续」。
                 errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE ->
-                    retryWithNewIdentity()
+                    retryPlayback()
                 else -> togglePlayPause()
             }
         }
@@ -1146,7 +1136,6 @@ class PlayerActivity : AppCompatActivity() {
 
         // 起播前清掉上一集的失败标记
         currentEpisodeFailed = false
-        retryLimited429 = false
         streamingCurrent = false
         streamReady = false
 
@@ -1329,13 +1318,13 @@ class PlayerActivity : AppCompatActivity() {
                 if (limited) {
                     mediaCooldownUntil = System.currentTimeMillis() + PREFETCH_COOLDOWN_MS
                     mediaCooldownActive = true
-                    retryLimited429 = true
                 }
-                // BUG-114：身份被拒（多轮退避 + 自动换身份都失败）时给出「重试」按钮，
-                // 实际是换新设备身份后重播——用户不需要摸到日志页去按。
+                // 身份被拒（自动换身份兜底全部失败）或限流时给出「重试」按钮，
+                // 用户可直接重新播放，无需进入日志页。
                 showError(
                         when {
                             limited -> "服务器繁忙，请稍后重试"
+                            e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG -> "未获取到播放地址，请稍后重试"
                             // 内存不足：不再把英文异常甩给用户（旧版线上出现
                             // “Failed to allocate a 27994450 byte allocation”）。
                             // 解密已改流式，这里主要兜软解/系统整体内存紧张。
@@ -3319,54 +3308,20 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * 失败提示上的「重试」：实际是换新设备身份（resetIdentity + registerNow）后重播。
+     * 失败提示上的「重试」：直接重播当前内容。
      *
-     * 用户视角只关心「这个剧能看」，不需要理解「设备身份」——所以按钮与文案都只叫
-     * 「重试」，换身份这个实现细节留在代码里。仅出现在「身份被拒」失败（自动换身份
-     * 兜底全部失败）时，其他失败（断网/真版权限/解码）不给该入口，避免换身份救不了
-     * 的场景诱导用户白白重置。
-     *
-     * 电视端靠 onKeyDown 拦截确定键触发（按钮不参与焦点导航，不吞上下键切集）；
-     * 手机端直接点击。
+     * 手机端点击按钮，电视端点击画面或按确定键；按钮不参与焦点导航，
+     * 上下键切集等语义保持不变。
      */
-    private fun retryWithNewIdentity() {
-        if (retryIdentityJob?.isActive == true) return
-        errorRetry.isEnabled = false
-        errorRetry.text = getString(R.string.error_retry_doing)
-        // 429 限流与设备身份无关：只重播，不 resetIdentity/registerNow。
-        // 换身份救不了限流，还会在窗口内多发一次注册请求（QA BUG-005）。
-        if (retryLimited429) {
-            AppLog.d("PlayerActivity", "用户点「重试」→ 限流恢复，直接重播（不换设备身份）")
-            retryIdentityJob = scope.launch {
-                if (isFinishing || isDestroyed) return@launch
-                errorRetry.isEnabled = true
-                errorRetry.text = getString(R.string.error_retry)
-                errorRetry.visibility = View.GONE
-                errorPanel.visibility = View.GONE
-                playCurrent()
-            }
+    private fun retryPlayback() {
+        if (isFinishing || isDestroyed ||
+                errorPanel.visibility != View.VISIBLE ||
+                errorRetry.visibility != View.VISIBLE) {
             return
         }
-        AppLog.d("PlayerActivity", "用户点「重试」→ 换新设备身份后重播")
-        retryIdentityJob = scope.launch {
-            withContext(Dispatchers.IO) {
-                try {
-                    DeviceRegister.resetIdentity()
-                    val r = DeviceRegister.registerNow(HttpClientProvider.get())
-                    AppLog.d("PlayerActivity", "重试：新身份 device_id=" + r.deviceId)
-                } catch (t: Throwable) {
-                    // 注册失败也不拦重播：playCurrent 里的 ensureRegistered 会给出
-                    // 冷却中/网络错误等可读提示，60s 冷却天然防止狂点形成注册风暴。
-                    AppLog.e("PlayerActivity", "重试：换新身份失败，仍按原路径重播", t)
-                }
-            }
-            if (isFinishing || isDestroyed) return@launch
-            errorRetry.isEnabled = true
-            errorRetry.text = getString(R.string.error_retry)
-            errorRetry.visibility = View.GONE
-            errorPanel.visibility = View.GONE
-            playCurrent()
-        }
+        errorPanel.visibility = View.GONE
+        errorRetry.visibility = View.GONE
+        playCurrent()
     }
 
     /* ==================== 覆盖层显示 ==================== */
@@ -3722,14 +3677,14 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        // 失败提示带「重试」时：遥控器确定键 = 换新身份重播（错误态下确定键本来的
+        // 失败提示带「重试」时：遥控器确定键直接重播（错误态下确定键本来的
         // 「暂停/继续」没有意义）。按钮不参与焦点导航，上下键切集等语义保持不变。
         if (errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    retryWithNewIdentity()
+                    retryPlayback()
                     return true
                 }
             }
