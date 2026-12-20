@@ -2578,6 +2578,11 @@ public final class NetClient {
         profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
         profile.put("os_version", android.os.Build.VERSION.RELEASE);
         profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
+        // host_abi 必须跟设备能力一致：纯 32 位电视（无 64 位 ABI）却报 arm64-v8a，
+        // 与 is_64_device=false 自相矛盾，网关判设备指纹不一致直接回 200 空体。
+        // 64 位设备即使跑 32 位进程也报 arm64-v8a（HN65TAG 实测 is_64_runtime=false
+        // + is_64_device=true + host_abi=arm64-v8a 可出流）。
+        profile.put("host_abi", deviceHostAbi());
         String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
         profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
                 ? display : display + " release-keys");
@@ -2970,6 +2975,25 @@ public final class NetClient {
     }
 
     /**
+     * 本机主 ABI（用于 query 的 host_abi）：取 SUPPORTED_ABIS 第一项（首选 ABI），
+     * 缺失时按 is_64_device 兜底 arm64-v8a / armeabi-v7a。
+     */
+    private static String deviceHostAbi() {
+        try {
+            String[] abis = android.os.Build.SUPPORTED_ABIS;
+            if (abis != null && abis.length > 0 && abis[0] != null && !abis[0].isEmpty()) {
+                return abis[0];
+            }
+            if (android.os.Build.SUPPORTED_64_BIT_ABIS != null
+                    && android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0) {
+                return "arm64-v8a";
+            }
+        } catch (Throwable ignore) {
+        }
+        return "armeabi-v7a";
+    }
+
+    /**
      * 补齐官方 query 里的 5 个「SDK 注入」参数。缺它们的请求被网关静默丢弃
      * （HTTP 200 + 空 body），业务层根本不执行。
      */
@@ -3047,6 +3071,7 @@ public final class NetClient {
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
+        profile.put("host_abi", deviceHostAbi());
         playbackSigner.updateDevice(profile);
 
         // 签名必须每次重算：ts/_rticket/随机数都在变，缓存即作废。
