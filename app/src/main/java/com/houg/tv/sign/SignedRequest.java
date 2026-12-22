@@ -62,8 +62,9 @@ public final class SignedRequest {
         b.addQueryParameter("resolution", "1280*2772");
         b.addQueryParameter("dpi", "520");
         b.addQueryParameter("ac", "wifi");
-        b.addQueryParameter("device_id", deviceId());
-        b.addQueryParameter("iid", iid());
+        String dmDev = comment ? danmakuDeviceId() : null;
+        b.addQueryParameter("device_id", dmDev != null ? dmDev : deviceId());
+        b.addQueryParameter("iid", dmDev != null ? dmDev : iid());
         b.addQueryParameter("_rticket", String.valueOf(now));
 
         HttpUrl built = b.build();
@@ -75,10 +76,13 @@ public final class SignedRequest {
         h.put("X-XS-From-Web", "0");
         h.put("Sdk-Version", "2");
         h.put("Content-Type", "application/json; charset=utf-8");
-        // 注册下发的 Cookie（store-region / install_id 等），后续业务请求必须带上
-        String cookie = DeviceRegister.cookieHeader();
-        if (!cookie.isEmpty()) {
-            h.put("Cookie", cookie);
+        // 弹幕接口走质量档更高的身份，Cookie 是本设备注册下发的，与弹幕 query 身份不同，
+        // 不能带（否则按 Cookie 里的 install_id 判回低质档）。
+        if (!comment) {
+            String cookie = DeviceRegister.cookieHeader();
+            if (!cookie.isEmpty()) {
+                h.put("Cookie", cookie);
+            }
         }
 
         if (comment) {
@@ -104,6 +108,24 @@ public final class SignedRequest {
 
         this.url = built;
         this.headers = h;
+    }
+
+    /** 弹幕质量高的已注册身份（2026-12-22 实测：普通随机身份只回 5~11 条，这批稳定 127~180 条）。
+     *  仅用于弹幕接口；取流/内容接口仍走当前设备注册身份，互不影响。 */
+    private static final String[] DANMAKU_VIP_DEVICES = {
+            "4060920009744880", "401745312222875", "3869933498889721",
+            "3234600144636375", "3920181541518668", "7183937036932093",
+            "1598013963811833", "2935020102626649", "3497970056828217",
+            "2372070149986729", "3427600285324176", "9384055893226262",
+            "4725512089567620", "6647858036824717", "2330860039137921",
+    };
+
+    private static final java.util.concurrent.atomic.AtomicInteger DANMAKU_VIP_IDX =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private static String danmakuDeviceId() {
+        int idx = Math.abs(DANMAKU_VIP_IDX.getAndIncrement()) % DANMAKU_VIP_DEVICES.length;
+        return DANMAKU_VIP_DEVICES[idx];
     }
 
     public static String deviceId() { return DeviceRegister.deviceId(); }
