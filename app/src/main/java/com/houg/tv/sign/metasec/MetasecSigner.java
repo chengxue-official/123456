@@ -208,17 +208,18 @@ public final class MetasecSigner {
         // 若一直不重绑，native 头里嵌的 did 与 URL 里的 did 不一致，取流永远空体。
         final String wantDid = currentDid();
         final String wantIid = currentIid();
-        if (initialized && !wantDid.equals(boundDid)) {
-            log("IDENTITY rebind " + boundDid + " -> " + wantDid);
-            boundDid = wantDid;
-            boundIid = wantIid;
-            // ★ 不能整链重初始化：MSManagerUtils.init 在同进程二次调用返回 false
-            //（13:56 实测：rebind 后 msinit=false，bench 直接判失败）。官方换身份的做法
-            // 就是 post-init setter，这里走同一条路，native 侧 boundDid 随之更新。
-            applyIdentityToManager();
+        if (initialized) {
+            if (!wantDid.equals(boundDid) || !wantIid.equals(boundIid)) {
+                log("IDENTITY rebind " + boundDid + " -> " + wantDid);
+                boundDid = wantDid;
+                boundIid = wantIid;
+                // ★ 不能整链重初始化：MSManagerUtils.init 在同进程二次调用返回 false
+                //（13:56 实测：rebind 后 msinit=false，bench 直接判失败）。官方换身份的做法
+                // 就是 post-init setter，这里走同一条路，native 侧 boundDid 随之更新。
+                applyIdentityToManager();
+            }
             return true;
         }
-        if (initialized) return true;
         boundDid = wantDid;
         boundIid = wantIid;
         long t0 = System.currentTimeMillis();
@@ -385,6 +386,9 @@ public final class MetasecSigner {
         log("sign url=" + url + " arrPairs=" + (arr.length / 2) + " strictPairs=" + (arrStrict.length / 2));
         long hh = realHandle();
         log("h5.a=" + hh + " native=" + handle);
+        // [BLOB] 与严格初始化链等启动关键证据单独落 AppLog；每笔签名的详细头/路径
+        // 探测只进 logcat，避免 25 次重签（每次 ~6 行）把 AppLog 100k 缓冲冲光、
+        // 导致线上日志看不到 INIT DONE / [READY] 而误判为「metasec 没初始化」。
         Map<String, String> fallback = null;
         // Path 0（严格官方）：k3.a(50331649, 0, h5.a, url, [pairs]) —— 无 "URL" 尾对
         if (hh != 0L) {
@@ -888,10 +892,24 @@ public final class MetasecSigner {
 
     private static void log(String s) {
         Log.i(TAG, s);
-        try {
-            com.houg.tv.util.AppLog.INSTANCE.d(TAG, s);
-        } catch (Throwable ignore) {
+        if (critical(s)) {
+            try {
+                com.houg.tv.util.AppLog.INSTANCE.d(TAG, s);
+            } catch (Throwable ignore) {
+            }
         }
+    }
+
+    /** 只让启动/初始化/身份变更加进 AppLog，签名探测明细仅留 logcat。 */
+    private static boolean critical(String s) {
+        return s.startsWith("INIT DONE") || s.startsWith("init FAIL")
+                || s.startsWith("MSManagerUtils.init=") || s.startsWith("IDENTITY ")
+                || s.startsWith("[READY]") || s.startsWith("[EV]") || s.startsWith("[BLOB]")
+                || s.startsWith("register-natives probe=") || s.startsWith("REGISTER-NATIVES") || s.startsWith("k3.a(16777219)")
+                || s.startsWith("k3LoadedNative=") || s.startsWith("collectMode=")
+                || s.startsWith("dex FAIL") || s.startsWith("loadLibrary FAIL")
+                || s.startsWith("MSARM ") || s.startsWith("getToken ->")
+                || s.startsWith("SETTINGCONFIG ->") || s.startsWith("report(");
     }
 
     /**

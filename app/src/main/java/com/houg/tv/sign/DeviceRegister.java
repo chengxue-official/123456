@@ -495,6 +495,16 @@ public final class DeviceRegister {
                 p.getString("registered-token", ""),
                 p.getString("registered-cookie", ""),
                 p.getString("registered-klink-egdi", ""), true);
+        // 旧版本身份（升级用户）没有 klink_egdi：网关将其判为“不完整设备”
+        // 直接 200 空体，且不会在后续请求里补发。弃用并自动换新身份，
+        // 换取带 klink_egdi 的完整注册响应（与 did 一一配对）。
+        // 注意：只能清掉当前身份与客户端特征，不能 clear() 整个 prefs，
+        // 否则连同备用身份池一起抹掉（那会让「切备用身份」永远无池可用）。
+        if (r.klinkEgdi.isEmpty()) {
+            AppLog.INSTANCE.d("DeviceRegister", "设备身份缺 klink_egdi（旧版本遗留），自动换新");
+            clearIdentity();
+            return null;
+        }
         cached = r;
         return r;
     }
@@ -518,11 +528,16 @@ public final class DeviceRegister {
         }
     }
 
-    /** 清空身份持久化（供超期换新用，不动进程内状态）。 */
+    /** 清空当前身份持久化（供超期/缺 klink_egdi 换新用，不动备用身份池与进程内状态）。 */
     private static void clearIdentity() {
         Context ctx = appContext;
         if (ctx == null) return;
-        prefs().edit().clear().apply();
+        prefs().edit()
+                .remove("registered-device-id").remove("registered-install-id")
+                .remove("registered-token").remove("registered-cookie")
+                .remove("registered-klink-egdi").remove("registered-time")
+                .remove("cdid").remove("openudid").remove("clientudid")
+                .apply();
     }
 
     /** 当前身份的使用时长（毫秒）；未注册或时间未知返回 -1。供日志增强（C10）使用。 */

@@ -58,12 +58,20 @@ object App {
         AppLog.d("DeviceInfo", "启动完成。\n" + DeviceInfo.describe(app))
         // 启动即异步补注册（已注册过则直接用落盘身份）。搜索必须用注册过的
         // device_id+install_id，播放前 NetClient 还会同步兜一次。
+        // 身份落盘后立刻通知 metasec 重绑，避免后台预热线程抢先绑了官方兜底 did；
+        // 若预热已完成，则走 post-init setter 热切换（不重跑 MSManagerUtils.init）。
         Thread {
             try {
-                DeviceRegister.ensureRegistered(HttpClientProvider.get())
-                // 身份池预热：新注册身份必空（2026-12-04 服务端策略），
-                // 必须提前补注册备用身份让它「养熟」，取流全空时才有老身份可切。
-                netClient.warmIdentityPool()
+                val r = DeviceRegister.ensureRegistered(HttpClientProvider.get())
+                // 无论是否本次新注册，身份落盘后都确认 metasec 已按当前身份就绪：
+                // 后台预热线程可能先于注册完成而绑了官方兜底 did，或 init 早于 blob 铺好。
+                com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(app)
+                com.houg.tv.sign.metasec.MetasecSigner.init(app)
+                if (r != null) {
+                    // 身份池预热：新注册身份必空（2026-12-04 服务端策略），
+                    // 必须提前补注册备用身份让它「养熟」，取流全空时才有老身份可切。
+                    netClient.warmIdentityPool()
+                }
             } catch (t: Throwable) {
                 // 失败已记入 AppLog；下次启动或下次播放再试
             }

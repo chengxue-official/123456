@@ -190,6 +190,14 @@ public final class NetClient {
     private static final long METASEC_APLIST_MAX_WAIT_MS = 25_000L;
 
     /**
+     * 首播前等待 metasec 初始化完成的上限（ms）。
+     * 线上 2.4.1.5 日志：冷启动时后台 init 线程与首播并发，INIT DONE 尚未出现
+     * 就用未就绪的 native 句柄签出 200 空体，反复重签把 25s 预算烧光；
+     * 用有界等待（最长 3s）把 init 让到前面，避免半初始化签名污染整次取流。
+     */
+    private static final long METASEC_INIT_WAIT_MS = 3_000L;
+
+    /**
      * 是否允许「取流全空 body 时轮换设备身份」。
      * 2026-12-04 关掉：服务端已对新注册身份一律回 200 空 body（台架 12 组组合全空），
      * 轮换只会把还能用的老身份换成必空的新身份（2.3.7 全量崩的直接原因）。
@@ -2351,9 +2359,9 @@ public final class NetClient {
             if (iid != null && !iid.isEmpty()) profile.put("iid", iid);
             String cdid = DeviceRegister.cdid();
             if (!"no_cdid".equals(variant) && !cdid.isEmpty()) profile.put("cdid", cdid);
-            profile.put("device_type", android.os.Build.MODEL);
-            profile.put("device_brand", android.os.Build.BRAND);
-            profile.put("os_version", android.os.Build.VERSION.RELEASE);
+            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
+            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
+            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
             profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
             if (official) {
                 profile.put("dragon_device_type", "pad");
@@ -2576,7 +2584,7 @@ public final class NetClient {
         // 上层回退旧路径 → 恒 200 空 body → 播放失败（线上 2.2.9 事故）。
         profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
         profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
-        profile.put("os_version", android.os.Build.VERSION.RELEASE);
+        profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
         profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
         // host_abi 必须跟设备能力一致：纯 32 位电视（无 64 位 ABI）却报 arm64-v8a，
         // 与 is_64_device=false 自相矛盾，网关判设备指纹不一致直接回 200 空体。
@@ -2635,6 +2643,13 @@ public final class NetClient {
         // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
         if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
             try {
+                // 有界等待后台预热线程完成 init（通常 <1s），再赶在首播前主动调一次
+                // init：若身份已注册，会顺带 rebind，避免 native 头里的 did 与 URL 不符。
+                long iw0 = System.currentTimeMillis();
+                while (!com.houg.tv.sign.metasec.MetasecSigner.ready()
+                        && System.currentTimeMillis() - iw0 < METASEC_INIT_WAIT_MS) {
+                    Thread.sleep(50L);
+                }
                 com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
                 // ★ 2026-12-05 实测：AP 列表还没采集完（apListReady=false）时签出的
                 // Medusa 确实短约 20B，但网关照样放行 —— 实测 200 + gunzip 25269B 真体。
@@ -2913,7 +2928,8 @@ public final class NetClient {
         h.put("passport-sdk-version", "5051452");
         h.put("sdk-version", "2");
         h.put("user-agent",
-                "com.phoenix.read/74732 (Linux; U; Android " + android.os.Build.VERSION.RELEASE
+                "com.phoenix.read/74732 (Linux; U; Android "
+                        + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16")
                         + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
                         + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")
                         + ";tt-ok/3.12.13.20)");

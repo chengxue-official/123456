@@ -2,6 +2,7 @@ package com.houg.tv.sign.metasec
 
 import android.content.Context
 import android.util.Log
+import com.houg.tv.util.AppLog
 import java.io.File
 import java.io.FileOutputStream
 
@@ -43,7 +44,7 @@ object MetasecSettingsInstaller {
             val mlDir = File(context.filesDir, ".msdata/mssdk/ml")
             val mainBlob = File(mlDir, MAIN_BLOB)
             if (mainBlob.exists() && mainBlob.length() >= MAIN_BLOB_MIN) {
-                Log.i(TAG, "[BLOB] already present size=" + mainBlob.length())
+                append("[BLOB] already present size=" + mainBlob.length())
                 return
             }
             if (!mlDir.exists()) mlDir.mkdirs()
@@ -65,7 +66,7 @@ object MetasecSettingsInstaller {
                     out.flush(); out.close(); input.close()
                     count++
                 } catch (t: Throwable) {
-                    Log.w(TAG, "[BLOB] skip " + name + " : " + t)
+                    append("[BLOB] skip " + name + " : " + t)
                 }
             }
             // shared_prefs 容器
@@ -83,11 +84,19 @@ object MetasecSettingsInstaller {
                 }
                 out.flush(); out.close(); input.close()
             } catch (t: Throwable) {
-                Log.w(TAG, "[BLOB] settings_xml fail: " + t)
+                append("[BLOB] settings_xml fail: " + t)
             }
-            Log.i(TAG, "[BLOB] installed " + count + "/" + ML_FILES.size + " ml files; main=" + File(mlDir, MAIN_BLOB).length())
+            append("[BLOB] installed " + count + "/" + ML_FILES.size + " ml files; main=" + File(mlDir, MAIN_BLOB).length())
         } catch (t: Throwable) {
-            Log.w(TAG, "[BLOB] install fail", t)
+            append("[BLOB] install fail: " + t)
+        }
+    }
+
+    private fun append(msg: String) {
+        Log.i(TAG, msg)
+        try {
+            AppLog.d(TAG, msg)
+        } catch (ignored: Throwable) {
         }
     }
 }
