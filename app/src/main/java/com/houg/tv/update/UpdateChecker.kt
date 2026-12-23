@@ -349,6 +349,13 @@ object UpdateChecker {
         val tmp = File(dir, "update.apk.part")
         val target = File(dir, "h\u006fnggu\u006f-${remote.versionName}.apk")
         val name = remote.apkUrl.substringAfterLast('/')
+        // 复用已下载且校验通过的包：下载成功后若安装器没起来/用户重试，
+        // 不应重新走一遍 9~12MB 的下载（日志里 V2302A 就是这样反复卡在下载）。
+        if (target.isFile && target.length() > MIN_APK_BYTES &&
+            (remote.sha256.isEmpty() || sha256Matches(target, remote.sha256))) {
+            AppLog.d(TAG, "复用已下载 " + target.name + " " + target.length() + " 字节")
+            return target
+        }
         // 下载顺序：jsDelivr（实测双 ABI 都能全量取到，速度好）→ Gitee（国内最快但
         // 对 >10MB 单文件 403，arm64 包会秒失败，不重试）→ 清单自带 URL（EdgeOne，
         // 慢但稳）→ GitHub raw（国内常被墙，兜底）→ 自举源。
@@ -498,6 +505,7 @@ object UpdateChecker {
      *     直接判死，既不安装也不给授权入口。
      */
     fun install(context: Context, apk: File): Boolean {
+        AppLog.d(TAG, "唤起安装 " + apk.name + " " + apk.length() + " 字节")
         if (!apk.isFile || apk.length() < MIN_APK_BYTES) {
             toast(context, "安装包不存在或已损坏，请重新下载")
             return false
