@@ -22,7 +22,7 @@ android {
         // 閫傞厤 Android 5.0锛圓PI 21锛夊強浠ヤ笂锛欻G鐗囨簮涓?HEVC+CENC锛岄渶 API 21 璧风殑 HEVC 纭В鑳藉姏
         minSdk = 21
         targetSdk = 35
-        versionCode = 210
+        versionCode = 211
         versionName = "2.4.1.10"
         // 鍘熺敓搴撳彧鍓?libheifdecoder锛堝皝闈?HEIC 瑙ｇ爜锛夈€?2 浣嶅寘鍙甫 armeabi-v7a锛?
         // 鍏煎鑰佺數瑙嗙洅瀛愶紱64 浣嶅寘鍙甫 arm64-v8a锛屼緵绾?64 浣嶇郴缁熷畨瑁咃紙閮ㄥ垎鏂版満鍨?
