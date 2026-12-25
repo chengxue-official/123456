@@ -908,7 +908,7 @@ public final class MetasecSigner {
                 || s.startsWith("register-natives probe=") || s.startsWith("REGISTER-NATIVES") || s.startsWith("k3.a(16777219)")
                 || s.startsWith("k3LoadedNative=") || s.startsWith("collectMode=")
                 || s.startsWith("dex FAIL") || s.startsWith("loadLibrary FAIL")
-                || s.startsWith("MSARM ") || s.startsWith("getToken ->")
+                || s.startsWith("MSARM ") || s.startsWith("[ARM]") || s.startsWith("getToken ->")
                 || s.startsWith("SETTINGCONFIG ->") || s.startsWith("report(");
     }
 
@@ -941,6 +941,20 @@ public final class MetasecSigner {
             sw.getMethod("b", fItf, cItf).invoke(swi, fetcher, checker);
             log("[ARM] SwitchManager.b() invoked @+" + sinceInit() + "ms armed="
                     + sw.getField("c").get(swi));
+            // 官方 g3.a() 在 b() 之后立刻调 c(13)：这才是触发 switch 同步/AP 列表采集的开关。
+            // 只调 b() 不调 c(13) 时，部分设备 native 永不开始采集（sw: 0 行、h5.a=0、pairs=5）。
+            final Object swFinal = swi;
+            final Class<?> swCls = sw;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Object r = swCls.getMethod("c", int.class).invoke(swFinal, 13);
+                        log("[ARM] c(13)=" + r + " @+" + sinceInit() + "ms");
+                    } catch (Throwable t) {
+                        log("[ARM] c(13) fail " + t);
+                    }
+                }
+            }, "ms-arm-sw13").start();
         } catch (Throwable t) {
             log("[ARM] fail " + t);
         }
