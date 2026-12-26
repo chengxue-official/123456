@@ -2586,11 +2586,10 @@ public final class NetClient {
         profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
         profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
         profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
-        // host_abi 必须跟设备能力一致：纯 32 位电视（无 64 位 ABI）却报 arm64-v8a，
-        // 与 is_64_device=false 自相矛盾，网关判设备指纹不一致直接回 200 空体。
-        // 64 位设备即使跑 32 位进程也报 arm64-v8a（HN65TAG 实测 is_64_runtime=false
-        // + is_64_device=true + host_abi=arm64-v8a 可出流）。
-        profile.put("host_abi", deviceHostAbi());
+        // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a。
+        // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
+        // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
+        profile.put("host_abi", "arm64-v8a");
         String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
         profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
                 ? display : display + " release-keys");
@@ -2679,8 +2678,9 @@ public final class NetClient {
             PlaybackSignerV5.Request req = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
             finalUrl = req.url;
             headers = req.headers;
+            String med = req.headers.get("x-medusa");
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
-                    + " (metasec 不可用)");
+                    + " (metasec 不可用) medusaLen=" + (med == null ? 0 : med.length()));
         }
         // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
         if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(首发)")) return null;
@@ -3019,33 +3019,7 @@ public final class NetClient {
         char sep = url.indexOf('?') >= 0 ? '&' : '?';
         if (url.endsWith("&") || url.endsWith("?")) sep = '\u0000';
 
-        boolean is64Runtime = false;
-        try {
-            is64Runtime = android.os.Process.is64Bit();
-        } catch (Throwable ignore) {
-        }
-        boolean is64Device = false;
-        try {
-            is64Device = android.os.Build.SUPPORTED_64_BIT_ABIS != null
-                    && android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0;
-        } catch (Throwable ignore) {
-        }
-        boolean isX86 = false;
-        try {
-            for (String abi : android.os.Build.SUPPORTED_ABIS) {
-                if (abi != null && abi.startsWith("x86")) {
-                    isX86 = true;
-                    break;
-                }
-            }
-        } catch (Throwable ignore) {
-        }
         String rom = profile == null ? null : profile.get("rom_version");
-
-        // klink_egdi 与 device_id 一一绑定：必须用本身份注册响应下发的那一份。
-        // 旧版本身份（升级用户）没有该字段——此时**宁可不带**：写死官方样例值等于
-        // 拿别人的票据配自己的 did，网关按配对失败处理，把「缺字段」伪装成
-        // 「身份被判废」，排查方向会被带偏（IDENTITY_POOL.md §3）。
         String klink = "";
         try {
             klink = DeviceRegister.klinkEgdi();
@@ -3053,16 +3027,12 @@ public final class NetClient {
         }
         if (klink == null) klink = "";
         klink = klink.trim();
-        if (klink.isEmpty()) {
-            AppLog.INSTANCE.d(TAG, "klink_egdi 缺失（旧版本身份）→ 本次不带该参数，靠签名链回退出流");
-        }
 
+        // 对齐 HGTV f3502Z0 官方 query 白名单：不再往 URL 里塞 is_64_runtime / is_64_device /
+        // is_x86_device（纯 32 位设备带 is_64_device=false 在网关侧判设备能力受限，线上 0 成功）。
         String[][] add = {
-                {"is_64_runtime", is64Runtime ? "true" : "false"},
-                {"is_64_device", is64Device ? "true" : "false"},
-                {"is_x86_device", isX86 ? "true" : "false"},
                 {"rom_version", rom == null || rom.isEmpty() ? null : rom},
-                {"klink_egdi", klink},
+                {"klink_egdi", klink.isEmpty() ? null : klink},
         };
         for (String[] kv : add) {
             if (kv[1] == null || kv[1].isEmpty()) continue;
@@ -3076,6 +3046,7 @@ public final class NetClient {
         return sb.toString();
     }
 
+
     /**
      * 播放器签名通道：PlaybackSigner（branch-0 抖动 + 完整 Argus/Ladon + helios）+ 设备注册 Cookie。
      * 返回 null 表示「200 + 空 body」（网关挡掉），由调用方原地重试。
@@ -3087,7 +3058,7 @@ public final class NetClient {
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
-        profile.put("host_abi", deviceHostAbi());
+        profile.put("host_abi", "arm64-v8a");
         playbackSigner.updateDevice(profile);
 
         // 签名必须每次重算：ts/_rticket/随机数都在变，缓存即作废。
