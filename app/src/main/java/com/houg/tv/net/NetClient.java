@@ -3966,13 +3966,50 @@ public final class NetClient {
 
     /* ==================== 弹幕（App 版） ==================== */
 
+    /** 弹幕分页结果：带服务端游标，供沿 cursor 链连续翻页。 */
+    public static class DanmakuPage {
+        public final List<DanmakuItem> items;
+        public final String nextCursor;
+        public final boolean hasMore;
+        public final long endOffsetMs;
+        public final long totalCount;
+
+        public DanmakuPage(List<DanmakuItem> items, String nextCursor, boolean hasMore,
+                           long endOffsetMs, long totalCount) {
+            this.items = items;
+            this.nextCursor = nextCursor;
+            this.hasMore = hasMore;
+            this.endOffsetMs = endOffsetMs;
+            this.totalCount = totalCount;
+        }
+    }
+
+    /** 生成从指定时间点起拉弹幕的种子 cursor（cursor="" 会被服务端忽略 start_offset_time，只回第一页）。 */
+    public static String danmakuSeedCursor(long fromMs) {
+        if (fromMs <= 0) return "";
+        return "{\"start_offset_time\":0,\"end_offset_time\":" + (fromMs - 1) + "}";
+    }
+
     public List<DanmakuItem> danmaku(String seriesId, String videoId, long startMs, long durationMs) throws Exception {
-        AppLog.INSTANCE.d(TAG, "danmaku video=" + videoId + " window=" + startMs);
+        DanmakuPage p = danmakuPage(seriesId, videoId, startMs, durationMs, "", true);
+        return p.items;
+    }
+
+    /**
+     * 拉一页弹幕并返回服务端游标。
+     * 服务端分页只认 body.cursor：cursor 为空时恒回第一页 [0, end_offset_time)；
+     * 链式翻页必须原样回传上一页的 common_list_info.cursor，并按 has_more 继续。
+     */
+    public DanmakuPage danmakuPage(String seriesId, String videoId, long startMs,
+                                   long durationMs, String cursorRawIn, boolean filterWindow)
+            throws Exception {
+        String pageCursor = cursorRawIn == null ? "" : cursorRawIn;
+        AppLog.INSTANCE.d(TAG, "danmaku video=" + videoId + " window=" + startMs + " cursorLen=" + pageCursor.length());
 
         JSONArray guide = new JSONArray();
         guide.put(1).put(3).put(4).put(2);
         JSONObject bizParam = new JSONObject();
-        bizParam.put("book_id", seriesId == null ? "" : seriesId);
+        bizParam.put("book_id", (seriesId == null || seriesId.isEmpty()) ? videoId : seriesId);
         bizParam.put("start_offset_time", startMs);
         bizParam.put("playlet_item_duration", durationMs);
         bizParam.put("need_danmaku_guide_type", guide);
@@ -3985,7 +4022,7 @@ public final class NetClient {
         body.put("comment_type", 20);
         body.put("sort", 1);
         body.put("count", 90);
-        body.put("cursor", "");
+        body.put("cursor", pageCursor);
         body.put("aid", 8662);
         body.put("compliance_status", 0);
         body.put("business_param", bizParam);
@@ -3997,42 +4034,36 @@ public final class NetClient {
             throw new Exception("HG弹幕接口未返回数据");
         }
 
-        // 时间窗口推进值（本窗口右边界）。
-        // ⚠️ 服务端已改版：老的 extra.next_query_danmaku_list_time 不再下发（恒为 null），
-        // 若仍按旧字段解析会得到 -1L → 每窗口都提前判空返回，
-        // 结果就是"弹幕开了跟没开一样"。新字段在 common_list_info.cursor 里，
-        // 它本身是一个被字符串化的 JSON，内含 end_offset_time。
         JSONObject cli = data.optJSONObject("common_list_info");
+        String nextCursorRaw = "";
+        boolean hasMore = false;
         long nextMs = -1L;
+        long startBound = startMs;
         long totalCount = -1L;
         if (cli != null) {
-            String cursorRaw = cli.optString("cursor", "");
-            if (!cursorRaw.isEmpty()) {
+            nextCursorRaw = cli.optString("cursor", "");
+            hasMore = cli.optBoolean("has_more", false);
+            if (!nextCursorRaw.isEmpty()) {
                 try {
-                    JSONObject cursor = new JSONObject(cursorRaw);
+                    JSONObject cursor = new JSONObject(nextCursorRaw);
                     nextMs = parseLongStr(cursor.optString("end_offset_time"));
+                    startBound = parseLongStr(cursor.optString("start_offset_time"));
                     if (cursor.has("danmaku_count")) {
                         totalCount = cursor.optLong("danmaku_count", -1L);
                     }
                 } catch (Exception e) {
-                    AppLog.INSTANCE.e(TAG, "danmaku cursor 解析失败: " + cursorRaw, e);
+                    AppLog.INSTANCE.e(TAG, "danmaku cursor 解析失败: " + nextCursorRaw, e);
                 }
             }
         }
-        // 兼容旧版字段（服务端灰度期间可能仍下发）
         if (nextMs <= 0) {
             JSONObject extra = data.optJSONObject("extra");
             long legacy = parseLongStr(extra == null ? null : extra.optString("next_query_danmaku_list_time"));
             if (legacy > 0) nextMs = legacy;
         }
-        // 最后兜底：服务端两个窗口字段都没给时，按 startMs + 30s 推进。
-        // 不能直接返回空——否则整集弹幕永远为 0（本次 bug 的病灶）。
         if (nextMs <= startMs) {
             nextMs = startMs + WINDOW_MS;
-            AppLog.INSTANCE.d(TAG, "danmaku 无窗口字段，兜底推进到 " + nextMs);
         }
-        // 对齐参考实现：最后一窗的 next 会超过剧集时长，需截断到 duration 而不是丢弃整窗
-        if (durationMs > 0) nextMs = Math.min(nextMs, durationMs);
 
         List<DanmakuItem> items = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
@@ -4054,7 +4085,12 @@ public final class NetClient {
 
                 if (!"1".equals(status)) continue;
                 if (!videoId.equals(groupId)) continue;
-                if (offsetMs < startMs || offsetMs >= nextMs) continue;
+                if (filterWindow) {
+                    long lo = Math.min(startMs, startBound >= 0 ? startBound : startMs);
+                    if (offsetMs < lo || offsetMs >= nextMs) continue;
+                } else if (offsetMs < 0 || (durationMs > 0 && offsetMs > durationMs + 10000L)) {
+                    continue;
+                }
                 if (text == null || text.isEmpty()) continue;
                 if (id == null || id.isEmpty() || id.length() > MAX_COMMENT_ID_LEN) continue;
                 if (!seen.add(id)) continue;
@@ -4070,10 +4106,9 @@ public final class NetClient {
                 return a.timeMs < b.timeMs ? -1 : (a.timeMs > b.timeMs ? 1 : 0);
             }
         });
-        // totalCount 已在上方解析 cursor 时取出，用于日志诊断"数据是否为空"
-        AppLog.INSTANCE.d(TAG, "danmaku 返回 " + items.size() + " 条 (窗口 " + startMs
-                + "→" + nextMs + "，整集 danmaku_count=" + totalCount + ")");
-        return items;
+        AppLog.INSTANCE.d(TAG, "danmaku 页返回 " + items.size() + " 条 (服务端区间 " + startBound
+                + "→" + nextMs + "，hasMore=" + hasMore + "，整集 danmaku_count=" + totalCount + ")");
+        return new DanmakuPage(items, nextCursorRaw, hasMore, nextMs, totalCount);
     }
 
     /* ==================== 搜索（网页版 + 建议接口） ==================== */

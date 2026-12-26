@@ -360,15 +360,14 @@ class PlayerActivity : AppCompatActivity() {
      * 申请 21MB → 起播失败），故软解期间不预载。
      */
     private var softDecoding = false
-    private val danmakuFetchedWindows = mutableSetOf<Long>()
-    private var lastDanmakuWindow = -1L
-    /**
-     * 弹幕窗口拉取失败次数与下次重试时间（D-08：失败窗口带退避重试）。
-     * 旧实现失败后只记日志，要等播放跨入下一个 30s 窗口才会再试该窗口——
-     * 网络抖动一次，这 30 秒的弹幕就永远丢了。这里 5s 退避、最多 3 次。
-     */
-    private val danmakuAttempts = mutableMapOf<Long, Int>()
-    private val danmakuRetryAt = mutableMapOf<Long, Long>()
+    /** 弹幕服务端 cursor 链状态：沿上一页 cursor 连续翻页，不能按本地 30s 窗口反复 cursor=""（服务端会忽略 start_offset_time 只回第一页）。 */
+    private var danmakuCursor = ""
+    private var danmakuChainNextMs = 0L
+    private var danmakuEndReached = false
+    private var danmakuChainInFlight = false
+    private var danmakuChainAttempts = 0
+    private var danmakuNextRetryAt = 0L
+    private var danmakuJob: Job? = null
     /**
      * 预加载：串行预取协程句柄 + 运行标记。
      * 只预取「下一集」：真机日志（docs/qa/applog-64bit.txt）证明取流空 body 是服务端
@@ -1168,11 +1167,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         // 切集/起播时清空弹幕缓存与画幅元数据（下一集可能横竖屏不同）
-        danmakuFetchedWindows.clear()
-        danmakuAttempts.clear()
-        danmakuRetryAt.clear()
-        lastDanmakuWindow = -1L
-        danmakuView.reset()
+        resetDanmakuChain(0L, clearView = true)
         tkhdWidth = 0; tkhdHeight = 0; tkhdRotation = 0
         videoWidth = 0; videoHeight = 0
         resumedThisEpisode = false
@@ -2368,10 +2363,7 @@ class PlayerActivity : AppCompatActivity() {
         // 重新打开弹幕时，当前窗口可能已被标记为"已拉取"（当时开关是关的，拉取被
         // 跳过），这里清掉标记让它重新拉一次，否则要等下一个 30s 窗口才出弹幕。
         if (danmakuEnabled) {
-            danmakuFetchedWindows.clear()
-            danmakuAttempts.clear()
-            danmakuRetryAt.clear()
-            lastDanmakuWindow = -1L
+            resetDanmakuChain(player?.currentPosition ?: 0L, clearView = false)
         }
         toast(if (danmakuEnabled) getString(R.string.menu_danmaku_on) else getString(R.string.menu_danmaku_off))
     }
@@ -2436,25 +2428,37 @@ class PlayerActivity : AppCompatActivity() {
         danmakuView.visibility = if (danmakuEnabled) View.VISIBLE else View.GONE
     }
 
-    /** 每个 500ms 轮询里更新弹幕时钟，并在跨入新的 30s 窗口时触发拉取。 */
+    /** 每个 500ms 轮询里更新弹幕时钟；当前已拉取尾部落后于播放前瞻时沿 cursor 链续拉。 */
     private fun updateDanmaku(p: ExoPlayer, pos: Long, dur: Long) {
         if (!danmakuEnabled) return
         danmakuView.setPositionMs(pos)
         danmakuView.setPlaying(p.isPlaying)
         danmakuView.setRate(SPEEDS[speedIndex])
         if (dur <= 0) return
-        val window = pos / DANMAKU_WINDOW_MS * DANMAKU_WINDOW_MS
-        if (window == lastDanmakuWindow) return
-        // D-08：先查失败退避，**未到重试时间不能写 lastDanmakuWindow**——
-        // 旧实现先写再拉，一旦拉取失败，同一窗口在播放跨出这 30 秒之前
-        // 都被 `window == lastDanmakuWindow` 挡住，永远没有第二次机会。
-        val attempts = danmakuAttempts[window] ?: 0
-        if (attempts >= DANMAKU_MAX_ATTEMPTS) return
-        val retryAt = danmakuRetryAt[window] ?: 0L
-        if (retryAt > System.currentTimeMillis()) return
-        lastDanmakuWindow = window
-        if (danmakuFetchedWindows.contains(window)) return
-        fetchDanmaku(window, dur)
+        // 链尾落后于当前位置（如慢网欠账），重置游标从当前位置重新接续，避免卡在死链
+        if (danmakuChainNextMs > 0 && pos - danmakuChainNextMs > DANMAKU_CHAIN_STALE_MS) {
+            resetDanmakuChain(pos, clearView = false)
+        }
+        if (danmakuEndReached || danmakuChainInFlight) return
+        if (danmakuChainAttempts >= DANMAKU_MAX_ATTEMPTS) return
+        if (System.currentTimeMillis() < danmakuNextRetryAt) return
+        // 前瞻覆盖到 pos + 90s 即暂停，播到接近尾部再续拉，整集弹幕一次接齐
+        if (danmakuChainNextMs < pos + DANMAKU_LOOKAHEAD_MS) {
+            fetchDanmakuChain(pos, dur)
+        }
+    }
+
+    /** 重置弹幕游标链；clearView=true 用于切集（清空画面弹幕），false 保留已在屏弹幕避免闪断。 */
+    private fun resetDanmakuChain(fromPos: Long, clearView: Boolean) {
+        danmakuJob?.cancel()
+        danmakuJob = null
+        danmakuChainInFlight = false
+        danmakuCursor = NetClient.danmakuSeedCursor(fromPos)
+        danmakuChainNextMs = fromPos
+        danmakuEndReached = false
+        danmakuChainAttempts = 0
+        danmakuNextRetryAt = 0L
+        if (clearView) danmakuView.reset()
     }
 
     /**
@@ -2795,37 +2799,63 @@ class PlayerActivity : AppCompatActivity() {
         AppLog.d("PlayerActivity", "预加载退避 " + backoff + "ms vid=" + vid)
     }
 
-    private fun fetchDanmaku(window: Long, dur: Long) {
+    /**
+     * 沿服务端 cursor 链连续翻页拉弹幕。
+     * 服务端分页只认 cursor：cursor="" 会忽略 start_offset_time 恒回第一页（约前 64s），
+     * 旧实现每个 30s 窗口都传 cursor=""，导致 64s 后所有窗口过滤区间为空、整集后半段弹幕为 0。
+     */
+    private fun fetchDanmakuChain(fromPos: Long, dur: Long) {
         val vid = vidList.getOrNull(currentPos) ?: return
         val gen = playGen
-        scope.launch {
+        danmakuChainInFlight = true
+        val startCursor = if (danmakuChainNextMs <= 0L) NetClient.danmakuSeedCursor(fromPos) else danmakuCursor
+        danmakuCursor = startCursor
+        var chainNext = if (danmakuChainNextMs <= 0L) fromPos else danmakuChainNextMs
+        danmakuJob = scope.launch {
+            var added = 0
+            var pages = 0
             try {
-                val items = withContext(Dispatchers.IO) {
-                    App.netClient.danmaku(seriesId, vid, window, dur)
+                while (pages < DANMAKU_MAX_PAGES_PER_ROUND) {
+                    val cur = danmakuCursor
+                    val page = withContext(Dispatchers.IO) {
+                        App.netClient.danmakuPage(seriesId, vid, chainNext, dur, cur, false)
+                    }
+                    if (gen != playGen) return@launch
+                    if (!danmakuEnabled) break
+                    danmakuView.addItems(page.items)
+                    added += page.items.size
+                    pages++
+                    val nextCur = page.nextCursor
+                    if (!page.hasMore || nextCur.isEmpty() || nextCur == cur) {
+                        danmakuEndReached = true
+                        break
+                    }
+                    danmakuCursor = nextCur
+                    chainNext = if (page.endOffsetMs > chainNext) page.endOffsetMs + 1 else chainNext + DANMAKU_PAGE_FALLBACK_MS
+                    danmakuChainNextMs = chainNext
+                    if (dur > 0 && chainNext >= dur) {
+                        danmakuEndReached = true
+                        break
+                    }
+                    // 已覆盖播放前瞻且至少拉过一轮后停下，剩余部分随播放推进续拉
+                    if (chainNext >= fromPos + DANMAKU_LOOKAHEAD_MS) break
                 }
-                if (gen != playGen) return@launch
-                if (!danmakuEnabled) return@launch
-                danmakuFetchedWindows.add(window)
-                danmakuAttempts.remove(window)
-                danmakuRetryAt.remove(window)
-                danmakuView.addItems(items)  // 累积合并，不覆盖其他窗口数据
-                AppLog.d("PlayerActivity", "弹幕 window=$window 返回 ${items.size} 条")
+                danmakuChainAttempts = 0
+                danmakuNextRetryAt = 0L
+                AppLog.d("PlayerActivity", "弹幕链拉取 pages=$pages 新增 $added 条 覆盖至 " + danmakuChainNextMs
+                        + "ms end=" + danmakuEndReached)
             } catch (e: Throwable) {
-                // ⚠️ 必须是 Throwable 而不是 Exception：NoClassDefFoundError /
-                // NoSuchMethodError 这类 LinkageError 继承自 Error，用 Exception 接不住，
-                // 会直接冒到 CoroutineExceptionHandler 让 App 闪退
-                // （日志实锤：API 22 设备 java.util.Base64 缺失 → 拉弹幕即闪退）。
-                // 弹幕是附属功能，任何失败都不该影响观看。
-                // D-08：计次 + 5s 退避重试（清掉 lastDanmakuWindow 让 500ms 轮询
-                // 在退避到期后重新进入该窗口），而不是死等下一个 30s 窗口。
-                val attempts = (danmakuAttempts[window] ?: 0) + 1
-                danmakuAttempts[window] = attempts
+                // 必须接 Throwable（含 LinkageError），弹幕失败绝不影响观看
+                if (gen != playGen) return@launch
+                val attempts = danmakuChainAttempts + 1
+                danmakuChainAttempts = attempts
                 if (attempts < DANMAKU_MAX_ATTEMPTS) {
-                    danmakuRetryAt[window] = System.currentTimeMillis() + DANMAKU_RETRY_DELAY_MS
-                    lastDanmakuWindow = -1L
+                    danmakuNextRetryAt = System.currentTimeMillis() + DANMAKU_RETRY_DELAY_MS
                 }
-                AppLog.d("PlayerActivity", "弹幕拉取失败(第" + attempts + "次) window=$window: "
+                AppLog.d("PlayerActivity", "弹幕链拉取失败(第" + attempts + "次): "
                         + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                if (gen == playGen) danmakuChainInFlight = false
             }
         }
     }
@@ -3808,17 +3838,13 @@ class PlayerActivity : AppCompatActivity() {
     /**
      * 位置发生大幅跳变（快进快退 / 拖动进度条）后同步附属状态。
      *
-     * ① 清掉弹幕「已拉取窗口」标记：跳转后旧窗口的判定不再成立，不清会导致
-     *    跳到新位置后迟迟不出弹幕（要等下一个 30s 自然窗口才拉）。
+     * ① 重置弹幕游标链：旧链位置与跳转后位置错位，须从新位置种子 cursor 重建（不清画面，由 setPositionMs 重基准）。
      * ② 弹幕视图重基准在途弹幕（DanmakuView.setPositionMs 内部会识别位置跳变）。
      * ③ 落盘一次历史，避免跳转后立刻退出丢失进度。
      */
     private fun skipSeekGroup(gen: Int) {
         if (gen != playGen) return
-        danmakuFetchedWindows.clear()
-        danmakuAttempts.clear()
-        danmakuRetryAt.clear()
-        lastDanmakuWindow = -1L
+        resetDanmakuChain(player?.currentPosition ?: 0L, clearView = false)
     }
 
     /* ==================== 退出 ==================== */
@@ -4188,8 +4214,14 @@ private const val VIDEO_STALL_MS = 1000L
         const val PREF_SEEK_STEP = "seek_step"
         /** 播完一集是否自动进入下一集 */
         const val PREF_AUTO_NEXT = "auto_next"
-        /** 弹幕窗口长度（ms） */
-        private const val DANMAKU_WINDOW_MS = 30000L
+        /** 弹幕前瞻预拉距离（ms）：提前把当前位置之后 90s 的弹幕沿 cursor 链拉好 */
+        private const val DANMAKU_LOOKAHEAD_MS = 90_000L
+        /** 单轮 cursor 链最多连续翻页数（防止超长集一次拉取过久） */
+        private const val DANMAKU_MAX_PAGES_PER_ROUND = 10
+        /** 服务端页游标缺失 end_offset_time 时的兜底步长 */
+        private const val DANMAKU_PAGE_FALLBACK_MS = 60_000L
+        /** 已拉取链尾落后当前播放位置超过该值（如 seek 未触发回调）时，从新位置重建游标链 */
+        private const val DANMAKU_CHAIN_STALE_MS = 30_000L
 
         /** 弹幕字号倍率：小 / 中 / 大（基准字号见 DanmakuView.updateTextSize） */
         private val DANMAKU_SCALES = floatArrayOf(0.8f, 1f, 1.3f)
@@ -4197,7 +4229,7 @@ private const val VIDEO_STALL_MS = 1000L
         /** 弹幕区域占画面高度：上部 35% / 中部 55% / 全屏 85% */
         private val DANMAKU_AREAS = floatArrayOf(0.35f, 0.55f, 0.85f)
 
-        /** 弹幕失败窗口重试：最多次数与退避间隔（D-08） */
+        /** 弹幕失败重试：最多次数与退避间隔 */
         private const val DANMAKU_MAX_ATTEMPTS = 3
         private const val DANMAKU_RETRY_DELAY_MS = 5000L
 
