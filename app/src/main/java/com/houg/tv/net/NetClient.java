@@ -2352,7 +2352,7 @@ public final class NetClient {
 
     private String probeOne(String vid, String variant, boolean official) {
         try {
-            LinkedHashMap<String, String> profile = PlaybackSigner.defaultDeviceProfile();
+            LinkedHashMap<String, String> profile = applyMetasecVersionProfile(PlaybackSigner.defaultDeviceProfile());
             String dev = DeviceRegister.deviceId();
             if (dev != null && !dev.isEmpty()) profile.put("device_id", dev);
             String iid = DeviceRegister.installId();
@@ -2565,7 +2565,7 @@ public final class NetClient {
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
         // （老机型 odex 出错）才回退自研 PlaybackSignerV5。
-        LinkedHashMap<String, String> profile = PlaybackSigner.defaultDeviceProfile();
+        LinkedHashMap<String, String> profile = applyMetasecVersionProfile(PlaybackSigner.defaultDeviceProfile());
         String dev = DeviceRegister.deviceId();
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
@@ -2631,12 +2631,27 @@ public final class NetClient {
         //    配自注册 did 一律空体；
         // ③ 「签什么就发什么」——常规头先备齐再整份拿去签，签完不许再 putAll 覆盖，
         //    否则签名集合 ≠ 发送集合，同样是静默 200 空体。
-        String msUrl = url;
-        if (msUrl.indexOf('?') < 0) {
-            msUrl = msUrl + "?" + PlaybackSignerV5.encodeQuery(profile);
+        // 先把 withDeviceQuery 追加的两项并回 profile，保证后续自研回退也签同一份完整 query
+        // （rom_version / klink_egdi），且自研 sign() 只会拼一次 '?' + query + _rticket。
+        String withDev = withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
+        String devQuery = withDev.substring(withDev.indexOf('?') + 1);
+        for (String kv : devQuery.split("&")) {
+            int eq = kv.indexOf('=');
+            if (eq <= 0) continue;
+            String k = kv.substring(0, eq);
+            if (!profile.containsKey(k)) {
+                try {
+                    profile.put(k, java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8"));
+                } catch (Exception ignore) {
+                }
+            }
         }
-        msUrl = withDeviceQuery(msUrl, profile);
+        applyMetasecVersionProfile(profile);
+        String msUrl = withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
         LinkedHashMap<String, String> msBase = msRegularHeaders(gzipPayload);
+        // Cookie 也放进送签头集合：native 头块绑定的 Cookie 与 OkHttp 实发完全一致。
+        String v5Cookie = DeviceRegister.cookieHeader();
+        if (!v5Cookie.isEmpty()) msBase.put("Cookie", v5Cookie);
         Map<String, String> msHeaders = null;
         // 32 位包 / 未注入 dex 的包里 metasec 结构性不可用：直接跳过，别去 init 再等
         // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
@@ -2664,11 +2679,12 @@ public final class NetClient {
         } else {
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 本包不可用（无 dex/so），直接走自研签名链");
         }
-        boolean msSigned = msHeaders != null && !msHeaders.isEmpty();
+        boolean msSigned = hasHeaderIgnoreCase(msHeaders, "X-Medusa")
+                && hasHeaderIgnoreCase(msHeaders, "X-Helios")
+                && hasHeaderIgnoreCase(msHeaders, "X-Gorgon");
         if (msSigned) {
             finalUrl = msUrl;
-            headers = new LinkedHashMap<>(msHeaders);
-            headers.putAll(msBase);
+            headers = mergeHeadersKeepFirst(msHeaders, msBase);
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=metasec headers=" + headers.size()
                     + " pairs=" + msHeaders.size()
                     + " boundDid=" + com.houg.tv.sign.metasec.MetasecSigner.boundDid()
@@ -2716,9 +2732,8 @@ public final class NetClient {
                 if (ready) {
                     Map<String, String> re = com.houg.tv.sign.metasec.MetasecSigner.sign(
                             msUrl, msBase, gzipPayload);
-                    if (re != null && !re.isEmpty()) {
-                        LinkedHashMap<String, String> h2 = new LinkedHashMap<>(re);
-                        h2.putAll(msBase);
+                    if (hasHeaderIgnoreCase(re, "X-Medusa") && hasHeaderIgnoreCase(re, "X-Helios")) {
+                        LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
                         if (!budgetExhausted(deadline, SINGLE_SEND_MIN_MS,
                                 "v5Send(AP 就绪重签)")) {
                             JSONObject again = playbackV5Send(msUrl, h2, body);
@@ -2740,22 +2755,19 @@ public final class NetClient {
             try {
                 PlaybackSignerV5.Request alt =
                         com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
-                // 常规头只能补齐、不能 putAll 覆盖：
-                // builtin 的 User-Agent / x-ss-req-ticket / x-reading-request /
-                // x-tt-store-region 本身参与它自己的 gorgon/argus 计算，
-                // 覆盖它们会让「签的」与「发的」不一致 → 必然还是 200 空体。
-                // 这里只补 metasec 有、builtin 没有的常规头，把两栈差异收敛到
-                // 「签名头 + 参与签名的动态头」。
-                LinkedHashMap<String, String> altHeaders = new LinkedHashMap<>(alt.headers);
-                for (Map.Entry<String, String> e : msBase.entrySet()) {
-                    if (!containsHeader(altHeaders, e.getKey())) {
-                        altHeaders.put(e.getKey(), e.getValue());
-                    }
+                // 自研链（PlaybackSignerV5）签的是 alt.url（= url?profile+_rticket，
+                // profile 已含 rom_version/klink_egdi），头表用它自己产出的 alt.headers 原样发送：
+                // 不混入 msBase（不同 UA / x-ss-req-ticket / x-reading-request / passport-sdk-version），
+                // 避免「签一套、发另一套」。
+                if (alt.url == null || alt.url.isEmpty()) {
+                    if (firstBiz != null) throw firstBiz;
+                    return null;
                 }
+                LinkedHashMap<String, String> altHeaders = new LinkedHashMap<>(alt.headers);
                 if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(自研链重打)")) {
-                return null;
-            }
-            JSONObject second = playbackV5Send(alt.url, altHeaders, body);
+                    return null;
+                }
+                JSONObject second = playbackV5Send(alt.url, altHeaders, body);
                 if (second != null) {
                     AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
                             + com.houg.tv.sign.SignerChain.activeBackend()
@@ -2815,12 +2827,29 @@ public final class NetClient {
 
     /** header 名大小写不敏感判存在（OkHttp 的 Headers 语义）。 */
     private static boolean containsHeader(Map<String, String> headers, String name) {
-        for (String k : headers.keySet()) {
-            if (k.equalsIgnoreCase(name)) {
+        return hasHeaderIgnoreCase(headers, name);
+    }
+
+    private static boolean hasHeaderIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null) return false;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)
+                    && e.getValue() != null && !e.getValue().isEmpty()) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 合并送签头：base 优先（大小写不敏感去重），绝不覆盖签名器返回的安全头。 */
+    private static LinkedHashMap<String, String> mergeHeadersKeepFirst(
+            Map<String, String> first, Map<String, String> rest) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>(first);
+        for (Map.Entry<String, String> e : rest.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null) continue;
+            if (!containsHeader(out, e.getKey())) out.put(e.getKey(), e.getValue());
+        }
+        return out;
     }
 
     /**
@@ -2833,9 +2862,9 @@ public final class NetClient {
         for (Map.Entry<String, String> e : headers.entrySet()) {
             rb.header(e.getKey(), e.getValue());
         }
-        String cookie = DeviceRegister.cookieHeader();
-        if (!cookie.isEmpty()) {
-            rb.header("Cookie", cookie);
+        if (!hasHeaderIgnoreCase(headers, "Cookie")) {
+            String cookie = DeviceRegister.cookieHeader();
+            if (!cookie.isEmpty()) rb.header("Cookie", cookie);
         }
         rb.post(RequestBody.create(JSON_TYPE, body));
         AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 POST " + finalUrl);
@@ -2918,6 +2947,18 @@ public final class NetClient {
     }
 
     /** 官方取流请求的 15 个常规头（X-SS-STUB 按实际发送体算）。 */
+
+    /** 取流 query/UA 的宿主版本必须与注入 metasec so 内部版本严格一致（32 位 74932，64 位 74732）。 */
+    private static LinkedHashMap<String, String> applyMetasecVersionProfile(LinkedHashMap<String, String> p) {
+        String vc = String.valueOf(com.houg.tv.BuildConfig.METASEC_VC);
+        p.put("version_code", vc);
+        p.put("version_name", com.houg.tv.BuildConfig.METASEC_VN);
+        p.put("manifest_version_code", vc);
+        p.put("update_version_code", vc);
+        p.put("pv_player", vc);
+        return p;
+    }
+
     private LinkedHashMap<String, String> msRegularHeaders(byte[] gzBody) {
         LinkedHashMap<String, String> h = new LinkedHashMap<>();
         h.put("accept", "application/json; charset=utf-8,application/x-protobuf");
@@ -2928,7 +2969,7 @@ public final class NetClient {
         h.put("passport-sdk-version", "5051452");
         h.put("sdk-version", "2");
         h.put("user-agent",
-                "com.phoenix.read/74732 (Linux; U; Android "
+                "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
                         + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16")
                         + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
                         + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")

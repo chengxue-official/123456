@@ -62,6 +62,15 @@ public final class MetasecSigner {
     private static final java.util.concurrent.atomic.AtomicInteger signBeforeReady =
             new java.util.concurrent.atomic.AtomicInteger();
 
+    /** Official package version for PackageManager / ms.bd.c.q identity spoofing. */
+    public static volatile int officialVersionCode = 74732;
+    public static volatile String officialVersionName = "7.4.7.32";
+    /** Fallback Medusa tag10 fix switch (used only if MedusaFixer class is present). */
+    public static volatile boolean MEDUSA_FIX_ENABLED = true;
+    public static final String OFFICIAL_CERT_BASE64 = "MIIDQzCCAiugAwIBAgIEBw0StTANBgkqhkiG9w0BAQsFADBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMCAXDTIyMDYxNTA1Mjc0OVoYDzIxNDcwNTE2MDUyNzQ5WjBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuB1/uxDh/YLg6a0ebBuelHUpv29c0hOxTx26uEqpx3zVdp4qb3i0V4UPOQhrZEwxW/HYv+03fJik7al019Y9jbtjefpHPdichIYfGz/AUUINkzYgP/3zok0wLpLxantgslv/skYhq/QPH86ZoGKagIlzWU3wtyiTyFaZOdU/9Xt9AEgeglR5YXp1ofsQnMoQxnar2ri/++VXJQACjxobryWKz2zYmQnqgR4klQXc0tlz7KkkOmX18GAMhIXVHzySB31o4nm+QGo3sZv7np52ACcEZg6zjT0hx9cfBxwHm+YNB9npzPcnE+w/YwRDFefRwOWFGE8RIB+9lth9fB58nQIDAQABoyEwHzAdBgNVHQ4EFgQUUz9p4bQzfOciFlgs6PYFMu1UU3swDQYJKoZIhvcNAQELBQADggEBAIwwnLAY2vZI8udQ98Si4YrDUAYV6QoarYU/BynSEm1Mg/0zlyHDlsDz6Esdojn28RmMlruNSxAfFd0GyMQ78LicIl8l9wN+iNxmOAK9YodJRYQHLc6KXntrCFJsfzLdbUg27JXKEui+rC69tuwXuyJmXDVwq3zD0yY0kdbZVV9X4R9IiIgD/kAp7I6hnqDEPWRxlI/WgiIA2vhvJbRNrES4vmrh9cXnSfM1WTRB1gwOdS3HQqInYZrdQMuHMj+55Yhfkggjvik6QbqYMOKE/gqtt/DFzZYdLNHYcIDLYhItGU/qfoCx7vKHUsI64/FNx/dBgyeWKMu2ln4NgsOis0k=";
+    private static volatile Context appContextRef;
+
+
     private MetasecSigner() {
     }
 
@@ -79,7 +88,7 @@ public final class MetasecSigner {
     }
 
     /** B 组实验：0=false(默认) / 1=true；只有显式 1 才放行 AP list 采集（其它值一律当 0，F4） */
-    public static volatile int COMPLIANCE_MODE = 1;
+    public static volatile int COMPLIANCE_MODE = 0;
 
     /** F1 开关：是否允许 InMemoryDexClassLoader 回退（默认 false，防双 k3 崩） */
     public static final boolean ALLOW_INMEMORY_DEX = false;
@@ -226,7 +235,21 @@ public final class MetasecSigner {
         if (initAnchorMs == 0L) initAnchorMs = t0;
         StringBuilder stages = new StringBuilder();
         try {
-            Context app = ctx.getApplicationContext();
+            loadBuildConfigVersion();
+            Context realApp = ctx.getApplicationContext();
+            if (realApp == null) realApp = ctx;
+            appContextRef = realApp;
+            try {
+                Class<?> appCls = Class.forName("com.dragon.read.app.App");
+                java.lang.reflect.Method sc = appCls.getMethod("setContext", android.app.Application.class);
+                sc.invoke(null, realApp);
+            } catch (Throwable t) {
+                log("App.setContext skip: " + t);
+            }
+            Context app = OfficialEnvContext.wrap(realApp);
+            if (app == null) app = realApp;
+            log("init ctx wrapper=" + app.getClass().getSimpleName() + " pkg=" + safePkg(app)
+                    + " vc=" + officialVersionCode + " vn=" + officialVersionName);
             ClassLoader cl;
             try {
                 cl = loadOfficialDex(app);
@@ -291,6 +314,7 @@ public final class MetasecSigner {
                 hardUnsupported = true;
                 return false;
             }
+            pinV2Context(cl, app, "preNativeInit");
             try {
                 Object r = k3a.invoke(null, 16777219, 0, 0L, null, app);
                 stages.append("ninit:").append(r).append(";");
@@ -310,6 +334,7 @@ public final class MetasecSigner {
             }
             stages.append("msinit:").append(ok).append(";");
             log("MSManagerUtils.init=" + ok);
+            pinV2Context(cl, app, "postMsInit");
             if (!ok) {
                 initError = "MSManagerUtils.init=false";
                 return false;
@@ -326,7 +351,11 @@ public final class MetasecSigner {
                 sdkVersion = String.valueOf(u.getMethod("versionInfo").invoke(null));
             } catch (Throwable ignore) {
             }
+            pinOfficialVersionIdentity(cl, "initDone");
             initialized = true;
+            apListReady = true;
+            apListReadyElapsed = System.currentTimeMillis() - initAnchorMs;
+            log("[READY] apListReady=true immediately after init (shouldCollectApList=false)");
             initError = null;
             stageLog = stages.toString();
             log("INIT DONE " + stageLog + " sdk=" + sdkVersion);
@@ -336,6 +365,7 @@ public final class MetasecSigner {
         }, 12000L);
             kickEventSequence(cl);
             armSwitchManager(cl);
+            pinOfficialVersionIdentity(cl, "preReturn");
             return true;
         } catch (Throwable t) {
             initError = t.getClass().getSimpleName() + ":" + t.getMessage();
@@ -354,137 +384,169 @@ public final class MetasecSigner {
      */
     public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
         Method a = k3a;
-        if (!initialized || a == null) return null;
-        // NetworkParams 回调真正传给 native 的是 b3.a（h5 实例）的 long a 字段
-        long h = realHandle();
-        long ts = System.currentTimeMillis() / 1000L;
-        // 严格复刻官方 tryAddSecurityFactor 的第 5 参：[k1,v1,...,kn,vn,"URL",url]
-        java.util.ArrayList<String> list = new java.util.ArrayList<>();
-        if (headers != null) {
-            for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
-                    list.add(e.getKey());
-                    list.add(e.getValue());
-                }
-            }
+        if (!initialized || a == null || url == null) return null;
+        long hh = realHandle();
+        if (hh == 0L) hh = handle;
+        if (hh == 0L) {
+            log("sign: handle==0, abort");
+            return null;
         }
-        list.add("URL");
-        list.add(url);
-        String[] arr = list.toArray(new String[0]);
-        // ★ 严格官方口径：NetworkParams.java:699 的 http/https 分支只传 [k1,v1,...,kn,vn]，
-        //   "URL"+url 只在 100663297 分支追加（700-703）。之前多塞 2 个元素 = 输入不同。
+        // Official arrStrict = [k1, v1, ..., kn, vn] (no security headers, no "URL" tail).
         java.util.ArrayList<String> listS = new java.util.ArrayList<>();
         if (headers != null) {
             for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
+                if (e.getKey() != null && e.getValue() != null && !isSecurityHeaderName(e.getKey())) {
                     listS.add(e.getKey());
                     listS.add(e.getValue());
                 }
             }
         }
         String[] arrStrict = listS.toArray(new String[0]);
-        log("sign url=" + url + " arrPairs=" + (arr.length / 2) + " strictPairs=" + (arrStrict.length / 2));
-        long hh = realHandle();
-        log("h5.a=" + hh + " native=" + handle);
-        // [BLOB] 与严格初始化链等启动关键证据单独落 AppLog；每笔签名的详细头/路径
-        // 探测只进 logcat，避免 25 次重签（每次 ~6 行）把 AppLog 100k 缓冲冲光、
-        // 导致线上日志看不到 INIT DONE / [READY] 而误判为「metasec 没初始化」。
-        Map<String, String> fallback = null;
-        // Path 0（严格官方）：k3.a(50331649, 0, h5.a, url, [pairs]) —— 无 "URL" 尾对
-        if (hh != 0L) {
-            try {
-                Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
-                Map<String, String> m = pairsToMap(r, "strict3000001", System.currentTimeMillis());
-                if (m != null && isSecurity(m)) { dumpHeaders("strict3000001", m); return m; }
-                if (m != null && fallback == null) fallback = m;
-            } catch (Throwable t) {
-                log("sign[strict3000001] FAIL " + Log.getStackTraceString(t));
-            }
-        }
-        // ★ 唯一能产全 6 个安全头的调用：官方 http 分支 k3.a(50331649, 0, h5.a, url, String[]{pairs})
-        // h5.a 必须是 SDK init 时自己写入的值（1296957xx 段）；写 native session 值必崩。
-        // 所以这里【绝不】调 a3.a(long) setter，只读 realHandle() 原始值。
-        if (hh != 0L) {
-            try {
-                Object r = a.invoke(null, 50331649, 0, hh, url, arr);
-                Map<String, String> m = pairsToMap(r, "0x3000001", System.currentTimeMillis());
-                if (m != null && isSecurity(m)) { dumpHeaders("0x3000001", m); return m; }
-                if (m != null && fallback == null) fallback = m;
-            } catch (Throwable t) {
-                log("sign[0x3000001] FAIL " + Log.getStackTraceString(t));
-            }
-        }        // Path D（首选）：官方 frameSign —— k3.a(33554442, flag, sessionHandle, path, null) -> String[]{k,v,...}
-        String relPath = url;
-        try {
-            int hostEnd = url.indexOf('/', url.indexOf("//") + 2);
-            if (hostEnd > 0) relPath = url.substring(hostEnd);
-        } catch (Throwable ignore) {
-        }
-        String relNoQuery = relPath;
-        int qi = relPath.indexOf('?');
-        if (qi > 0) relNoQuery = relPath.substring(0, qi);
-        // 官方 f3.frameSign(str,i) 用的是 k3.a(67108866) 返回的 native session（字段 handle），
-        // 不是 b3.a(h5).a；两个都试，且每次调用前先落日志（native 崩了也能看到是哪个参数组）
+        String[] arrWithUrl = java.util.Arrays.copyOf(arrStrict, arrStrict.length + 2);
+        arrWithUrl[arrStrict.length] = "URL";
+        arrWithUrl[arrStrict.length + 1] = url;
+        log("sign url=" + url + " strictPairs=" + (arrStrict.length / 2) + " h=" + hh);
 
-        String[] frameArgs = {relNoQuery, relPath, url};
-        String[] frameNames = {"path", "path+query", "fullUrl"};
-        long[] frameHandles = {handle};   // h5 的 long a 字段会让 native 段错误（0xdead1007/锁非法指针），只用 native session
-        for (int hi = 0; hi < frameHandles.length; hi++) {
-            if (frameHandles[hi] == 0L) continue;
-            for (int i = 0; i < frameArgs.length; i++) {
-                for (int flag = 0; flag <= 1; flag++) {
-                    String tag = "frameSign h" + (hi == 0 ? "native" : "h5") + "="
-                            + frameHandles[hi] + " flag=" + flag + " arg=" + frameNames[i];
-                    log("TRY " + tag + " str=" + frameArgs[i]);
-                    try {
-                        Object r = a.invoke(null, 33554442, flag, frameHandles[hi], frameArgs[i], null);
-                        log(tag + " -> " + (r == null ? "null"
-                                : r.getClass().getName() + " len=" + java.lang.reflect.Array.getLength(r)));
-                        Map<String, String> m = pairsToMap(r, tag, System.currentTimeMillis());
-                        if (m != null) {
-                            if (isSecurity(m)) return m;
-                            fallback = m;   // frameSign 的 frametype/lid/signinfo 不是安全头，继续找
-                        }
-                    } catch (Throwable t) {
-                        log(tag + " FAIL " + Log.getStackTraceString(t));
-                    }
-                }
+        // Official branch (a): http/https branch k3.a(50331649, 0, h5Handle, url, arrStrict)
+        Map<String, String> mA = null;
+        try {
+            Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
+            mA = pairsToMap(r, "official_50331649", System.currentTimeMillis());
+            if (isSecurity(mA)) {
+                mA = applyMedusaFix(mA, url);
+                dumpHeaders("official_50331649", mA);
+                return cleanSecurityHeaders(mA);
             }
-        }
-        // Path A：dyn 实测内层调用（mg5 抓到 tryAddSecurityFactor 链内的 131074/http_sign_gen_all）
-        // ——用 native handle（frameSign 已证明它有效）与 ts=X-Khronos 秒
-        try {
-            Object r = a.invoke(null, 131074, 0, ts, "http_sign_gen_all", arr);
-            Map<String, String> m = pairsToMap(r, "131074", System.currentTimeMillis());
-            if (m != null && isSecurity(m)) return m;
-            if (m != null && fallback == null) fallback = m;
         } catch (Throwable t) {
-            log("sign[131074] FAIL " + Log.getStackTraceString(t));
+            log("sign[50331649] FAIL " + Log.getStackTraceString(t));
         }
-        // Path F：getFeatureHash（33554438, str=path, obj=body）
+
+        // Official branch (b): k3.a(100663297, 0, h5Handle, null, [...arrStrict, "URL", url])
+        // Tried when (a) lacks X-Medusa or lacks any of the 6 official security headers.
         try {
-            Object r = a.invoke(null, 33554438, 0, handle, relNoQuery, body);
-            Map<String, String> m = pairsToMap(r, "0x2000006", System.currentTimeMillis());
-            if (m != null && isSecurity(m)) return m;
-            if (m != null && fallback == null) fallback = m;
+            Object r = a.invoke(null, 100663297, 0, hh, null, arrWithUrl);
+            Map<String, String> mB = pairsToMap(r, "official_100663297", System.currentTimeMillis());
+            if (isSecurity(mB)) {
+                mB = applyMedusaFix(mB, url);
+                dumpHeaders("official_100663297", mB);
+                return cleanSecurityHeaders(mB);
+            }
         } catch (Throwable t) {
-            log("sign[0x2000006] FAIL " + Log.getStackTraceString(t));
+            log("sign[100663297] FAIL " + Log.getStackTraceString(t));
         }
-        if (fallback != null) {
-            log("sign: 无安全头，返回 fallback(" + fallback.size() + " 项) " + fallback.keySet());
-            return fallback;
-        }
-        initError = "sign: all paths failed";
+
+        // Never fall back to frameSign(33554442), monitor http_sign_gen_all(131074) or featureHash(0x2000006).
+        initError = "sign: no complete 6 security headers (official 50331649/100663297 only)";
+        log("sign FAILED official branches only: hasMedusaA=" + (mA != null && getHeaderIgnoreCase(mA, "X-Medusa") != null));
         return null;
     }
 
-    /** 是否含真正的安全头（X-Helios/X-Medusa 是服务端强校验项）。 */
-    private static boolean isSecurity(Map<String, String> m) {
-        return m.containsKey("X-Helios") || m.containsKey("X-Medusa")
-                || m.containsKey("X-Gorgon") || m.containsKey("X-Argus");
+    private static boolean isSecurityHeaderName(String k) {
+        return k.equalsIgnoreCase("X-Argus") || k.equalsIgnoreCase("X-Gorgon")
+                || k.equalsIgnoreCase("X-Helios") || k.equalsIgnoreCase("X-Khronos")
+                || k.equalsIgnoreCase("X-Ladon") || k.equalsIgnoreCase("X-Medusa");
     }
 
-    /** 逐头打印 + base64 解码长度（字节级对拍用）。 */
+    /** Full 6 official security headers required (case-insensitive), must include Medusa & Helios. */
+    private static boolean isSecurity(Map<String, String> m) {
+        if (m == null) return false;
+        String[] req = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
+        for (String n : req) {
+            String v = getHeaderIgnoreCase(m, n);
+            if (v == null || v.isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private static String getHeaderIgnoreCase(Map<String, String> m, String name) {
+        if (m == null) return null;
+        for (Map.Entry<String, String> e : m.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) return e.getValue();
+        }
+        return null;
+    }
+
+    private static Map<String, String> cleanSecurityHeaders(Map<String, String> m) {
+        String[] names = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
+        Map<String, String> out = new HashMap<>();
+        for (String n : names) {
+            String v = getHeaderIgnoreCase(m, n);
+            if (v != null) out.put(n, v);
+        }
+        return out;
+    }
+
+    private static Map<String, String> applyMedusaFix(Map<String, String> m, String url) {
+        if (!MEDUSA_FIX_ENABLED || m == null) return m;
+        try {
+            Map<String, String> out = new java.util.LinkedHashMap<String, String>(m);
+            String mkey = null;
+            for (String k : out.keySet()) {
+                if (k != null && "x-medusa".equalsIgnoreCase(k)) { mkey = k; break; }
+            }
+            if (mkey != null && out.get(mkey) != null) {
+                String fixed = MedusaFixer.fixMedusaTag10(out.get(mkey), url);
+                if (fixed != null && !fixed.isEmpty()) {
+                    boolean changed = !fixed.equals(out.get(mkey));
+                    out.put(mkey, fixed);
+                    if (changed) log("MedusaFixer tag10 applied (len=" + fixed.length() + ")");
+                }
+            }
+            return out;
+        } catch (Throwable t) {
+            log("MedusaFixer skip: " + t);
+            return m;
+        }
+    }
+
+    private static void pinV2Context(ClassLoader cl, Context app, String tag) {
+        try {
+            Class<?> v2 = Class.forName("ms.bd.c.v2", true, cl);
+            Object inst = v2.getField("b").get(null);
+            v2.getField("a").set(inst, app);
+            log("v2.b.a set (" + tag + ") pkg=" + safePkg(app));
+        } catch (Throwable t) {
+            log("pinV2Context(" + tag + ") fail: " + t);
+        }
+    }
+
+    /** Must force Class.forName(..., true, cl) BEFORE setting fields so <clinit> does not reset q.a=-1 / q.b="". */
+    private static void pinOfficialVersionIdentity(ClassLoader cl, String tag) {
+        try {
+            ClassLoader useCl = cl != null ? cl : MetasecSigner.class.getClassLoader();
+            Class<?> q = Class.forName("ms.bd.c.q", true, useCl);
+            try { q.getField("a").setInt(null, officialVersionCode); } catch (Throwable t) { log("q.a set skip: " + t); }
+            try { q.getField("b").set(null, officialVersionName); } catch (Throwable t) { log("q.b set skip: " + t); }
+            int ra = -999; Object rb = null;
+            try { ra = q.getField("a").getInt(null); } catch (Throwable ignored) {}
+            try { rb = q.getField("b").get(null); } catch (Throwable ignored) {}
+            log("q.a/q.b pinned (" + tag + "): readback a=" + ra + " b=" + rb
+                    + " (target " + officialVersionCode + "/" + officialVersionName + ")");
+            pinV2Context(useCl, appContextRef, "qpin-" + tag);
+        } catch (Throwable t) {
+            log("pinOfficialVersionIdentity(" + tag + ") fail: " + t);
+        }
+    }
+
+    private static void loadBuildConfigVersion() {
+        try {
+            Class<?> bc = Class.forName("com.houg.tv.BuildConfig");
+            try {
+                Object v = bc.getField("METASEC_VC").get(null);
+                if (v instanceof Number && ((Number) v).intValue() > 0) officialVersionCode = ((Number) v).intValue();
+            } catch (Throwable ignored) {}
+            try {
+                Object v = bc.getField("METASEC_VN").get(null);
+                if (v instanceof String && !((String) v).isEmpty()) officialVersionName = (String) v;
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+        log("officialVersion loaded: vc=" + officialVersionCode + " vn=" + officialVersionName);
+    }
+
+    private static String safePkg(Context c) {
+        try { return c == null ? "null" : c.getPackageName(); } catch (Throwable t) { return "err"; }
+    }
+
     private static void dumpHeaders(String tag, Map<String, String> m) {
         try {
             String[] names = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
@@ -506,13 +568,15 @@ public final class MetasecSigner {
     /** 读官方 b3.a（h5 实例）的 long a 字段（NetworkParams 回调里真正传给 native 的句柄）。 */
     private static long realHandle() {
         try {
-            Class<?> b3 = Class.forName("ms.bd.c.b3");
+            ClassLoader cl = k3Class != null ? k3Class.getClassLoader() : MetasecSigner.class.getClassLoader();
+            Class<?> b3 = Class.forName("ms.bd.c.b3", true, cl);
             Object h5inst = b3.getField("a").get(null);
-            return h5inst.getClass().getField("a").getLong(h5inst);
+            long v = h5inst.getClass().getField("a").getLong(h5inst);
+            if (v != 0L) return v;
         } catch (Throwable t) {
-            log("realHandle FAIL " + t + " -> fallback myhandle");
-            return handle;
+            log("realHandle h5.a fail " + t + " -> native session handle");
         }
+        return handle;
     }
 
     /** k3.a(16777217,0,0,key,salt) 官方字符串解密原语。 */
@@ -541,47 +605,10 @@ public final class MetasecSigner {
      * 不受 0x3000001 早退影响。flag=0/1 × str={path, path+query, fullUrl} × handle={native session}。
      * 全量打印返回的键值对（含长度），用于判断它是否产 Helios/Medusa。
      */
+    /** Disabled: frameSign (33554442) produces frametype/lid non-security headers and pollutes native state. */
     public static synchronized Map<String, String> probeFrameSign(String url) {
-        Method a = k3a;
-        if (!initialized || a == null) {
-            log("probeFrameSign skip: initialized=" + initialized);
-            return null;
-        }
-        String relPath = url;
-        try {
-            int hostEnd = url.indexOf('/', url.indexOf("//") + 2);
-            if (hostEnd > 0) relPath = url.substring(hostEnd);
-        } catch (Throwable ignore) {
-        }
-        String relNoQuery = relPath;
-        int qi = relPath.indexOf('?');
-        if (qi > 0) relNoQuery = relPath.substring(0, qi);
-        String[] args = {relNoQuery, relPath, url};
-        String[] names = {"path", "path+query", "fullUrl"};
-        Map<String, String> found = null;
-        log("probeFrameSign native=" + handle + " h5=" + realHandle());
-        for (int i = 0; i < args.length; i++) {
-            for (int flag = 0; flag <= 1; flag++) {
-                long t0 = System.currentTimeMillis();
-                String tag = "FS flag=" + flag + " arg=" + names[i];
-                try {
-                    Object r = a.invoke(null, 33554442, flag, handle, args[i], null);
-                    Map<String, String> m = pairsToMap(r, tag, t0);
-                    if (m != null && !m.isEmpty()) {
-                        StringBuilder sb = new StringBuilder();
-                        for (Map.Entry<String, String> e : m.entrySet()) {
-                            sb.append(e.getKey()).append("(len=").append(e.getValue().length())
-                                    .append(")=").append(e.getValue()).append('\n');
-                        }
-                        log("FSDUMP " + tag + "\n" + sb);
-                        if (hasHeliosOrMedusa(m)) found = m;
-                    }
-                } catch (Throwable t) {
-                    log(tag + " FAIL " + t);
-                }
-            }
-        }
-        return found;
+        log("probeFrameSign disabled (non-official 33554442 branch removed)");
+        return null;
     }
 
     private static boolean hasHeliosOrMedusa(Map<String, String> m) {
@@ -637,92 +664,30 @@ public final class MetasecSigner {
         Object b;
         try {
             b = builder.getConstructor(String.class, String.class, int.class)
-                    .newInstance(OFFICIAL_APP_ID, LICENSE, 99999);
+                    .newInstance(OFFICIAL_APP_ID, LICENSE, collectMode());
             stages.append("ctor3:true;");
         } catch (Throwable t) {
             b = builder.getConstructor(String.class, String.class)
                     .newInstance(OFFICIAL_APP_ID, LICENSE);
             stages.append("ctor3:false;");
         }
+        // Strictly follow official e3 Builder setter set & order:
+        // setClientType -> setChannel -> setMsSettingConfig -> setFetchedDidInterface
+        // -> setMsComplianceScene -> setFetchAppSettingsByKeyInterface -> setCheckAppSettingsUpdatedInterface -> build
         builder.getMethod("setClientType", int.class).invoke(b, 0);
         builder.getMethod("setChannel", String.class).invoke(b, "ry_hongguo_offlinestore_11");
-        // 官方通过 setFetchedDidInterface 回调把 did/iid 喂给 SDK；这里直接静态注入同一组
-        // 官方设备号（与请求 URL 里 device_id/iid 完全一致），让 native 态与 URL 绑定一致。
-        invokeIfHas(builder, b, "setDeviceID", boundDid);
-        invokeIfHas(builder, b, "setInstallID", boundIid);
-        invokeIfHas(builder, b, "setBDDeviceID", boundDid);
-        invokeIfHas(builder, b, "setDefaultReportHost", "https://mssdk.zijieapi.com");
-        try {
-            builder.getMethod("setOVRegionType", int.class).invoke(b, 1);
-            stages.append("ovr:true;");
-        } catch (Throwable t) {
-            stages.append("ovr:false;");
-        }
-        try {
-            java.util.HashMap<String, String> ci = new java.util.HashMap<String, String>();
-            ci.put("host_aid", "8662");
-            ci.put("sdk_aid", "8662");
-            builder.getMethod("setCustomInfo", java.util.Map.class).invoke(b, ci);
-            stages.append("cstm:true;");
-        } catch (Throwable t) {
-            stages.append("cstm:false;");
-        }
-        // metasec 网络门禁实验：喂官方等价回调（did/appsettings），让 native 侧允许发请求。
-        try {
-            Class<?> didItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchedDid", true, cl);
-            Object didProxy = java.lang.reflect.Proxy.newProxyInstance(didItf.getClassLoader(), new Class<?>[]{didItf},
-                    new java.lang.reflect.InvocationHandler() {
-                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
-                            log("DID intf " + m.getName() + " -> " + boundDid);
-                            return boundDid;
-                        }
-                    });
-            builder.getMethod("setFetchedDidInterface", didItf).invoke(b, didProxy);
-            stages.append("did:true;");
-        } catch (Throwable t) {
-            stages.append("did:false;");
-            log("setFetchedDidInterface skip: " + t);
-        }
-        try {
-            Class<?> fetchItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchAppSettingsByKey", true, cl);
-            Class<?> chkItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$ICheckAppSettingsUpdated", true, cl);
-            Object fetchProxy = java.lang.reflect.Proxy.newProxyInstance(fetchItf.getClassLoader(), new Class<?>[]{fetchItf},
-                    new java.lang.reflect.InvocationHandler() {
-                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
-                            String key = args != null && args.length > 0 ? String.valueOf(args[0]) : "?";
-                            log("APPSETTINGS fetch key=" + key);
-                            if ("ms_settings_prefix_8".equals(key)) {
-                                return "{\"type\":0,\"value\":1}";
-                            }
-                            log("APPSETTINGS fill key=" + key + " -> 1");
-                            return "1";
-                        }
-                    });
-            Object chkProxy = java.lang.reflect.Proxy.newProxyInstance(chkItf.getClassLoader(), new Class<?>[]{chkItf},
-                    new java.lang.reflect.InvocationHandler() {
-                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
-                            log("APPSETTINGS checkUpdated -> true");
-                            return Boolean.TRUE;
-                        }
-                    });
-            builder.getMethod("setFetchAppSettingsByKeyInterface", fetchItf).invoke(b, fetchProxy);
-            builder.getMethod("setCheckAppSettingsUpdatedInterface", chkItf).invoke(b, chkProxy);
-            appSetFetcher = fetchProxy;
-            appSetChecker = chkProxy;
-            stages.append("appset:true;");
-            log("MSARM fetch=1..18 checkUpdated=true did=" + boundDid);
-        } catch (Throwable t) {
-            stages.append("appset:false;");
-            log("appsettings intf skip: " + t);
-        }
-        // 官方 e3：setMsSettingConfig 返回固定 base64（native 解出的开关容器）
+
+        // 1) IMsSettingConfig
         try {
             Class<?> scItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IMsSettingConfig", true, cl);
             Object scProxy = java.lang.reflect.Proxy.newProxyInstance(scItf.getClassLoader(), new Class<?>[]{scItf},
                     new java.lang.reflect.InvocationHandler() {
                         @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
-                            log("SETTINGCONFIG -> base64(126)");
-                            return "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA==";
+                            if (m.getDeclaringClass() == Object.class) return objectMethod(proxy, m, args, "IMsSettingConfig");
+                            if ("getMsSettingConfig".equals(m.getName()) || m.getReturnType() == String.class) {
+                                return "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA==";
+                            }
+                            return defaultReturn(m);
                         }
                     });
             builder.getMethod("setMsSettingConfig", scItf).invoke(b, scProxy);
@@ -731,30 +696,45 @@ public final class MetasecSigner {
             stages.append("scfg:false;");
             log("setMsSettingConfig skip: " + t);
         }
-        // 官方 e3.a：IMsComplianceScene
+
+        // 2) IFetchedDid -> String
+        try {
+            Class<?> didItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchedDid", true, cl);
+            Object didProxy = java.lang.reflect.Proxy.newProxyInstance(didItf.getClassLoader(), new Class<?>[]{didItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            if (m.getDeclaringClass() == Object.class) return objectMethod(proxy, m, args, "IFetchedDid");
+                            if (m.getReturnType() == String.class) {
+                                log("DID intf " + m.getName() + " -> " + boundDid);
+                                return boundDid;
+                            }
+                            return defaultReturn(m);
+                        }
+                    });
+            builder.getMethod("setFetchedDidInterface", didItf).invoke(b, didProxy);
+            stages.append("did:true;");
+        } catch (Throwable t) {
+            stages.append("did:false;");
+            log("setFetchedDidInterface skip: " + t);
+        }
+
+        // 3) IMsComplianceScene -> shouldCollectApList=false; onApListResult log only
         try {
             Class<?> csItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IMsComplianceScene", true, cl);
             Object csProxy = java.lang.reflect.Proxy.newProxyInstance(csItf.getClassLoader(), new Class<?>[]{csItf},
                     new java.lang.reflect.InvocationHandler() {
                         @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            if (m.getDeclaringClass() == Object.class) return objectMethod(proxy, m, args, "IMsComplianceScene");
                             if ("shouldCollectApList".equals(m.getName())) {
-                                boolean cv = COMPLIANCE_MODE == 1;
-                                log("COMPLIANCE shouldCollectApList -> " + cv + " (mode=" + COMPLIANCE_MODE + ")");
-                                return Boolean.valueOf(cv);
+                                log("COMPLIANCE shouldCollectApList -> false");
+                                return Boolean.FALSE;
+                            }
+                            if ("onApListResult".equals(m.getName())) {
+                                log("COMPLIANCE onApListResult (log only)");
+                                return defaultReturn(m);
                             }
                             log("COMPLIANCE " + m.getName());
-                            // 除 shouldCollectApList 外的任何回调（onApListResult 等）
-                            // = native 已经走完 AP 采集，此时签名才带完整环境。
-                            if (!apListReady) {
-                                apListReady = true;
-                                long a = initAnchorMs;
-                                apListReadyElapsed = a == 0L ? -1L
-                                        : System.currentTimeMillis() - a;
-                                log("[READY] apList ready @+" + apListReadyElapsed
-                                        + "ms (via " + m.getName() + ") signBeforeReady="
-                                        + signBeforeReady.get());
-                            }
-                            return null;
+                            return defaultReturn(m);
                         }
                     });
             builder.getMethod("setMsComplianceScene", csItf).invoke(b, csProxy);
@@ -763,26 +743,44 @@ public final class MetasecSigner {
             stages.append("compl:false;");
             log("setMsComplianceScene skip: " + t);
         }
-        // 打开 SDK 内部日志（IALogProxy），把 native 侧决策吐到 logcat
+
+        // 4) IFetchAppSettingsByKey + 5) ICheckAppSettingsUpdated
         try {
-            Class<?> alItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IALogProxy", true, cl);
-            Object alProxy = java.lang.reflect.Proxy.newProxyInstance(alItf.getClassLoader(), new Class<?>[]{alItf},
+            Class<?> fetchItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$IFetchAppSettingsByKey", true, cl);
+            Class<?> chkItf = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig$Builder$ICheckAppSettingsUpdated", true, cl);
+            Object fetchProxy = java.lang.reflect.Proxy.newProxyInstance(fetchItf.getClassLoader(), new Class<?>[]{fetchItf},
                     new java.lang.reflect.InvocationHandler() {
                         @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
-                            StringBuilder sb = new StringBuilder("SDKLOG ");
-                            if (args != null) {
-                                for (Object o : args) sb.append(o).append(" | ");
+                            if (m.getDeclaringClass() == Object.class) return objectMethod(proxy, m, args, "IFetchAppSettingsByKey");
+                            String key = args != null && args.length > 0 && args[0] != null ? String.valueOf(args[0]) : "";
+                            log("APPSETTINGS fetch key=" + key);
+                            if ("ms_settings_prefix_8".equals(key)) {
+                                return "{\"type\":0,\"value\":1}";
                             }
-                            log(sb.toString());
-                            return null;
+                            if (m.getReturnType() == String.class) return null;
+                            return defaultReturn(m);
                         }
                     });
-            builder.getMethod("setALogProxy", alItf).invoke(b, alProxy);
-            stages.append("alog:true;");
+            Object chkProxy = java.lang.reflect.Proxy.newProxyInstance(chkItf.getClassLoader(), new Class<?>[]{chkItf},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) {
+                            if (m.getDeclaringClass() == Object.class) return objectMethod(proxy, m, args, "ICheckAppSettingsUpdated");
+                            log("APPSETTINGS checkUpdated -> false");
+                            if (m.getReturnType() == boolean.class) return Boolean.FALSE;
+                            return defaultReturn(m);
+                        }
+                    });
+            builder.getMethod("setFetchAppSettingsByKeyInterface", fetchItf).invoke(b, fetchProxy);
+            builder.getMethod("setCheckAppSettingsUpdatedInterface", chkItf).invoke(b, chkProxy);
+            appSetFetcher = fetchProxy;
+            appSetChecker = chkProxy;
+            stages.append("appset:true;");
+            log("MSARM fetch(ms_settings_prefix_8 only) checkUpdated=false did=" + boundDid);
         } catch (Throwable t) {
-            stages.append("alog:false;");
-            log("setALogProxy skip: " + t);
+            stages.append("appset:false;");
+            log("appsettings intf skip: " + t);
         }
+
         Object cfg = builder.getMethod("build").invoke(b);
         stages.append("cfg:").append(cfg != null).append(";");
         Class<?> cfgCls = Class.forName("com.bytedance.mobsec.metasec.ml.MSConfig", true, cl);
@@ -793,13 +791,16 @@ public final class MetasecSigner {
         if (COMPLIANCE_MODE != 0) {
             try {
                 Object m3 = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
-                m3.getClass().getMethod("setCollectMode", int.class).invoke(m3, collectMode());
-                log("COLLECTMODE set " + collectMode() + " ok");
+                if (m3 != null && !(m3 instanceof Boolean)) {
+                    m3.getClass().getMethod("setCollectMode", int.class).invoke(m3, collectMode());
+                }
             } catch (Throwable t) {
                 log("COLLECTMODE fail " + t);
             }
         }
-        // A: host spoofing via MSManager post-init setters (official 7.4.7.32 device values)
+        pinOfficialVersionIdentity(cl, "initMsPost");
+
+        // Post-init did binding on MSManager (official instance methods, keeps URL did == native did).
         try {
             Object mgr2 = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
             if (mgr2 != null && !(mgr2 instanceof Boolean)) {
@@ -807,9 +808,7 @@ public final class MetasecSigner {
                 String[][] sv = {
                         {"setDeviceID", boundDid},
                         {"setInstallID", boundIid},
-                        {"setBDDeviceID", boundDid},
-                        {"setMsSettingConfig", "fidhWm1xcXVha3ZaZnF3aSc/cXdwYCknYVp2bGJrczBaZnF3aSc/cXdwYCknYVprZHNsWmZxd2knP2NkaXZgeA=="}
-                        // , {"setSessionID", "1756337276068000"}  // A/B: 伪造 sessionID 怀疑导致 getToken->null
+                        {"setBDDeviceID", boundDid}
                 };
                 StringBuilder sok = new StringBuilder();
                 for (int i = 0; i < sv.length; i++) {
@@ -822,43 +821,32 @@ public final class MetasecSigner {
                 }
                 stages.append("mgrset:").append(sok);
                 log("MSManager post-init setters: " + sok);
-                armProbe(cl, "A0");
             }
         } catch (Throwable t) {
             log("MSManager post-init fail " + t);
         }
-        // 主动触发 SDK 自身网络（官方在 fb3.n/e3 里调 MSManager.getToken()/report()）
-        try {
-            Object mgr = utils.getMethod("get", String.class).invoke(null, OFFICIAL_APP_ID);
-            stages.append("mgr:").append(mgr != null).append(";");
-            if (mgr instanceof Boolean) {
-                log("get(appID) -> Boolean, no manager");
-            } else if (mgr != null) {
-                try {
-                    Object tok = mgr.getClass().getMethod("getToken").invoke(mgr);
-                    log("getToken -> " + tok);
-                } catch (Throwable t) {
-                    log("getToken fail: " + t);
-                }
-                try {
-                    mgr.getClass().getMethod("report", String.class).invoke(mgr, "bench");
-                    log("report(bench) invoked");
-                } catch (Throwable t) {
-                    log("report fail: " + t);
-                }
-            }
-        } catch (Throwable t) {
-            stages.append("mgr:false;");
-            log("get(appID) fail " + t);
-        }
         return r instanceof Boolean && (Boolean) r;
     }
 
-    /** assets/metasec/metasec_ms.bin -> InMemoryDexClassLoader，父加载器 = app 的加载器。
-     *  F1：默认关闭 InMemory 回退。双 k3 结构会让 native RegisterNatives 绑定的 Class
-     *  （主 dexPathList 侧）与运行时反射用的 Class（InMemory 侧）不是同一个对象，
-     *  进而 native 在自建线程 FindClass 拿 null -> "java_class == null in GetStaticMethodID" abort。
-     *  宁可 init 失败也不能崩：找不到 k3 直接抛错。 */
+    private static Object objectMethod(Object proxy, java.lang.reflect.Method m, Object[] args, String tag) {
+        String n = m.getName();
+        if ("toString".equals(n)) return "MsProxy[" + tag + "]";
+        if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(proxy));
+        if ("equals".equals(n)) return Boolean.valueOf(proxy == (args != null && args.length > 0 ? args[0] : null));
+        return defaultReturn(m);
+    }
+
+    private static Object defaultReturn(java.lang.reflect.Method m) {
+        Class<?> rt = m.getReturnType();
+        if (rt == void.class) return null;
+        if (rt == boolean.class) return Boolean.FALSE;
+        if (rt == long.class) return Long.valueOf(0L);
+        if (rt == int.class || rt == short.class || rt == byte.class || rt == char.class) return Integer.valueOf(0);
+        if (rt == float.class) return Float.valueOf(0f);
+        if (rt == double.class) return Double.valueOf(0d);
+        return null;
+    }
+
     private static ClassLoader loadOfficialDex(Context app) throws Exception {
         ClassLoader mine = MetasecSigner.class.getClassLoader();
         try {
@@ -975,7 +963,7 @@ public final class MetasecSigner {
                         Class<?> mc = m2.getClass();
                         // 1) 先开采集，再喂事件（native 侧先知道 compliance=1 才会走 AP 分支）
                         try {
-                            mc.getMethod("setCollectMode", int.class).invoke(m2, collectMode());
+                            if (COMPLIANCE_MODE != 0) mc.getMethod("setCollectMode", int.class).invoke(m2, collectMode());
                             log("[EV] setCollectMode(" + collectMode() + ") invoked @+"
                                     + sinceInit() + "ms");
                         } catch (Throwable t) {

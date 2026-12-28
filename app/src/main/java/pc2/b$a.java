@@ -1,7 +1,7 @@
-// METASEC-STUB 自动生成：官方 metasec dex 的编译期外部依赖占位实现
 package pc2;
 
-@SuppressWarnings({"unused","WeakerAccess"})
-public class b$a {
-    public static pc2.b a;
+@SuppressWarnings({"unused", "WeakerAccess"})
+public final class b$a {
+    /** Official public static final Lpc2/b; a (singleton). Must be initialized non-null. */
+    public static final pc2.b a = new pc2.b();
 }

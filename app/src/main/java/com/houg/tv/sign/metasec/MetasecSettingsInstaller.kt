@@ -15,7 +15,7 @@ import java.io.FileOutputStream
 object MetasecSettingsInstaller {
     private const val TAG = "MetasecPort"
     private const val MAIN_BLOB = ".mss_442656d8b09bcb0a6e6ee93f4b7b1e09ea93796b"
-    private const val MAIN_BLOB_MIN = 170000
+    private const val MAIN_BLOB_FALLBACK_SIZE = 177951L
     private const val SETTINGS_XML = "d8b674543fc0b023b69f6a3f5a0f287d458ea204.xml"
     private const val ASSET_DIR = "metasec/settings"
 
@@ -39,13 +39,15 @@ object MetasecSettingsInstaller {
         ".msfs_a27c9590f849a233578fe59080a95524e510f402"
     )
 
+    @Synchronized
     fun install(context: Context) {
         try {
             // 必须先写正确的 shared_prefs（/data/data/<pkg>/shared_prefs/），不能写 files/shared_prefs/
             ensurePrefsXml(context)
             val mlDir = File(context.filesDir, ".msdata/mssdk/ml")
             val mainBlob = File(mlDir, MAIN_BLOB)
-            if (mainBlob.exists() && mainBlob.length() >= MAIN_BLOB_MIN) {
+            val expectedMainSize = assetLength(context, "ml_" + MAIN_BLOB.removePrefix("."))
+            if (mainBlob.exists() && expectedMainSize > 0L && mainBlob.length() == expectedMainSize) {
                 append("[BLOB] already present size=" + mainBlob.length())
                 return
             }
@@ -56,16 +58,8 @@ object MetasecSettingsInstaller {
                 val assetName = ASSET_DIR + "/ml_" + name.removePrefix(".")
                 val dst = File(mlDir, name)
                 try {
-                    val input = am.open(assetName)
-                    val out = FileOutputStream(dst, false)
-                    val buf = ByteArray(8192)
-                    var n: Int
-                    while (true) {
-                        n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                    out.flush(); out.close(); input.close()
+                    val bytes = am.open(assetName).use { it.readBytes() }
+                    writeAtomic(dst, bytes)
                     count++
                 } catch (t: Throwable) {
                     append("[BLOB] skip " + name + " : " + t)
@@ -92,6 +86,7 @@ object MetasecSettingsInstaller {
      * 策略：文件不存在→全量写；已存在→只把 asset 里有、文件里缺的 <string name=...> 补进去，
      * 不覆盖 native 运行期已经生成/更新的键值。
      */
+    @Synchronized
     private fun ensurePrefsXml(context: Context) {
         try {
             val spDir = File(context.applicationInfo.dataDir, "shared_prefs")
@@ -102,7 +97,7 @@ object MetasecSettingsInstaller {
             val entryRe = Regex("<string name=\"([^\"]+)\"[^>]*>[^<]*</string>")
             val assetEntries = entryRe.findAll(assetText).associate { it.groupValues[1] to it.value }
             if (!dst.exists() || dst.length() == 0L) {
-                FileOutputStream(dst, false).use { it.write(assetText.toByteArray(Charsets.UTF_8)) }
+                writeAtomic(dst, assetText.toByteArray(Charsets.UTF_8))
                 dst.setReadable(true, false)
                 append("[BLOB] settings_xml created in " + dst.absolutePath + " keys=" + assetEntries.size)
                 return
@@ -114,11 +109,38 @@ object MetasecSettingsInstaller {
             // native 正在运行，直接改磁盘 xml 不会刷进 native 已加载的 SharedPreferences 内存；
             // 首次安装/清数据场景（install 在 MetasecSigner.init 之前跑）native 尚未加载，写入即生效。
             // 若已存在旧文件，也通过写文件保底下次进程启动读到完整配置。
-            FileOutputStream(dst, false).use { it.write(merged.toByteArray(Charsets.UTF_8)) }
+            writeAtomic(dst, merged.toByteArray(Charsets.UTF_8))
             dst.setReadable(true, false)
             append("[BLOB] settings_xml merged missing keys=" + missing.keys.joinToString(","))
         } catch (t: Throwable) {
             append("[BLOB] settings_xml fail: " + t)
+        }
+    }
+
+    private fun assetLength(context: Context, fileName: String): Long {
+        return try {
+            context.assets.open("$ASSET_DIR/$fileName").use { it.available().toLong() }
+        } catch (t: Throwable) {
+            MAIN_BLOB_FALLBACK_SIZE
+        }
+    }
+
+    private fun writeAtomic(target: File, data: ByteArray) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        try {
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(data)
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                target.delete()
+                if (!tmp.renameTo(target)) {
+                    throw java.io.IOException("rename failed: " + tmp.absolutePath)
+                }
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 

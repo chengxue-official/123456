@@ -1,7 +1,12 @@
-// METASEC-STUB 自动生成：官方 metasec dex 的编译期外部依赖占位实现
 package com.dragon.read.app;
 
-@SuppressWarnings({"unused","WeakerAccess"})
+import com.dragon.read.app.lifecycle.IAppLifecycleMonitor;
+
+@SuppressWarnings({"unused", "WeakerAccess"})
 public class AppLifecycleMonitor {
-    public static com.dragon.read.app.lifecycle.IAppLifecycleMonitor getInstance() { return null; }
+    private static final IAppLifecycleMonitor INSTANCE = new IAppLifecycleMonitor() {
+        @Override public boolean isForeground() { return true; }
+    };
+
+    public static IAppLifecycleMonitor getInstance() { return INSTANCE; }
 }

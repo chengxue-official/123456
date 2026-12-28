@@ -1,9 +1,20 @@
-// METASEC-STUB 自动生成：官方 metasec dex 的编译期外部依赖占位实现
 package com.dragon.read.base.ssconfig.settings.template;
 
 @SuppressWarnings({"unused","WeakerAccess"})
 public class LaunchOptV589 {
-    public static com.dragon.read.base.ssconfig.settings.template.LaunchOptV589$a a;
-    public static com.dragon.read.base.ssconfig.settings.template.LaunchOptV589 b;
+    // 官方 <clinit> 静态初始化，字段类型与签名保持不变
+    public static LaunchOptV589$a a = new LaunchOptV589$a();
+    public static LaunchOptV589 b = new LaunchOptV589();
+
+    public boolean enableBookMallParamPreCreate;
     public boolean enableWebViewCreateDelay;
+
+    public LaunchOptV589() {
+        this(true, true);
+    }
+
+    public LaunchOptV589(boolean enableBookMallParamPreCreate, boolean enableWebViewCreateDelay) {
+        this.enableBookMallParamPreCreate = enableBookMallParamPreCreate;
+        this.enableWebViewCreateDelay = enableWebViewCreateDelay;
+    }
 }

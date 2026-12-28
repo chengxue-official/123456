@@ -1,6 +1,9 @@
-// METASEC-STUB 手工修正版：官方 metasec dex 需要真实父类/接口语义
 package rc2;
 
-@SuppressWarnings({"unused","WeakerAccess"})
-public class b$a {
+/** Official smali_classes25/rc2/b$a.smali is an INTERFACE with load(String) and loadLibrary(String). */
+@SuppressWarnings({"unused", "WeakerAccess"})
+public interface b$a {
+    void load(String path);
+
+    void loadLibrary(String name);
 }

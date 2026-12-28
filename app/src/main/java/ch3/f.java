@@ -1,7 +1,16 @@
-// METASEC-STUB 自动生成：官方 metasec dex 的编译期外部依赖占位实现
 package ch3;
 
-@SuppressWarnings({"unused","WeakerAccess"})
+@SuppressWarnings({"unused", "WeakerAccess"})
 public class f {
-    public static boolean a() { return false; }
+    /**
+     * Official smali_classes2/ch3/f.smali a()Z:
+     * NsBookmallApi.IMPL.getFirstStartLandingSeriesFeedService().enablePrivacyDialogDelayOpt()
+     *   && !PrivacyMgr.inst().hasConfirmedAndNotBasic()
+     * Meaning: "privacy dialog delay opt active AND user has NOT confirmed privacy yet" -> skip GAID bind / skip rmnet scan.
+     * NOT root/emulator/hook detection. Normal confirmed privacy returns false in official.
+     * Return false to match normal confirmed state (true would fake GMS bind success and suppress GAID without binding).
+     */
+    public static boolean a() {
+        return false;
+    }
 }

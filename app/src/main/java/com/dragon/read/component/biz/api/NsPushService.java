@@ -1,9 +1,23 @@
-// METASEC-STUB 自动生成：官方 metasec dex 的编译期外部依赖占位实现
 package com.dragon.read.component.biz.api;
 
-@SuppressWarnings({"unused","WeakerAccess"})
-public class NsPushService {
-    public boolean isInterceptStartPushBind(android.content.Context p0, android.content.Intent p1, android.content.ServiceConnection p2, int p3) { return false; }
-    public boolean isInterceptStartPushStart(android.content.Context p0, android.content.Intent p1) { return false; }
-    public static com.dragon.read.component.biz.api.NsPushService IMPL;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+
+public interface NsPushService {
+    boolean isInterceptStartPushBind(Context context, Intent intent, ServiceConnection connection, int flags);
+
+    boolean isInterceptStartPushStart(Context context, Intent intent);
+
+    NsPushService IMPL = new NsPushService() {
+        @Override
+        public boolean isInterceptStartPushBind(Context context, Intent intent, ServiceConnection connection, int flags) {
+            return false;
+        }
+
+        @Override
+        public boolean isInterceptStartPushStart(Context context, Intent intent) {
+            return false;
+        }
+    };
 }
