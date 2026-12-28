@@ -41,6 +41,8 @@ object MetasecSettingsInstaller {
 
     fun install(context: Context) {
         try {
+            // 必须先写正确的 shared_prefs（/data/data/<pkg>/shared_prefs/），不能写 files/shared_prefs/
+            ensurePrefsXml(context)
             val mlDir = File(context.filesDir, ".msdata/mssdk/ml")
             val mainBlob = File(mlDir, MAIN_BLOB)
             if (mainBlob.exists() && mainBlob.length() >= MAIN_BLOB_MIN) {
@@ -69,26 +71,54 @@ object MetasecSettingsInstaller {
                     append("[BLOB] skip " + name + " : " + t)
                 }
             }
-            // shared_prefs 容器
+            // 清理历史版本误写到 files/shared_prefs/ 的文件，避免留下误导副本
             try {
-                val spDir = File(context.filesDir, "shared_prefs")
-                if (!spDir.exists()) spDir.mkdirs()
-                val input = am.open(ASSET_DIR + "/settings_xml")
-                val out = FileOutputStream(File(spDir, SETTINGS_XML), false)
-                val buf = ByteArray(8192)
-                var n: Int
-                while (true) {
-                    n = input.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                }
-                out.flush(); out.close(); input.close()
-            } catch (t: Throwable) {
-                append("[BLOB] settings_xml fail: " + t)
+                File(context.filesDir, "shared_prefs/" + SETTINGS_XML).delete()
+            } catch (ignored: Throwable) {
             }
+            // shared_prefs 容器（统一走 ensurePrefsXml 补缺）
+            ensurePrefsXml(context)
             append("[BLOB] installed " + count + "/" + ML_FILES.size + " ml files; main=" + File(mlDir, MAIN_BLOB).length())
         } catch (t: Throwable) {
             append("[BLOB] install fail: " + t)
+        }
+    }
+
+    /**
+     * 把 assets 里的官方 settings xml 合并进 Android 真实 SharedPreferences 目录。
+     * 之前误写到 context.filesDir/shared_prefs/（files/shared_prefs/），native 读的是
+     * /data/data/<pkg>/shared_prefs/，结果 8 个键里 native 自建的 4 个把文件占位后，
+     * sdi / risk_app_key_cache / ptmr / cb_value 永远缺失 → getToken() 恒 null。
+     * 策略：文件不存在→全量写；已存在→只把 asset 里有、文件里缺的 <string name=...> 补进去，
+     * 不覆盖 native 运行期已经生成/更新的键值。
+     */
+    private fun ensurePrefsXml(context: Context) {
+        try {
+            val spDir = File(context.applicationInfo.dataDir, "shared_prefs")
+            if (!spDir.exists()) spDir.mkdirs()
+            val dst = File(spDir, SETTINGS_XML)
+            val am = context.assets
+            val assetText = String(am.open(ASSET_DIR + "/settings_xml").readBytes(), Charsets.UTF_8)
+            val entryRe = Regex("<string name=\"([^\"]+)\"[^>]*>[^<]*</string>")
+            val assetEntries = entryRe.findAll(assetText).associate { it.groupValues[1] to it.value }
+            if (!dst.exists() || dst.length() == 0L) {
+                FileOutputStream(dst, false).use { it.write(assetText.toByteArray(Charsets.UTF_8)) }
+                dst.setReadable(true, false)
+                append("[BLOB] settings_xml created in " + dst.absolutePath + " keys=" + assetEntries.size)
+                return
+            }
+            val cur = String(dst.readBytes(), Charsets.UTF_8)
+            val missing = assetEntries.filterKeys { !cur.contains("name=\"" + it + "\"") }
+            if (missing.isEmpty()) return
+            val merged = cur.replace("</map>", missing.values.joinToString("\n    ", "", "\n") + "</map>")
+            // native 正在运行，直接改磁盘 xml 不会刷进 native 已加载的 SharedPreferences 内存；
+            // 首次安装/清数据场景（install 在 MetasecSigner.init 之前跑）native 尚未加载，写入即生效。
+            // 若已存在旧文件，也通过写文件保底下次进程启动读到完整配置。
+            FileOutputStream(dst, false).use { it.write(merged.toByteArray(Charsets.UTF_8)) }
+            dst.setReadable(true, false)
+            append("[BLOB] settings_xml merged missing keys=" + missing.keys.joinToString(","))
+        } catch (t: Throwable) {
+            append("[BLOB] settings_xml fail: " + t)
         }
     }
 
