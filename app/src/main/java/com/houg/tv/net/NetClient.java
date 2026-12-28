@@ -2262,7 +2262,9 @@ public final class NetClient {
     private static byte[] buildV5Body(String vid) throws Exception {
         JSONObject bizParam = new JSONObject();
         bizParam.put("detail_page_version", 0);
-        bizParam.put("device_level", 4);
+        // 音画不同步修复（9344c0c）：device_level 统一为 1，让服务端下发完整 HEVC 档位梯子，
+        // 低端设备可降到 360/480/540/720 而非只能硬扛 1080p 导致解码追不上音频。
+        bizParam.put("device_level", 1);
         bizParam.put("disable_digg_stat", false);
         bizParam.put("disable_video_relate_book", false);
         bizParam.put("from_video_id", "");

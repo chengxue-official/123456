@@ -9,4 +9,12 @@ public class a {
             return null;
         }
     }
+
+    public static java.lang.Class m(String p0) {
+        try {
+            return Class.forName(p0);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 }
