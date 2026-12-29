@@ -2721,7 +2721,11 @@ public final class NetClient {
         boolean msSigned = hasHeaderIgnoreCase(msHeaders, "X-Medusa")
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
                 && hasHeaderIgnoreCase(msHeaders, "X-Gorgon");
-        crashTrace("签名完成 msSigned=" + msSigned);
+        crashTrace("签名完成 msSigned=" + msSigned
+                + " pairs=" + (msHeaders == null ? 0 : msHeaders.size())
+                + " abi32=" + com.houg.tv.sign.metasec.MetasecSigner.is32bitAbi()
+                + " gate=" + (com.houg.tv.sign.metasec.MetasecSigner.PAIRS_GATE_ABI_AWARE
+                        ? "abi-aware" : "6hdr-strict"));
         if (msSigned) {
             finalUrl = msUrl;
             headers = mergeHeadersKeepFirst(msHeaders, msBase);

@@ -37,6 +37,18 @@ public final class MetasecIso {
     private static final int MAX_DEATHS = 2;
     private static final long BIND_TIMEOUT_MS = 2000L;
 
+    /**
+     * 本轮会话熔断：任一次 binder 超时 / 子进程消失就置位，此后取流直接跳过原生。
+     *
+     * <p>为什么一次就够：单次死亡已经证明这台机器的 native 段不可靠；再拉一次子进程
+     * 不会得到不同结果，只会把首播预算再烧 2.5s，并在 tombstone 里多留一具尸体。
+     * 进程内有效，重启复位（重启后才值得再试一次）。
+     */
+    private static volatile boolean nativeVeto = false;
+    private static volatile int vetoCount = 0;
+    /** 死亡升级：达到 MetasecSigner.SIGN_DEATH_LIMIT 后本会话永久跳过原生。 */
+    private static volatile boolean escalatedToBuiltin = false;
+
     /** 上次子进程回报的状态（供空体兜底判断要不要等 AP 列表重签）。 */
     private static volatile boolean lastApListReady = false;
     private static volatile boolean lastReady = false;
@@ -111,7 +123,17 @@ public final class MetasecIso {
         if (ctx == null || url == null) return new Res(null, lastApListReady, true);
         // 本机已判死（连续崩过 2 次）：连子进程都不拉起来——拉起来也要再碰一遍会崩的 native。
         if (MetasecSigner.signDisabled()) return new Res(null, false, true);
-        Bundle data = call(ctx, url, headers, body, timeoutMs, stage);
+        // 本轮熔断 / 死亡升级：一次死亡之后所有取流都走自研链，不再重试原生。
+        if (nativeVeto || escalatedToBuiltin) {
+            Log.i(TAG, "SIGNER 跳过原生 veto=" + nativeVeto + " escalate=" + escalatedToBuiltin
+                    + " count=" + vetoCount + " stage=" + stage);
+            return new Res(null, lastApListReady, true);
+        }
+        // 硬超时：单次签名最多等 SIGN_SUBPROCESS_TIMEOUT_MS（2.5s），不足 1.2s 没意义。
+        long budget = timeoutMs <= 0L ? MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS
+                : Math.min(timeoutMs, MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS);
+        budget = Math.max(1200L, budget);
+        Bundle data = call(ctx, url, headers, body, budget, stage);
         if (data == null) return new Res(null, lastApListReady, false);
 
         lastReady = data.getBoolean(SignerService.K_READY, false);
@@ -134,6 +156,7 @@ public final class MetasecIso {
     public static void warmup(final Context ctx) {
         if (ctx == null) return;
         if (MetasecSigner.signDisabled()) return;
+        if (nativeVeto || escalatedToBuiltin) return;
         final Context app = ctx.getApplicationContext();
         new Thread(new Runnable() {
             @Override
@@ -233,7 +256,11 @@ public final class MetasecIso {
 
         Bundle data = null;
         try {
-            long wait = Math.max(BIND_TIMEOUT_MS, timeoutMs);
+            // url != null = 真的在取流路径上等签名：硬上限 2.5s（见 SIGN_SUBPROCESS_TIMEOUT_MS），
+            // 超了就按「子进程卡死在 native 里」处理。init-only/预热/轮询仍可用长超时——
+            // 冷启动 init 本来就要十几秒，卡在这里反而会把预热打断。
+            long wait = url == null ? Math.max(BIND_TIMEOUT_MS, timeoutMs)
+                    : Math.max(1200L, timeoutMs);
             long deadline = System.currentTimeMillis() + wait;
             synchronized (reply) {
                 while (reply.get() == null && !dead.get()
@@ -259,6 +286,14 @@ public final class MetasecIso {
     private static void noteDeath(Context ctx, String stage, String why) {
         int n = deaths(ctx) + 1;
         lastReady = false;
+        // 一次「子进程真的死了/卡死」就够：本轮后续取流不再拉子进程（=「不足也不许崩」的熔断）。
+        // bind-fail 不算：全新安装/刚被覆盖时 bindService 会短暂失败，那次没碰到 native，
+        // 用计数（2 次落盘停用）兜住反复失败，别把一次瞬时故障升级成整场会话降级。
+        boolean subprocessTouched = "binder-dead".equals(why) || "timeout".equals(why);
+        if (subprocessTouched) {
+            nativeVeto = true;
+            vetoCount++;
+        }
         try {
             ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
                     .putInt(K_DEATHS, n).commit();
@@ -267,6 +302,14 @@ public final class MetasecIso {
         Log.i(TAG, "SIGNER-DIED stage=" + stage + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
         com.houg.tv.util.AppLog.INSTANCE.d(TAG, "SIGNER-DIED stage=" + stage
                 + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
+        com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSignVeto stage=" + stage
+                + " why=" + why + " veto=" + nativeVeto + " count=" + vetoCount
+                + " -> 本轮后续取流直接走自研链，不再重试原生");
+        if (MetasecSigner.SIGN_DEATH_ESCALATE && n >= MetasecSigner.SIGN_DEATH_LIMIT) {
+            escalatedToBuiltin = true;
+            com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSignDeath escalate=builtin deaths=" + n
+                    + "/" + MetasecSigner.SIGN_DEATH_LIMIT + " stage=" + stage);
+        }
         if (n >= MAX_DEATHS) {
             MetasecSigner.disableOnThisDevice(
                     "signer 连续 " + n + " 次死亡（最后 stage=" + stage + "）");
