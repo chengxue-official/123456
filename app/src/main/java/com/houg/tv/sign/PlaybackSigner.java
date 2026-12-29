@@ -497,7 +497,17 @@ public final class PlaybackSigner {
         int j = 0;
         for (int i = 0; i < 256; i++) {
             j = (j + s[i] + key[i % 8]) & 255;
-            s[i] = s[j];
+            if (PlaybackSignerV5.GORGON_FORM_FIX_ENABLED) {
+                // v1 链原来只写 s[i] = s[j]（漏了 swap），KSA 退化 → 同样的
+                // query/body/ts 产出的 8404 帧与官方完全不同，网关验签失败后只回
+                // 200 + 空 body。官方 KSA 是标准 swap（45/45 官方样本逐字节复原，
+                // 见 docs/qa/32bit/gorgon-form.md），这里补齐后与 v5 链逐字节一致。
+                int t = s[i];
+                s[i] = s[j];
+                s[j] = t;
+            } else {
+                s[i] = s[j];
+            }
         }
         byte[] out = new byte[input.length];
         j = 0;

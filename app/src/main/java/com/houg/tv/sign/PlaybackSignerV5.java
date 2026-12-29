@@ -39,6 +39,49 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class PlaybackSignerV5 {
 
+    /**
+     * X-Gorgon 头形态修复开关（依据：{@code docs/qa/32bit/gorgon-form.md}）。
+     *
+     * <p>结论先行：官方 8404 形态的签名算法与本类完全一致——用 45 条官方成功请求
+     * （{@code _mitm_full.jsonl}，同 body 类）复原 20 字节明文，得到恒定结构
+     * {@code md5(query)[0:4] | md5(gzip体)[0:4] | 00 00 00 00 | LE(0x04060400) | BE(ts)}，
+     * 套本类算法后与官方 {@code x-gorgon} <b>20/20 字节逐字节相同</b>。
+     * 因此「形态」不是空 body 的根因，能修的只有两处真实缺陷：
+     * <ol>
+     *   <li>{@link PlaybackSigner#gorgon}（v1 链）的 RC4 KSA 漏了 swap，产出的是
+     *       完全不同的 8404 帧（网关只会静默丢弃）；开关打开时改为标准 swap，与
+     *       本类逐字节一致；</li>
+     *   <li>日志里没有形态自检，出问题时无法判断帧长/flags 是否符合官方
+     *       （见 {@link #gorgonShapeOf(String)}）。</li>
+     * </ol>
+     *
+     * <p>注意：官方另一形态 {@code 0404…}（占抓包 40%）<b>不是本算法</b>（同一复刻
+     * 对其 20 字节全不匹配），属 metasec/native 链；纯 32 位包无法合法产出，
+     * 不要伪造。
+     */
+    public static final boolean GORGON_FORM_FIX_ENABLED = true;
+
+    /**
+     * X-Gorgon 形态自检：把头部值拆成
+     * {@code 版本(2B)/flags(2B)/载荷长度} 的可读串，便于线上日志比对官方形态。
+     *
+     * <p>官方成功样本的形态只有两种：{@code 8404 + 4001 + 20B}（本类产出）与
+     * {@code 0404 + 5081/4080/0080 + 20B}（native 产出）。任何 {@code 8404} 却
+     * 不是 {@code 4001}、或载荷不是 20 字节的帧，都是自研链拼错。
+     *
+     * @param gorgon {@code x-gorgon} 头原值（hex 字符串，大小写不敏感）
+     * @return 形如 {@code "8404/4001/payload=20B"}；非法输入返回 {@code "invalid"}
+     */
+    public static String gorgonShapeOf(String gorgon) {
+        if (gorgon == null) return "null";
+        String h = gorgon.trim();
+        if (h.length() < 12 || (h.length() & 1) != 0) return "invalid";
+        int payload = h.length() / 2 - 6;
+        return h.substring(0, 4).toLowerCase(java.util.Locale.US)
+                + "/" + h.substring(4, 8).toLowerCase(java.util.Locale.US)
+                + "/payload=" + payload + "B";
+    }
+
     private static final String BASE =
             "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/";
 
@@ -74,11 +117,48 @@ public final class PlaybackSignerV5 {
     }
 
     public static String ua(Map<String, String> profile) {
+        if (GORGON_FORM_FIX_ENABLED) {
+            // 官方样本（_capture/reading...txt）：
+            // com.phoenix.read/74532 (Linux; U; Android 9; zh_CN; 25102RKBEC;
+            // Build/PQ3A.190705.09211140;tt-ok/3.12.13.20)
+            // 三个自洽点：Build 取自 rom_version、带 tt-ok、没有 Cronet 尾巴。
+            String model = ascii(str(profile, "device_type", "25102RKBEC"), "25102RKBEC");
+            String rom = str(profile, "rom_version", "");
+            int plus = rom.indexOf('+');
+            String build = plus > 0 ? rom.substring(0, plus) : rom;
+            if (ascii(build, "").isEmpty()) build = "BP2A.250605.031.A3";
+            String uaFixed = "com.phoenix.read/" + str(profile, "version_code", "74532")
+                    + " (Linux; U; Android " + str(profile, "os_version", "9")
+                    + "; zh_CN; " + model + "; Build/" + build + ";tt-ok/3.12.13.20)";
+            return uaSafe(uaFixed, uaSafe(UA_TEMPLATE
+                    .replace("%VC%", str(profile, "version_code", "74532"))
+                    .replace("%OS%", str(profile, "os_version", "9"))
+                    .replace("%MODEL%", model), "com.phoenix.read/74532 (Linux; U; Android 9)"));
+        }
         return ascii(UA_TEMPLATE
                 .replace("%VC%", str(profile, "version_code", "74732"))
                 .replace("%OS%", str(profile, "os_version", "16"))
                 .replace("%MODEL%", str(profile, "device_type", "25053RT47C")),
                 "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C)");
+    }
+
+    /**
+     * UA 专用净化：只剔控制字符（CR/LF/TAB/中文等），保留官方 UA 里出现的
+     * {@code / ( ) ; , # : + - . _ 空格}。
+     *
+     * <p>不能用 {@link #ascii(String, String)}：它把 {@code / ; ( ) #} 全换成空格，
+     * 抓包实测我方 UA 变成 {@code com.phoenix.read 74732 Linux U Android 9 ...}，
+     * 与官方逐字符不同——这类请求在网关侧一眼就「不是 App 发的」。
+     */
+    public static String uaSafe(String raw, String fallback) {
+        if (raw == null) return fallback;
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c <= 0x7E) sb.append(c);
+        }
+        String out = sb.toString().replaceAll("\\s{2,}", " ").trim();
+        return out.isEmpty() ? fallback : out;
     }
 
     private static String str(Map<String, String> m, String key, String def) {
