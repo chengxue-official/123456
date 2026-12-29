@@ -294,6 +294,24 @@ public final class NetClient {
     private static final long AP_WAIT_NOBLOCK_SAVE_MS = 6_000L;
 
     /**
+     * AP 列表未就绪时，<b>本次首发直接走 builtin 自研签名链</b>（2026-12-29 离线取证结论）。
+     *
+     * <p><b>依据</b>：apList 采集只在 {@code :signer} 子进程里跑（只有 SignerService 调
+     * {@code MetasecSigner.init/sign}），主进程的
+     * {@link com.houg.tv.sign.metasec.MetasecSigner#isApListReady()} 因此恒为 false；旧逻辑
+     * 不读这个标志就首发 metasec，等于永远拿「签名器未就绪」去撞 HTTP 200 空体。而「等 AP」
+     * 又排在空体之后，{@code remain = deadline - now - (SINGLE_SEND_MIN_MS+1000)}，预算紧的
+     * 32 位设备 {@code remain<=0} 时一毫秒都不等 —— 同一 did、同一秒实测：metasec
+     * {@code len=0}（{@code _cloud_logs/z9qlxminz9.txt:441/443}），切 builtin 立刻
+     * {@code len=4648(gunzip 26418)}（同文件 {@code :449/450}）。
+     *
+     * <p>{@code true} = 未就绪时首发直接 builtin，不在取流预算里等 AP（AP 采集照常在启动/预取
+     * 阶段继续，等待逻辑原样留给「确实发过 metasec」的空体路径）；
+     * {@code false} = 一键回滚到「metasec 先发、空体后再等 AP 列表」。
+     */
+    private static final boolean HG_APLIST_BUILTIN_FIRST = true;
+
+    /**
      * 首播前等待 metasec 初始化完成的上限（ms）。
      * 线上 2.4.1.5 日志：冷启动时后台 init 线程与首播并发，INIT DONE 尚未出现
      * 就用未就绪的 native 句柄签出 200 空体，反复重签把 25s 预算烧光；
@@ -3142,11 +3160,19 @@ public final class NetClient {
         Map<String, String> msHeaders = null;
         // 32 位包 / 未注入 dex 的包里 metasec 结构性不可用：直接跳过，别去 init 再等
         // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
+        // ★ 2026-12-29 AP 列表闸门：这个标志以前只在 crashTrace 里打印、不参与决策，于是
+        // 「签名器未就绪」被当成「可以首发 metasec」——见 HG_APLIST_BUILTIN_FIRST 的注释。
+        boolean hgApListReady = com.houg.tv.sign.metasec.MetasecSigner.isApListReady();
         crashTrace("metasec sign 前 supported=" + com.houg.tv.sign.metasec.MetasecSigner.supported()
                 + " ready=" + com.houg.tv.sign.metasec.MetasecSigner.ready()
-                + " apListReady=" + com.houg.tv.sign.metasec.MetasecSigner.isApListReady());
+                + " apListReady=" + hgApListReady);
+        // 「是否首选 metasec」与「是否等 AP」解耦：未就绪就直接用 builtin 发这一枪，
+        // 取流预算里一毫秒都不等；等待逻辑（waitApListAndResign*）原样保留，只服务
+        // 「确实发过 metasec」的空体路径。开关关掉即逐字节回到旧顺序。
+        boolean apListBuiltinFirst = HG_APLIST_BUILTIN_FIRST && !hgApListReady;
         if (com.houg.tv.sign.metasec.MetasecSigner.supported()
-                && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
+                && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
+                && !apListBuiltinFirst) {
             try {
                 // init 与 sign 全部关到 :signer 独立进程里跑（见 MetasecIso）：线上 32 位机型
                 // 在这段 native 里 SIGSEGV，主进程的 try/catch 与 UncaughtExceptionHandler
@@ -3166,7 +3192,9 @@ public final class NetClient {
                 AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec iso sign 异常", t);
             }
         } else {
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 本包不可用（无 dex/so 或本机已停用），走自研签名链");
+            AppLog.INSTANCE.d(TAG, apListBuiltinFirst
+                    ? "PLAYBACK-V5 apListReady=false，本次首发跳过 metasec（路线见 HgApList 行）"
+                    : "PLAYBACK-V5 metasec 本包不可用（无 dex/so 或本机已停用），走自研签名链");
         }
         boolean msSigned = hasHeaderIgnoreCase(msHeaders, "X-Medusa")
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
@@ -3235,6 +3263,19 @@ public final class NetClient {
         // 归因口径：signer/pairs 取实际发出的那套头（只数个数，不输出内容）
         String hgSigner = hgSignerLabel(headers, msSigned);
         int hgPairs = msSigned ? msHeaders.size() : hgSigPairs(headers);
+        // 本条的路线归因（可 grep 的 HgApList 前缀）：AP 列表未就绪 → 这次首发直接 builtin。
+        // 带上 vc/abi/pairs/route，便于从云日志与同一时间的 metasec len=0 逐条对照。
+        if (apListBuiltinFirst) {
+            String hgApListLine = "HgApList ready=" + hgApListReady + " -> builtin vc="
+                    + com.houg.tv.BuildConfig.VERSION_CODE
+                    + " abi=" + com.houg.tv.BuildConfig.ABI_TARGET
+                    + " pairs=" + hgPairs
+                    + " route=" + route
+                    + " signer=" + hgSigner
+                    + " isoApListReady=" + com.houg.tv.sign.metasec.MetasecIso.apListReady();
+            AppLog.INSTANCE.d(TAG, hgApListLine);
+            crashTrace(hgApListLine);
+        }
         // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
         if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(首发)")) return null;
         JSONObject first = null;
@@ -3260,7 +3301,10 @@ public final class NetClient {
             logEmptyBodyOnce(signSrc, profile);
             if (!msSigned) {
                 // 自研链（非 metasec）：把「为什么不是 metasec」也记一行，复用 SignerChain 已有状态。
-                AppLog.INSTANCE.d(TAG, "HgSignChain fallback=" + signFallbackReason());
+                // builtin-first 时 metasec 其实是可用的，只是 AP 列表未就绪被闸门挡下——
+                // 别让这行写成 metasec-unsupported，否则云日志里「闸门」和「结构不可用」分不开。
+                AppLog.INSTANCE.d(TAG, "HgSignChain fallback=" + (apListBuiltinFirst
+                        ? "metasec-aplist-not-ready" : signFallbackReason()));
             }
             JSONObject byRealAbi = retryWithRealHostAbi(url, msUrl, msBase, profile, body,
                     msSigned, deadline);
