@@ -2891,6 +2891,18 @@ public final class NetClient {
     }
 
     /**
+     * 兼容入口（fix/detail-param 的详情端点探测在用）：4 参 → 单发 v5 路由。
+     *
+     * <p>并入 feat/applog-enrich 后主路径统一成 {@link #playbackPostV5Once}（带 route 归因），
+     * 这里保留原 4 参签名，预算交给调用方、AP 列表探测按主路径默认档。
+     */
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline)
+            throws Exception {
+        return playbackPostV5Once(url, gzipPayload, flavor, deadline, "v5",
+                HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS);
+    }
+
+    /**
      * @param deadline 调用方（fetchVideoModel）的整条 App 通道总预算截止时刻。
      *                 metasec 的 AP 列表等待必须受它约束，否则「等就绪」会把预算吃光。
      *
