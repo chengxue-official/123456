@@ -1,4 +1,4 @@
-﻿package com.houg.tv
+package com.houg.tv
 
 import android.app.Application
 import com.houg.tv.data.SearchHistory
@@ -86,6 +86,9 @@ class TvApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         App.init(this)
+        // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，这里会把 metasec 永久停用，
+        // 之后取流直接走自研签名链 —— 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
+        com.houg.tv.sign.metasec.MetasecSigner.recoverFromCrash(this)
         // [metasec] 官方签名器预热（后台线程，失败不影响主链路，日志 tag=MetasecPort）。
         // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。
         Thread {

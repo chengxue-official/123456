@@ -70,8 +70,86 @@ public final class MetasecSigner {
     public static final String OFFICIAL_CERT_BASE64 = "MIIDQzCCAiugAwIBAgIEBw0StTANBgkqhkiG9w0BAQsFADBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMCAXDTIyMDYxNTA1Mjc0OVoYDzIxNDcwNTE2MDUyNzQ5WjBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuB1/uxDh/YLg6a0ebBuelHUpv29c0hOxTx26uEqpx3zVdp4qb3i0V4UPOQhrZEwxW/HYv+03fJik7al019Y9jbtjefpHPdichIYfGz/AUUINkzYgP/3zok0wLpLxantgslv/skYhq/QPH86ZoGKagIlzWU3wtyiTyFaZOdU/9Xt9AEgeglR5YXp1ofsQnMoQxnar2ri/++VXJQACjxobryWKz2zYmQnqgR4klQXc0tlz7KkkOmX18GAMhIXVHzySB31o4nm+QGo3sZv7np52ACcEZg6zjT0hx9cfBxwHm+YNB9npzPcnE+w/YwRDFefRwOWFGE8RIB+9lth9fB58nQIDAQABoyEwHzAdBgNVHQ4EFgQUUz9p4bQzfOciFlgs6PYFMu1UU3swDQYJKoZIhvcNAQELBQADggEBAIwwnLAY2vZI8udQ98Si4YrDUAYV6QoarYU/BynSEm1Mg/0zlyHDlsDz6Esdojn28RmMlruNSxAfFd0GyMQ78LicIl8l9wN+iNxmOAK9YodJRYQHLc6KXntrCFJsfzLdbUg27JXKEui+rC69tuwXuyJmXDVwq3zD0yY0kdbZVV9X4R9IiIgD/kAp7I6hnqDEPWRxlI/WgiIA2vhvJbRNrES4vmrh9cXnSfM1WTRB1gwOdS3HQqInYZrdQMuHMj+55Yhfkggjvik6QbqYMOKE/gqtt/DFzZYdLNHYcIDLYhItGU/qfoCx7vKHUsI64/FNx/dBgyeWKMu2ln4NgsOis0k=";
     private static volatile Context appContextRef;
 
+    /**
+     * 崩溃哨兵：线上 32 位机型（MI PAD / q201）在「取流 → metasec 签名」这段里进程直接消失，
+     * 没有 Java 栈、没有 crash.txt —— 说明死在 native 段，Java 侧 try/catch 抓不到。
+     * 唯一可行的自救：进 native 之前落一个待办标记（同步 commit），正常返回后清掉；
+     * 下次启动若发现标记还在，就证明上个进程确实死在这段 native 里，本机永久停用 metasec，
+     * 让取流退回自研签名链（宁可空体/播放失败，也不要一点就闪退）。
+     */
+    private static final String PREF_GUARD = "hg_metasec_guard";
+    private static final String K_PENDING = "risky_pending";
+    private static final String K_DISABLED = "sign_disabled";
+    private static volatile Boolean signDisabledCache = null;
+
 
     private MetasecSigner() {
+    }
+
+    private static android.content.SharedPreferences guardPref() {
+        Context c = appContextRef;
+        if (c == null) {
+            try {
+                c = com.houg.tv.App.INSTANCE.getInstance();
+            } catch (Throwable ignore) {
+            }
+        }
+        if (c == null) return null;
+        try {
+            return c.getSharedPreferences(PREF_GUARD, Context.MODE_PRIVATE);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 本机是否已被判定「metasec 会杀进程」。为 true 时所有签名入口都必须绕开。 */
+    public static boolean signDisabled() {
+        Boolean c = signDisabledCache;
+        if (c != null) return c.booleanValue();
+        boolean v = false;
+        try {
+            android.content.SharedPreferences sp = guardPref();
+            v = sp != null && sp.getBoolean(K_DISABLED, false);
+        } catch (Throwable ignore) {
+        }
+        signDisabledCache = Boolean.valueOf(v);
+        return v;
+    }
+
+    /** 进入会调 native 的高危段：先同步落盘待办标记，进程当场死也留得住。 */
+    public static void beginRisky(String what) {
+        try {
+            android.content.SharedPreferences sp = guardPref();
+            if (sp == null) return;
+            sp.edit().putString(K_PENDING, what + "@" + System.currentTimeMillis()).commit();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 高危段正常走完：清标记。native 段崩掉时这一步不会执行，标记留到下次启动。 */
+    public static void endRisky() {
+        try {
+            android.content.SharedPreferences sp = guardPref();
+            if (sp == null) return;
+            sp.edit().remove(K_PENDING).commit();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 启动时调用：上个进程若死在 native 签名段，就地停用 metasec 并在日志里留证。 */
+    public static void recoverFromCrash(Context ctx) {
+        try {
+            if (ctx != null && appContextRef == null) appContextRef = ctx.getApplicationContext();
+            android.content.SharedPreferences sp = guardPref();
+            if (sp == null) return;
+            String pending = sp.getString(K_PENDING, null);
+            if (pending == null) return;
+            sp.edit().remove(K_PENDING).putBoolean(K_DISABLED, true).commit();
+            signDisabledCache = Boolean.TRUE;
+            hardUnsupported = true;
+            log("SIGN-DISABLED 上次进程消失在 native 签名段（" + pending + "），本机永久停用 metasec");
+        } catch (Throwable ignore) {
+        }
     }
 
     public static String initError() {
@@ -213,6 +291,11 @@ public final class MetasecSigner {
 
     /** 逐步初始化，每步落日志。返回 true = 全链成功。 */
     public static synchronized boolean init(Context ctx) {
+        // 本机已判定 metasec 会杀进程：连 init 都不再碰，直接走自研链。
+        if (signDisabled()) {
+            hardUnsupported = true;
+            return false;
+        }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
         // 若一直不重绑，native 头里嵌的 did 与 URL 里的 did 不一致，取流永远空体。
         final String wantDid = currentDid();
@@ -383,6 +466,7 @@ public final class MetasecSigner {
      * 失败返回 null（上层回退自研）。
      */
     public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
+        if (signDisabled()) return null;
         Method a = k3a;
         if (!initialized || a == null || url == null) return null;
         long hh = realHandle();
@@ -891,6 +975,7 @@ public final class MetasecSigner {
     /** 只让启动/初始化/身份变更加进 AppLog，签名探测明细仅留 logcat。 */
     private static boolean critical(String s) {
         return s.startsWith("INIT DONE") || s.startsWith("init FAIL")
+                || s.startsWith("SIGN-DISABLED")
                 || s.startsWith("MSManagerUtils.init=") || s.startsWith("IDENTITY ")
                 || s.startsWith("[READY]") || s.startsWith("[EV]") || s.startsWith("[BLOB]")
                 || s.startsWith("register-natives probe=") || s.startsWith("REGISTER-NATIVES") || s.startsWith("k3.a(16777219)")
