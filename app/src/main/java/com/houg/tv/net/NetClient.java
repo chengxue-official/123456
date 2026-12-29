@@ -205,6 +205,18 @@ public final class NetClient {
     private static final long ISO_SIGN_MAX_MS = 8_000L;
 
     /**
+     * 空体后「真实 ABI」受控重试的硬上限（ms）。
+     *
+     * <p>只在 {@code host_abi} 还是写死值、而本机 {@code Build.SUPPORTED_ABIS[0]} 与之不同时
+     * 触发，用来区分「ABI 被网关拒」与「签名/身份被拒」。它跑在既有 3 轮重试的 deadline
+     * <b>之内</b>（取 {@code min(deadline, now+8s)}），所以绝不放大首播总耗时。
+     */
+    private static final long REALABI_RETRY_MAX_MS = 8_000L;
+
+    /** 取流 query 里写死的 host_abi（见 {@link #playbackPostV5} 的档案段）：重试的判定基准。 */
+    private static final String HARDCODED_HOST_ABI = "arm64-v8a";
+
+    /**
      * 是否允许「取流全空 body 时轮换设备身份」。
      * 2026-12-04 关掉：服务端已对新注册身份一律回 200 空 body（台架 12 组组合全空），
      * 轮换只会把还能用的老身份换成必空的新身份（2.3.7 全量崩的直接原因）。
@@ -2755,6 +2767,22 @@ public final class NetClient {
             }
             firstBiz = e;
         }
+        // ★ 空体自曝 + 一次「真实 ABI」受控重试（32 位诊断，见 docs/qa/32bit/fix32-empty.md）。
+        // 「取不到流」现场分不清是签名被拒、身份被拒还是版本/ABI 被拒：本次调用的**第一次**
+        // 空体先打一行可 grep 的 HgEmptyBody，随后按条件再做一次真实 ABI 重发。
+        if (first == null && firstBiz == null) {
+            String signSrc = msSigned ? "metasec" : com.houg.tv.sign.SignerChain.activeBackend();
+            logEmptyBodyOnce(signSrc, profile);
+            if (!msSigned) {
+                // 自研链（非 metasec）：把「为什么不是 metasec」也记一行，复用 SignerChain 已有状态。
+                AppLog.INSTANCE.d(TAG, "HgSignChain fallback=" + signFallbackReason());
+            }
+            JSONObject byRealAbi = retryWithRealHostAbi(url, msUrl, msBase, profile, body,
+                    msSigned, deadline);
+            if (byRealAbi != null) {
+                return byRealAbi;
+            }
+        }
         // 空体兜底顺序（2026-12-05 实测）：
         // ① metasec 刚启动时 AP 列表还没采集完，Medusa 偏短可能被裁空 —— 等一次采集完成
         //    再重签重发（只等剩余预算，且只等一次）；业务码回退不走这一步（码已经证明
@@ -2845,6 +2873,88 @@ public final class NetClient {
     }
 
     /**
+     * 空体后的一次「真实 ABI」受控重试（只在诊断条件下才发）。
+     *
+     * <p><b>为什么必须重签</b>：{@code host_abi} 是 query 的一部分，两套签名栈都把它算进摘要——
+     * 自研链的 {@code branch() / medusa() / gorgon()} 全部对 query 取 hash
+     * （{@code PlaybackSignerV5.java:345 / :786 / :996}），metasec 签的是带 query 的整条 URL
+     * （{@code NetClient.java} 里 msUrl 直接进 {@code MetasecIso.sign}）。所以只能
+     * 「改档案 → 重签 → 再发」，复用首发头表会变成「签一套、发另一套」。
+     *
+     * <p><b>触发条件</b>（三条同时成立）：① 实发 query 里的 host_abi 仍是
+     * {@link #HARDCODED_HOST_ABI}；② 本机 {@code Build.SUPPORTED_ABIS[0]} 与它不同；
+     * ③ 剩余预算够再发一次。
+     *
+     * <p><b>预算归属</b>：这一次在既有 3 轮重试的 {@code deadline} <b>之内</b>（同一个
+     * deadline 再叠一层 {@link #REALABI_RETRY_MAX_MS} 硬上限），因此不放大首播总耗时；
+     * 超限直接放弃并记 {@code result=skip}。
+     *
+     * @return 重试拿到的响应；未触发 / 仍空体 / 异常一律 null（调用方继续走原兜底链）
+     */
+    private JSONObject retryWithRealHostAbi(String baseUrl, String msUrl, Map<String, String> msBase,
+            LinkedHashMap<String, String> profile, byte[] body, boolean msSigned, long deadline) {
+        String sentAbi = queryParam(msUrl, "host_abi");
+        String realAbi = deviceHostAbi();
+        if (!HARDCODED_HOST_ABI.equals(sentAbi)
+                || realAbi.isEmpty() || realAbi.equalsIgnoreCase(sentAbi)) {
+            return null;
+        }
+        long cap = Math.min(deadline, System.currentTimeMillis() + REALABI_RETRY_MAX_MS);
+        if (budgetExhausted(cap, SINGLE_SEND_MIN_MS, "v5Send(realabi)")) {
+            AppLog.INSTANCE.d(TAG, "HgEmptyBody retry=realabi result=skip reason=budget"
+                    + " host_abi=" + realAbi);
+            return null;
+        }
+        long start = System.currentTimeMillis();
+        JSONObject out = null;
+        String result = "skip";
+        String err = "";
+        try {
+            String sendUrl = null;
+            Map<String, String> sendHeaders = null;
+            if (msSigned) {
+                String url2 = replaceQueryParam(msUrl, "host_abi", realAbi);
+                long signBudget = Math.max(1500L, Math.min(ISO_SIGN_MAX_MS,
+                        cap - System.currentTimeMillis() - SINGLE_SEND_MIN_MS));
+                com.houg.tv.sign.metasec.MetasecIso.Res iso =
+                        com.houg.tv.sign.metasec.MetasecIso.sign(
+                                com.houg.tv.App.INSTANCE.getInstance(), url2, msBase, body,
+                                signBudget, "v5-realabi");
+                if (iso != null && iso.signed()
+                        && hasHeaderIgnoreCase(iso.headers, "X-Medusa")
+                        && hasHeaderIgnoreCase(iso.headers, "X-Helios")
+                        && hasHeaderIgnoreCase(iso.headers, "X-Gorgon")) {
+                    sendUrl = url2;
+                    sendHeaders = mergeHeadersKeepFirst(iso.headers, msBase);
+                }
+            } else {
+                LinkedHashMap<String, String> p2 = new LinkedHashMap<>(profile);
+                p2.put("host_abi", realAbi);
+                PlaybackSignerV5.Request req =
+                        com.houg.tv.sign.SignerChain.sign(baseUrl, p2, body);
+                if (req != null && req.url != null && !req.url.isEmpty()) {
+                    sendUrl = req.url;
+                    sendHeaders = new LinkedHashMap<>(req.headers);
+                }
+            }
+            if (sendUrl != null && sendHeaders != null
+                    && !budgetExhausted(cap, SINGLE_SEND_MIN_MS, "v5Send(realabi)")) {
+                out = playbackV5Send(sendUrl, sendHeaders, body);
+                result = out != null ? "ok" : "empty";
+            } else if (sendUrl == null) {
+                result = "skip";
+                err = " reason=sign";
+            }
+        } catch (Throwable t) {
+            err = " err=" + t.getClass().getSimpleName();
+        }
+        AppLog.INSTANCE.d(TAG, "HgEmptyBody retry=realabi result=" + result
+                + " host_abi=" + realAbi
+                + " cost=" + (System.currentTimeMillis() - start) + "ms" + err);
+        return out;
+    }
+
+    /**
      * v5 播放接口的业务码异常：把「签名/风控类」与「参数/内容类」区分开，回退判定要用。
      *
      * <p>刻意继承 RuntimeException 而不是 Exception：playbackV5Send 声明的是
@@ -2906,6 +3016,78 @@ public final class NetClient {
         return out;
     }
 
+    /** 上一次 v5 发送的现场（空体自曝用；线程本地，并发取不同 vid 时不会串味）。 */
+    private static final class V5Resp {
+        String url = "";
+        int status = -1;
+        int len = -1;
+        String reqId = "";
+    }
+
+    private static final ThreadLocal<V5Resp> V5_LAST_RESP = new ThreadLocal<V5Resp>();
+
+    /**
+     * 空体自曝的去重窗口（ms）：同一「路由 + host_abi + 签名来源」5 秒内只打一行。
+     * 一轮取流最多会走 6 次 host 重试，不去重会把同一现场刷成 6 行、把真正变化的那行淹没。
+     */
+    private static final long HG_EMPTY_DEDUP_MS = 5_000L;
+    private static volatile String HG_EMPTY_KEY = "";
+    private static volatile long HG_EMPTY_AT = 0L;
+
+    /** 响应头里的 request-id：优先 x-tt-logid，其次 request-id（都没有返回空串）。 */
+    private static String respReqId(Response resp) {
+        try {
+            String v = resp.header("x-tt-logid");
+            if (v == null || v.isEmpty()) v = resp.header("request-id");
+            return v == null ? "" : v.trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 空体自曝：一次把判断「签名被拒 / 身份被拒 / 版本或 ABI 被拒」所需的最小上下文打成<b>一行</b>。
+     *
+     * <p>刻意不打印：完整签名头（X-Medusa / X-Gorgon 等含设备指纹与 native 内部状态）、
+     * query 全文（含 did / iid / cdid 等身份参数）。did 只给 SHA-256 前 8 位——
+     * 跨日志能比对同一身份，又不可逆推原文。
+     */
+    private static void logEmptyBodyOnce(String signSrc, LinkedHashMap<String, String> profile) {
+        V5Resp probe = V5_LAST_RESP.get();
+        String sentUrl = probe == null ? "" : probe.url;
+        String hostAbi = queryParam(sentUrl, "host_abi");
+        String key = withoutQuery(sentUrl) + "|" + hostAbi + "|" + signSrc;
+        long now = System.currentTimeMillis();
+        if (key.equals(HG_EMPTY_KEY) && now - HG_EMPTY_AT < HG_EMPTY_DEDUP_MS) return;
+        HG_EMPTY_KEY = key;
+        HG_EMPTY_AT = now;
+        String did = queryParam(sentUrl, "device_id");
+        if (did.isEmpty() && profile != null) {
+            String d = profile.get("device_id");
+            did = d == null ? "" : d;
+        }
+        String iid = queryParam(sentUrl, "iid");
+        if (iid.isEmpty() && profile != null) {
+            String i = profile.get("iid");
+            iid = i == null ? "" : i;
+        }
+        String line = "HgEmptyBody vc=" + com.houg.tv.BuildConfig.VERSION_CODE
+                + " abi=" + com.houg.tv.BuildConfig.ABI_TARGET
+                + " host_abi=" + (hostAbi.isEmpty() ? "none" : hostAbi)
+                + " did=" + shortHash(did)
+                + " iid=" + (iid.isEmpty() ? "n" : "y")
+                + " sign=" + signSrc
+                + " status=" + (probe == null ? 200 : probe.status)
+                + " len=" + (probe == null ? 0 : probe.len)
+                + " url=" + withoutQuery(sentUrl)
+                + " reqid=" + (probe == null || probe.reqId.isEmpty() ? "none" : probe.reqId);
+        AppLog.INSTANCE.d(TAG, line);
+        try {
+            android.util.Log.i("HgEmptyBody", line);
+        } catch (Throwable ignore) {
+        }
+    }
+
     /**
      * 打一次 v5 取流请求。返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃），
      * 由调用方决定是换签名链重试还是走兜底。
@@ -2934,6 +3116,17 @@ public final class NetClient {
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + raw.length
                     + (raw.length != bytes.length ? "(gunzip " + bytes.length + ")" : "")
                     + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
+            // 空体自曝的现场探针：只在本线程保留最近一次响应的状态 / 长度 / request-id，
+            // 供 playbackPostV5 在判定空 body 时一次性打出去（不额外发请求、不改签名）。
+            V5Resp probe = V5_LAST_RESP.get();
+            if (probe == null) {
+                probe = new V5Resp();
+                V5_LAST_RESP.set(probe);
+            }
+            probe.url = finalUrl;
+            probe.status = code;
+            probe.len = raw.length;
+            probe.reqId = respReqId(resp);
             checkClockSkew(resp.header("Date"));
             if (code != 200) {
                 throw new Exception("v5 播放接口 HTTP " + code);
@@ -3102,6 +3295,85 @@ public final class NetClient {
         } catch (Throwable ignore) {
         }
         return "armeabi-v7a";
+    }
+
+    /** 从 URL 的 query 里取一个参数（解码后）；找不到返回空串。 */
+    private static String queryParam(String url, String key) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        if (q < 0 || q + 1 >= url.length()) return "";
+        for (String kv : url.substring(q + 1).split("&")) {
+            int eq = kv.indexOf('=');
+            if (eq <= 0 || !kv.substring(0, eq).equals(key)) continue;
+            try {
+                return java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
+            } catch (Throwable t) {
+                return kv.substring(eq + 1);
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 把 URL query 里某个参数的值换掉（其余参数与顺序原样保留），用于「改 host_abi 后重签」。
+     *
+     * <p>必须按 {@code PlaybackSignerV5.encodeValue} 的同一口径编码，否则值本身变了、
+     * 签出来的东西和语义对不上。
+     */
+    private static String replaceQueryParam(String url, String key, String value) {
+        if (url == null) return url;
+        String enc = PlaybackSignerV5.encodeValue(value);
+        int q = url.indexOf('?');
+        if (q < 0 || q + 1 >= url.length()) {
+            return url + "?" + key + "=" + enc;
+        }
+        String[] parts = url.substring(q + 1).split("&");
+        StringBuilder sb = new StringBuilder(url.length() + 16);
+        sb.append(url, 0, q + 1);
+        boolean replaced = false;
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('&');
+            int eq = parts[i].indexOf('=');
+            if (!replaced && eq > 0 && parts[i].substring(0, eq).equals(key)) {
+                sb.append(key).append('=').append(enc);
+                replaced = true;
+            } else {
+                sb.append(parts[i]);
+            }
+        }
+        if (!replaced) sb.append('&').append(key).append('=').append(enc);
+        return sb.toString();
+    }
+
+    /** 去掉 query 的 host+path：日志里只留路由，绝不带 did / iid / cdid 等身份参数。 */
+    private static String withoutQuery(String url) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        return q >= 0 ? url.substring(0, q) : url;
+    }
+
+    /** 身份的短哈希（SHA-256 前 8 位 hex）：跨日志能比对同一身份，又不可逆推原文。 */
+    private static String shortHash(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "none";
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(raw.trim().getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder(8);
+            for (int i = 0; i < 4; i++) sb.append(String.format("%02x", d[i] & 0xFF));
+            return sb.toString();
+        } catch (Throwable t) {
+            return "err";
+        }
+    }
+
+    /**
+     * 自研链的降级原因（HgSignChain 用）：直接读 {@code SignerChain} 已有的失败记录，不新加反射。
+     * 空白压成 '_'，保证整行仍是单行、可 grep。
+     */
+    private static String signFallbackReason() {
+        String why = com.houg.tv.sign.SignerChain.degradedReason();
+        if (why == null || why.trim().isEmpty()) return "metasec-unsupported";
+        return why.trim().replaceAll("\\s+", "_");
     }
 
     /**

@@ -43,6 +43,8 @@ public final class SignerChain {
 
     /** 当前生效的后端名（诊断用）。 */
     private static volatile String active = "builtin";
+    /** 最近一次降级原因（诊断用，不参与任何签名决策）；空串 = 走的就是首选 builtin。 */
+    private static volatile String degraded = "";
     /** 失败过的后端，避免每次取流都重试一遍（进程内）。 */
     private static final java.util.Set<String> failed = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private static Context appContext;
@@ -58,6 +60,22 @@ public final class SignerChain {
         return active;
     }
 
+    /**
+     * 降级原因（诊断用）：空串表示当前就是首选 builtin，否则是让链往下跳的<b>第一个</b>原因。
+     * 只读字段，不改任何签名行为。
+     */
+    public static String degradedReason() {
+        return degraded;
+    }
+
+    /** 只记第一个原因（它才是「为什么不是首选」的答案），并压成单行短串。 */
+    private static void degradeOnce(String why) {
+        if (degraded != null && !degraded.isEmpty()) return;
+        String s = why == null ? "" : why.trim().replace('\n', ' ').replace('\r', ' ');
+        if (s.length() > 72) s = s.substring(0, 72);
+        degraded = s;
+    }
+
     /** 统一入口：按 builtin → dex → so 顺序尝试，成功即缓存。 */
     public static PlaybackSignerV5.Request sign(String url, Map<String, String> profile, byte[] body) {
         Throwable last = null;
@@ -70,6 +88,7 @@ public final class SignerChain {
             } catch (Throwable t) {
                 last = t;
                 failed.add("builtin");
+                degradeOnce("builtin:" + t.getClass().getSimpleName() + ":" + t.getMessage());
                 Log.w(TAG, "builtin 签名失败: " + t);
             }
         }
@@ -82,9 +101,11 @@ public final class SignerChain {
                     return r;
                 }
                 failed.add("dex");
+                degradeOnce("dex:unavailable");
             } catch (Throwable t) {
                 last = t;
                 failed.add("dex");
+                degradeOnce("dex:" + t.getClass().getSimpleName());
                 Log.w(TAG, "官方 dex 签名失败: " + t);
             }
         }
@@ -97,9 +118,11 @@ public final class SignerChain {
                     return r;
                 }
                 failed.add("so");
+                degradeOnce("so:unavailable");
             } catch (Throwable t) {
                 last = t;
                 failed.add("so");
+                degradeOnce("so:" + t.getClass().getSimpleName());
                 Log.w(TAG, "官方 so 签名失败: " + t);
             }
         }
