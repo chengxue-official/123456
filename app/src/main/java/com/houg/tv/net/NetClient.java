@@ -3107,6 +3107,8 @@ public final class NetClient {
             if (!HG_REQ_SUMMARY) {
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=metasec headers=" + headers.size()
                         + " pairs=" + msHeaders.size()
+                        + " gorgonShape=" + gorgonShape(headers)
+                        + " missing=" + missingSecHeaders(headers)
                         + " boundDid=" + com.houg.tv.sign.metasec.MetasecSigner.boundDid()
                         + " urlDid=" + profile.get("device_id"));
             }
@@ -3119,6 +3121,9 @@ public final class NetClient {
             if (!HG_REQ_SUMMARY) {
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
                         + " (metasec 不可用) medusaLen=" + (med == null ? 0 : med.length()));
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 gorgonShape=" + gorgonShape(headers)
+                        + " missing=" + missingSecHeaders(headers)
+                        + " stub=" + headerValueIgnoreCase(headers, "x-ss-stub"));
             }
         }
         // 归因口径：signer/pairs 取实际发出的那套头（只数个数，不输出内容）
@@ -3631,6 +3636,48 @@ public final class NetClient {
             }
         }
         return best;
+    }
+
+    /** 大小写不敏感取头值；缺省返回 null。 */
+    private static String headerValueIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null) return null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) return e.getValue();
+        }
+        return null;
+    }
+
+    /**
+     * 安全头全集：线上成功样本（{@code signer=metasec headers=21 pairs=6}）里
+     * 这 6 件必然齐全。缺任一件时网关不报错、直接回 HTTP 200 + 空体，
+     * 日志里唯一的线索就是 {@code headers=20 pairs=5}。见
+     * {@code docs/qa/32bit/gorgon-form.md}。
+     */
+    private static final String[] SEC_HEADERS_V5 = {
+            "X-Gorgon", "X-Khronos", "X-Argus", "X-Ladon", "X-Helios", "X-Medusa"
+    };
+
+    /** 返回缺失的安全头（逗号分隔）；齐全返回空串。 */
+    private static String missingSecHeaders(Map<String, String> headers) {
+        StringBuilder sb = new StringBuilder();
+        for (String name : SEC_HEADERS_V5) {
+            if (!hasHeaderIgnoreCase(headers, name)) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(name);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 打一条 X-Gorgon 形态日志。实测四种形态：{@code 8404/4081}（官方 App
+     * native 帧）、{@code 0404/xxxx}（metasec 帧）、{@code 8404/4001}
+     * （我方自研链 RC4 帧，官方无此形态）、超长 base64（{@code PMx…}，
+     * 老 SDK 的长帧）。见 {@code docs/qa/32bit/gorgon-form.md}。
+     */
+    private static String gorgonShape(Map<String, String> headers) {
+        return com.houg.tv.sign.PlaybackSignerV5.gorgonShapeOf(
+                headerValueIgnoreCase(headers, "X-Gorgon"));
     }
 
     /** 合并送签头：base 优先（大小写不敏感去重），绝不覆盖签名器返回的安全头。 */
