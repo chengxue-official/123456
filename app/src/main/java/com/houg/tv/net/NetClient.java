@@ -2623,10 +2623,12 @@ public final class NetClient {
         profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
         profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
         profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
-        // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a。
-        // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
-        // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
-        profile.put("host_abi", "arm64-v8a");
+        // [exp/abi-consistency] host_abi 与 is_64_* 一致性四变体实验（AbiExp，读 exp.flag）。
+        // 原逻辑：恒 arm64-v8a 且不发 is_64_*；已有反证——成功机 Skyworth 7T863_W55D（纯 32 位）
+        // 的 query 是 host_abi=armeabi-v7a&is_64_runtime=false&is_64_device=false&is_x86_device=false，
+        // 失败机 MI PAD（纯 32 位）是 host_abi=arm64-v8a 且无 is_64_*。变体 0 保持原基线不变。
+        profile.put("host_abi", AbiExp.hostAbi());
+        AbiExp.applyIs64(profile);
         String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
         profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
                 ? display : display + " release-keys");
@@ -2643,7 +2645,8 @@ public final class NetClient {
             profile.put("device_brand", "Redmi");
             profile.put("os_version", "16");
             profile.put("os_api", "36");
-            profile.put("host_abi", "arm64-v8a");
+            // [exp] 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
+            profile.put("host_abi", AbiExp.hostAbi());
             profile.put("resolution", "1280*2772");
             profile.put("dpi", "520");
             profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
@@ -2934,6 +2937,8 @@ public final class NetClient {
             AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + raw.length
                     + (raw.length != bytes.length ? "(gunzip " + bytes.length + ")" : "")
                     + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
+            // [exp/abi-consistency] 一行判读：变体 / 实际发出的 host_abi 与 is_64_* / HTTP 码 / 解压后长度
+            AbiExp.logFetch(finalUrl, code, bytes.length, raw.length);
             checkClockSkew(resp.header("Date"));
             if (code != 200) {
                 throw new Exception("v5 播放接口 HTTP " + code);
@@ -3123,8 +3128,10 @@ public final class NetClient {
         if (klink == null) klink = "";
         klink = klink.trim();
 
-        // 对齐 HGTV f3502Z0 官方 query 白名单：不再往 URL 里塞 is_64_runtime / is_64_device /
-        // is_x86_device（纯 32 位设备带 is_64_device=false 在网关侧判设备能力受限，线上 0 成功）。
+        // 白名单基线：is_64_runtime / is_64_device / is_x86_device 曾因「纯 32 位设备带
+        // is_64_device=false 在网关侧判设备能力受限，线上 0 成功」被整条删掉；该理由已被
+        // 成功机日志（Skyworth 7T863_W55D，三个 false 全带、13/13 出流）推翻。
+        // [exp/abi-consistency] 现在由 AbiExp 在 profile 里按变体 2/3 决定是否发，这里不再塞。
         String[][] add = {
                 {"rom_version", rom == null || rom.isEmpty() ? null : rom},
                 {"klink_egdi", klink.isEmpty() ? null : klink},
@@ -3153,7 +3160,9 @@ public final class NetClient {
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
-        profile.put("host_abi", "arm64-v8a");
+        // [exp/abi-consistency] 与 V5 路径同一开关（变体 0 仍是原来的 arm64-v8a + 无 is_64_*）。
+        profile.put("host_abi", AbiExp.hostAbi());
+        AbiExp.applyIs64(profile);
         playbackSigner.updateDevice(profile);
 
         // 签名必须每次重算：ts/_rticket/随机数都在变，缓存即作废。
@@ -3184,6 +3193,8 @@ public final class NetClient {
             String text = new String(bytes, UTF8);
             AppLog.INSTANCE.d(TAG, "PLAYBACK -> HTTP " + code + " len=" + bytes.length
                     + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
+            // [exp/abi-consistency] 同一行判读格式，兼容回退到非 V5 取流的情况
+            AbiExp.logFetch(req.url, code, bytes.length, bytes.length);
             // 日志增强（C10）：服务端 Date 与本地时钟偏差过大时，签名 ts 会被判过期，
             // 表现为 200 空 body / 业务码异常——把偏差记下来，避免再把时钟问题当身份问题查。
             checkClockSkew(resp.header("Date"));
