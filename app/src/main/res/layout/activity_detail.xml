@@ -79,12 +79,37 @@
             android:layout_height="match_parent"
             android:orientation="vertical">
 
-            <ImageView
-                android:id="@+id/detail_cover"
+            <!-- 封面：整块可点（点封面 = 立即播放/续播），右下角叠「立即播放」按钮。
+                 两者都在左侧封面列里，位置首帧即终值，不会被右侧异步区块挤动。 -->
+            <FrameLayout
                 android:layout_width="match_parent"
-                android:layout_height="300dp"
-                android:scaleType="centerCrop"
-                android:background="@color/surface_light" />
+                android:layout_height="300dp">
+
+                <ImageView
+                    android:id="@+id/detail_cover"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="centerCrop"
+                    android:background="@color/surface_light" />
+
+                <TextView
+                    android:id="@+id/detail_play"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_gravity="bottom|end"
+                    android:layout_margin="10dp"
+                    android:gravity="center"
+                    android:paddingStart="18dp"
+                    android:paddingEnd="18dp"
+                    android:background="@drawable/btn_pri_bg"
+                    android:text="@string/detail_play"
+                    android:textColor="@color/white"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:focusable="true"
+                    android:clickable="true"
+                    android:nextFocusDown="@+id/episode_recycler" />
+            </FrameLayout>
 
             <TextView
                 android:id="@+id/detail_meta"
@@ -134,6 +159,39 @@
                 android:focusableInTouchMode="true"
                 android:clickable="true"
                 android:visibility="gone" />
+
+            <!-- 选集区：必须排在「同系列剧集 / 相关推荐」两个异步区块之前。
+                 这两个区块是后到的网络数据（实测 48s 内 GONE→VISIBLE），放在选集上方会把
+                 「第 N 集」整体下推（实测 +209px）→ 固定坐标点击落空。
+                 放在下方后，它们由列表的 layout_weight 从底部吸收，列表顶边首帧即终值。 -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:layout_marginTop="8dp">
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/episode_recycler"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipToPadding="false" />
+
+                <ProgressBar
+                    android:id="@+id/progress"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/status_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="15sp"
+                    android:visibility="gone" />
+            </FrameLayout>
 
             <!-- 同系列其他季（有兄弟季时显示，点击跳到对应季详情页） -->
             <LinearLayout
@@ -196,35 +254,6 @@
                         android:orientation="horizontal" />
                 </HorizontalScrollView>
             </LinearLayout>
-
-            <FrameLayout
-                android:layout_width="match_parent"
-                android:layout_height="0dp"
-                android:layout_weight="1"
-                android:layout_marginTop="8dp">
-
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/episode_recycler"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:clipToPadding="false" />
-
-                <ProgressBar
-                    android:id="@+id/progress"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/status_text"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="15sp"
-                    android:visibility="gone" />
-            </FrameLayout>
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>
