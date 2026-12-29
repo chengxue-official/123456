@@ -3,6 +3,7 @@ package com.houg.tv
 import android.app.Application
 import com.houg.tv.data.SearchHistory
 import com.houg.tv.data.WatchHistory
+import com.houg.tv.net.HevcVeto
 import com.houg.tv.net.HttpClientProvider
 import com.houg.tv.net.NetClient
 import com.houg.tv.sign.DeviceRegister
@@ -51,6 +52,9 @@ object App {
         searchHistory = SearchHistory(app)
         // 开启日志文件持久化（全量、跨启动保留），必须在第一笔日志之前
         AppLog.attach(app)
+        // HEVC 解码否决持久化：扫上一次启动的日志判断是不是解码器把进程拖死的，
+        // 并载入已落盘的否决标记（冷启动后取流仍只挑 H.264）。必须在 AppLog.attach 之后。
+        HevcVeto.attach(app)
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)

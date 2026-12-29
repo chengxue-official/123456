@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.lifecycle.Lifecycle
+import com.houg.tv.net.HevcVeto
 import com.houg.tv.net.HttpClientProvider
 import com.houg.tv.net.NetClient
 import com.houg.tv.playback.CencMp4Downloader
@@ -592,6 +593,9 @@ class PlayerActivity : AppCompatActivity() {
                 // 瞬时失败先用同样的档重试一次，才是对代价最小的响应。
                 if (vid != null && autoDecodeRetryVid != vid) {
                     autoDecodeRetryVid = vid
+                    // 持久化解码否决记账：第一次失败只累计；同一集再失败时由下面的
+                    // 二级 disableHevc 再记一次，两次即达阈值落盘（重启后仍只挑 H.264）。
+                    noteHevcDecodeFailure("decode_retry1:" + error.errorCodeName)
                     AppLog.d("PlayerActivity", "解码失败(" + error.errorCodeName
                             + ")，清缓存按原档重取流重试（暂不否决 HEVC）vid=" + vid)
                     toast("画面解码失败，正在重试")
@@ -603,7 +607,10 @@ class PlayerActivity : AppCompatActivity() {
                 if (vid != null && autoHevcSkipVid != vid) {
                     autoHevcSkipVid = vid
                     try {
-                        NetClient.disableHevc()
+                        // 传 this 落盘：累计阈值后即便进程重启也默认要 H.264
+                        // 注意此处是匿名 Listener 内部，必须显式限定外层 Activity
+                        NetClient.disableHevc(this@PlayerActivity,
+                                "decode_retry2:" + error.errorCodeName)
                     } catch (e: Throwable) {
                         AppLog.d("PlayerActivity", "disableHevc 失败: " + (e.message ?: ""))
                     }
@@ -785,6 +792,29 @@ class PlayerActivity : AppCompatActivity() {
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED -> true
             else -> false
+        }
+    }
+
+    /** 当前实际下发的片源是不是 HEVC（bytevc1/h265/hevc/hvc1）。 */
+    private fun isHevcSource(): Boolean {
+        val c = currentVariantCodec.lowercase()
+        return c.contains("bytevc1") || c.contains("h265")
+                || c.contains("hevc") || c.contains("hvc1")
+    }
+
+    /**
+     * 持久化解码否决记账：只有 HEVC 片源才计。
+     *
+     * <p>H.264 失败与 HEVC 兼容性无关，计进去会误伤一台其实能硬解 HEVC 的机器。
+     * 同一设备累计 [HevcVeto.HEVC_VETO_FAIL_THRESHOLD] 次后 [HevcVeto] 落盘，
+     * 之后取流默认只要 H.264，进程重启/TTL 内都生效。
+     */
+    private fun noteHevcDecodeFailure(reason: String) {
+        if (!isHevcSource()) return
+        try {
+            HevcVeto.noteFailure(this, reason)
+        } catch (e: Throwable) {
+            AppLog.d("PlayerActivity", "HevcVeto.noteFailure 失败: " + (e.message ?: ""))
         }
     }
 
@@ -2242,6 +2272,15 @@ class PlayerActivity : AppCompatActivity() {
         // 切回硬解时倍速不再受限，文案里的「（软解上限 1.5x）」要同步消失（O-06）
         updateSpeedLabel()
         val label = getString(if (decoderSoft) R.string.menu_decoder_soft else R.string.menu_decoder_hard)
+        // 手动切回硬解＝用户显式要求再试 HEVC：清掉落盘的持久否决，否则取流会一直
+        // 只要 H.264，用户看到的现象就是「切硬解没用」。
+        if (!decoderSoft) {
+            try {
+                if (HevcVeto.clear(this)) toast(getString(R.string.hevc_veto_cleared))
+            } catch (e: Throwable) {
+                AppLog.d("PlayerActivity", "HevcVeto.clear 失败: " + (e.message ?: ""))
+            }
+        }
         toast(getString(R.string.menu_decoder_switched, label))
         rebuildPlayer()
     }
@@ -3636,6 +3675,10 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         if (stallRecoveries >= 2) {
+            // 反复停滞＝解码器长期喂不上帧。HEVC 在 32 位/partial 硬解机型
+            // （mipad/Tegra K1）上就是这种形态：声音照走、画面停住、重启才好。
+            // 按「停滞超阈值」计入持久否决，避免每次冷启动再踩一遍。
+            noteHevcDecodeFailure("stall:" + frameFrozenMs + "ms:" + lastDecoderName)
             if (stallRebuilds >= STALL_MAX_REBUILDS) {
                 AppLog.d("PlayerActivity", "画面反复停滞，已重建 " + stallRebuilds + " 次，停止自救")
                 return
