@@ -28,6 +28,9 @@ android {
         val msVn = if (abiTarget == "64") "7.4.7.32" else "7.4.9.32"
         buildConfigField("int", "METASEC_VC", msVc.toString())
         buildConfigField("String", "METASEC_VN", "\"" + msVn + "\"")
+        // 打包用的 ABI 目标（"32"/"64"）：运行期日志（HgEmptyBody）要能一眼区分
+        // 「这个包是 32 位包」还是「64 位包」，避免现场把两者日志混看。
+        buildConfigField("String", "ABI_TARGET", "\"" + abiTarget + "\"")
         // 鍘熺敓搴撳彧鍓?libheifdecoder锛堝皝闈?HEIC 瑙ｇ爜锛夈€?2 浣嶅寘鍙甫 armeabi-v7a锛?
         // 鍏煎鑰佺數瑙嗙洅瀛愶紱64 浣嶅寘鍙甫 arm64-v8a锛屼緵绾?64 浣嶇郴缁熷畨瑁咃紙閮ㄥ垎鏂版満鍨?
         // 鏂扮數瑙嗗凡涓嶆敮鎸?32 浣嶅簲鐢級銆傜敱 abiTarget 灞炴€у湪鎵撳寘鏃堕€夋嫨銆?
