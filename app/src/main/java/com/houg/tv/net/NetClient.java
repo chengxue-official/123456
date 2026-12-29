@@ -218,6 +218,25 @@ public final class NetClient {
             "https://api5-normal-sinf\u006fnlineb.fqn\u006fvel.com"
     };
 
+    /* ---- legacy 兜底（player/multi_video_model/v1 + 自研签名链）：2026-12-29 32 位取流专项 ---- */
+
+    // legacy 路由不需要 metasec 6 对签名：46 份线上日志里 2520 条真实取流请求中，
+    // 7 条成功全部落在 player/multi_video_model/v1（nizdo1b2ni.txt / UNT403HS 2 条 len≈4400；
+    // tszepkvots.txt / AOSP on p331 5 条 len≈26600），而 video_model/v1(v5) 在 32 位机上 1198 空 / 53 成功。
+    // 置 false 即退回「v5 空 → 直接 v1」的老顺序，不用改代码。
+    private static final boolean HG_LEGACY_FALLBACK_ENABLED = true;
+
+    // legacy 单发的最低剩余预算（ms）：不够就不发，把预算留给 v1 与自研链（与 SINGLE_SEND_MIN_MS 同量级）。
+    private static final long HG_LEGACY_MIN_SEND_MS = 6_000L;
+
+    // legacy 路由路径：等价于 endpoints.json 的 v5_playback_multi_root。
+    // 写死是有意的 —— endpoints.json 是发版契约（本任务硬约束：不许改它）。
+    private static final String HG_LEGACY_PATH = "/novel/player/multi_video_model/v1/";
+
+    // 把 v5 空体后的「自研链重打」从单发内部挪到本轮最末（v1 之后）。
+    // 线上 32 位包里 msSigned 恒 false，这一支结构上不可达；只有 metasec 可用机型才生效。
+    private static final boolean HG_V5_SELF_SIGN_LAST = true;
+
     /**
      * App 播放通道的**总耗时预算**（BUG-107）。
      *
@@ -2097,32 +2116,9 @@ public final class NetClient {
                 ? "，已使用 " + identityAge / (60 * 60 * 1000L) + " 小时"
                 : "，年龄未知"));
 
-        JSONObject bizParam = new JSONObject();
-        bizParam.put("detail_page_version", 0);
-        // device_level 决定服务端下发哪条档位梯子（2026-11-20 实测）：
-        //   level 2/3 → 低档全是 bytevc2(AV1/VVC，Android 无解码器)，HEVC 只有 1080p 一档，
-        //               于是「低端限高 720p」「软解降一档」全都无档可降，老设备只能硬扛
-        //               1080p HEVC → 视频解码追不上（画面重复、音频继续、音画错位）；
-        //   level 1/4 → 整条梯子都是 bytevc1(HEVC)：640/854/960/1280/1920，
-        //               改 codec_type=1 后为 h265 同档，降档逻辑才真正生效。
-        // 强设备仍拿最高档 1920，观感不变，故统一用 1。
-        bizParam.put("device_level", 1);
-        bizParam.put("disable_digg_stat", false);
-        bizParam.put("need_all_video_definition", true);
-        bizParam.put("need_mp4_align", false);
-        bizParam.put("use_os_player", false);
-        bizParam.put("use_server_dns", false);
-        bizParam.put("disable_video_relate_book", false);
-        // 1024 = 电视端/播放器通道值，multi_video_model 只认这个组合（实测 3 / 0 均报
-        // 100001 "video platform invalid, param:0"）。
-        bizParam.put("video_platform", 1024);
-
-        JSONObject idMap = new JSONObject();
-        idMap.put("1", new JSONArray().put(vid));
-        JSONObject body = new JSONObject();
-        body.put("biz_param", bizParam);
-        body.put("mixed_video_id_map", idMap);
-        byte[] payload = body.toString().getBytes(UTF8);
+        // v1 / legacy 共用同一份取流体（mixed_video_id_map + 同一套 biz_param），
+        // 统一由 buildPlaybackBodyV1 产出，legacy 兜底发的是同一个体。
+        byte[] payload = buildPlaybackBodyV1(vid);
 
         Exception lastError = null;
         // 区分「网关/身份拦截」（全部 200 + 空 body）与「真·没数据」：
@@ -2138,6 +2134,10 @@ public final class NetClient {
         int networkErrorCount = 0;
         int attemptCount = Math.min(APP_HOST_ATTEMPTS, HostPool.size());
         int start = HostPool.currentIndex();
+        // legacy 兜底在整个 fetchVideoModel 里只打一次：总请求数不得比现在多超过 1 次/轮。
+        boolean legacyTried = false;
+        // 「自研链重打 v5」挪到本轮 v1 之后（HG_V5_SELF_SIGN_LAST），同样只打一次。
+        boolean selfSignLastTried = false;
         // 取流策略（2026-11-11 对齐 HGTV 1.3.6.2 的「主身份 + 备用身份」模型）：
         //  第 1 轮：沿用当前已注册身份，6 域名 × 2 次，空响应逐次小退避；
         //  第 2 轮：整轮空 body → 切到预注册的备用身份（免注册、免风控计数）；
@@ -2160,6 +2160,9 @@ public final class NetClient {
             // 上游已迁移到 v5 端点。v5 是唯一可能成功的主路径；v1 保留在 v5
             // 也全空时做最后一搏（上游回切时的快速恢复路径，代价是几秒）。
             if (System.currentTimeMillis() >= deadline) break outer; // BUG-107
+            // 本轮 v5 的目标 URL / 体：留给「本轮最末一步自研链重打」（v1 之后）。
+            String roundV5Url = null;
+            byte[] roundV5Body = null;
             {
                 crashTrace("构建 v5 body round=" + round);
                 byte[] v5Body = null;
@@ -2175,6 +2178,7 @@ public final class NetClient {
         crashTrace("v5 路由开始，候选数=" + EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl()).size());
                     boolean spoofTried = false;
                     boolean detailProbed = false;
+                    String firstV5Url = null;
                     for (String v5Url : EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl())) {
                         // 预算检查：18 条路由 × 每次最多 28s 超时会吃掉几分钟，
                         // 用户看到的是「一直转圈」。超预算立刻收手走兜底。
@@ -2220,11 +2224,13 @@ public final class NetClient {
                                 continue;
                             }
                         }
+                        if (firstV5Url == null) firstV5Url = v5Url;
                         JSONObject json = null;
                         try {
                             // 主路径：空体专用重试（48 次 / 45s / 换主机 / 指数退避+抖动），
                             // 首个非空 body 立即返回。见 playbackPostV5RetryEmpty（内部按 stage=v5 归因）。
-                            json = playbackPostV5RetryEmpty(v5Url, v5Body, 0, deadline);
+                            json = playbackPostV5RetryEmpty(v5Url, v5Body, 0, deadline,
+                                    HG_V5_SELF_SIGN_LAST);
                         } catch (Exception e) {
                             lastError = e;
                             networkErrorCount++;
@@ -2269,6 +2275,31 @@ public final class NetClient {
                             return model;
                         }
                         lastError = new Exception("HG播放信息为空");
+                    }
+
+                    // 记下本轮 v5 目标，留给「v1 之后最后一步自研链重打」
+                    roundV5Url = firstV5Url;
+                    roundV5Body = v5Body;
+                    // ★ legacy 兜底：v5 空体后的第一顺位，整个 fetch 只打 1 次。
+                    // 证据：46 份线上日志 2520 条取流请求里 7 条成功全部来自这条路由，且都发生在 32 位机；
+                    // v5 的 53 条成功全部集中在 4 台设备、32 位机上 1198 条空 —— 换路由比换签名栈更有戏。
+                    if (HG_LEGACY_FALLBACK_ENABLED && !legacyTried
+                            && dataResponses == 0 && emptyBodyCount > 0) {
+                        legacyTried = true;
+                        try {
+                            JSONObject lg = playbackPostLegacy(vid, gzip(buildPlaybackBodyV1(vid)), deadline);
+                            JSONObject lgModel = lg == null ? null : extractVideoModel(lg, vid);
+                            if (lgModel != null) {
+                                AppLog.INSTANCE.d(TAG, "取流成功(legacy) 路由=multi_video_model/v1 空body="
+                                        + emptyBodyCount + " vid=" + vid);
+                                DeviceRegister.maybeRefillBackupsAsync(client);
+                                return lgModel;
+                            }
+                            lastError = new Exception("legacy 兜底空响应");
+                        } catch (Exception le) {
+                            lastError = le;
+                            AppLog.INSTANCE.d(TAG, "HG_LEGACY 异常 " + brief(le.getMessage(), 160));
+                        }
                     }
                     // 签名参数自愈（2026-12-05）：v5 路由全部返回 200 空 body 且无网络级
                     // 异常时，先怀疑「服务端收紧了签名内部字段」（如 medusa field21）。
@@ -2324,6 +2355,30 @@ public final class NetClient {
                 HostPool.reportFailure(host);
                 // 域名之间的最小间隔：避免同一身份在 1 秒内打出 10+ 个取流请求。
                 if (i + 1 < attemptCount) sleepQuiet(120L);
+            }
+
+            // ★ 最后一步：自研链重打 v5（HG_V5_SELF_SIGN_LAST，整个 fetch 只打 1 次）。
+            // 32 位包里 msSigned 恒 false、这里结构上不成立；只有 metasec 可用机型才会在
+            // v5 / legacy / v1 全空后补这一枪 —— 顺序按要求排到最后。
+            if (HG_V5_SELF_SIGN_LAST && !selfSignLastTried
+                    && dataResponses == 0 && emptyBodyCount > 0
+                    && roundV5Body != null && roundV5Url != null
+                    && com.houg.tv.sign.metasec.MetasecSigner.supported()
+                    && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
+                selfSignLastTried = true;
+                try {
+                    JSONObject sf = playbackPostV5SelfSign(roundV5Url, roundV5Body, deadline);
+                    JSONObject sfModel = sf == null ? null : extractVideoModel(sf, vid);
+                    if (sfModel != null) {
+                        AppLog.INSTANCE.d(TAG, "取流成功(v5/自研链最后) 路由=" + roundV5Url
+                                + " 空body=" + emptyBodyCount + " vid=" + vid);
+                        DeviceRegister.maybeRefillBackupsAsync(client);
+                        return sfModel;
+                    }
+                } catch (Exception sfe) {
+                    lastError = sfe;
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 末位自研链重打异常 " + brief(sfe.getMessage(), 160));
+                }
             }
             if (round < 3) {
                 if (dataResponses > 0 || emptyBodyCount == 0 || networkErrorCount > 0) {
@@ -2621,6 +2676,37 @@ public final class NetClient {
         body.put("video_id", vid);
         body.put("content_type", 1004);
         body.put("biz_param", bizParam);
+        return body.toString().getBytes(UTF8);
+    }
+
+    // v1 / legacy 共用的取流体（mixed_video_id_map + biz_param）：搬自 fetchVideoModel 里原来内联的那份，
+    // 只搬不改成两份，避免参数漂移（100001 那次就是两份 biz_param 走岔了）。
+    private static byte[] buildPlaybackBodyV1(String vid) throws Exception {
+        JSONObject bizParam = new JSONObject();
+        bizParam.put("detail_page_version", 0);
+        // device_level 决定服务端下发哪条档位梯子（2026-11-20 实测）：
+        //   level 2/3 → 低档全是 bytevc2(AV1/VVC，Android 无解码器)，HEVC 只有 1080p 一档，
+        //               于是「低端限高 720p」「软解降一档」全都无档可降，老设备只能硬扛
+        //               1080p HEVC → 视频解码追不上（画面重复、音频继续、音画错位）；
+        //   level 1/4 → 整条梯子都是 bytevc1(HEVC)：640/854/960/1280/1920，
+        //               改 codec_type=1 后为 h265 同档，降档逻辑才真正生效。
+        // 强设备仍拿最高档 1920，观感不变，故统一用 1。
+        bizParam.put("device_level", 1);
+        bizParam.put("disable_digg_stat", false);
+        bizParam.put("need_all_video_definition", true);
+        bizParam.put("need_mp4_align", false);
+        bizParam.put("use_os_player", false);
+        bizParam.put("use_server_dns", false);
+        bizParam.put("disable_video_relate_book", false);
+        // 1024 = 电视端/播放器通道值，multi_video_model 只认这个组合（实测 3 / 0 均报
+        // 100001 "video platform invalid, param:0"）。
+        bizParam.put("video_platform", 1024);
+
+        JSONObject idMap = new JSONObject();
+        idMap.put("1", new JSONArray().put(vid));
+        JSONObject body = new JSONObject();
+        body.put("biz_param", bizParam);
+        body.put("mixed_video_id_map", idMap);
         return body.toString().getBytes(UTF8);
     }
 
@@ -2937,7 +3023,13 @@ public final class NetClient {
     private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline,
                                           String route) throws Exception {
         return playbackPostV5Once(url, gzipPayload, flavor, deadline, route,
-                HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS);
+                HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS, false);
+    }
+
+    // 兼容入口：selfSignLast=false，等价于「空体后立刻用自研链重打同一个 v5 URL」的老行为。
+    private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline,
+                                          String route, long aplistProbeMs) throws Exception {
+        return playbackPostV5Once(url, gzipPayload, flavor, deadline, route, aplistProbeMs, false);
     }
 
     /**
@@ -2947,82 +3039,15 @@ public final class NetClient {
      * @param route         归因用路由标记：v5 / v1 / rescue
      */
     private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline,
-                                          String route, long aplistProbeMs) throws Exception {
+                                          String route, long aplistProbeMs, boolean selfSignLast)
+            throws Exception {
         // query 档案与「本机已注册身份」同源：机型/系统/ABI/分辨率/ROM 一律取本机 Build 真值
         // （RealProfile），不再冒充 Redmi 假档案——那组值已收进 FakeProfile 且默认关闭。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
         // （老机型 odex 出错）才回退自研 PlaybackSignerV5。
-        LinkedHashMap<String, String> profile =
-                applyMetasecVersionProfile(com.houg.tv.net.RealProfile.playbackProfile());
-        String dev = DeviceRegister.deviceId();
-        String iid = DeviceRegister.installId();
-        if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
-        if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
-        // HGTV 的业务 query 白名单包含 cdid（客户端设备 UUID）：注册时上报、
-        // 之后每个业务请求都带，缺它会被网关判成「不完整设备」直接 200 空体。
-        String cdid = DeviceRegister.cdid();
-        if (!cdid.isEmpty()) profile.put("cdid", cdid);
-        if (DeviceProfile.UNIFY_PROFILE) {
-            // 统一画像：机型/品牌/系统/API/分辨率/dpi/ROM 与内容接口、注册接口用同一份
-            // DeviceProfile（单一来源：本机真实 Build），不再各接口自己拼一套。
-            DeviceProfile.get().putMap(profile);
-            DeviceProfile.get().logOnce("video_model");
-        } else {
-            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
-            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
-            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
-            profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
-            String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
-            profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
-                    ? display : display + " release-keys");
-            try {
-                android.util.DisplayMetrics dm = android.content.res.Resources.getSystem().getDisplayMetrics();
-                int w = dm.widthPixels, h = dm.heightPixels;
-                profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
-                profile.put("dpi", String.valueOf(dm.densityDpi));
-            } catch (Throwable ignore) {
-            }
-        }
-        // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a（变体 0）。
-        // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
-        // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
-        // 这是播放器协议的 ABI 声明，不是注册身份，故不受 FAKE_PROFILE_ENABLED 管辖；
-        // [exp/abi-consistency] 由 AbiExp 统一：变体 0（默认）→ arm64-v8a 且不发 is_64_*。
-        profile.put("host_abi", AbiExp.hostAbi());
-        AbiExp.applyIs64(profile);
-        if (flavor == 1) {
-            // 自愈档案（原 12-02 对拍 spoof_redmi 变体）：默认关闭。
-            // 只有 FakeProfile.FAKE_PROFILE_ENABLED && FAKE_PROFILE_RETRY_ONCE 同时为 true
-            // 才整组写入；关着时 javac 按常量 false 折叠掉整段，32 位包里不存在这条路径。
-            if (FakeProfile.FAKE_PROFILE_ENABLED && FakeProfile.FAKE_PROFILE_RETRY_ONCE) {
-                FakeProfile.applyTo(profile);
-                // 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
-                profile.put("host_abi", AbiExp.hostAbi());
-                AbiExp.applyIs64(profile);
-                // spoof_redmi 变体（12-02 对拍里唯一稳定拿到 body 的档案）
-                profile.put("device_type", "25053RT47C");
-                profile.put("device_brand", "Redmi");
-                profile.put("os_version", "16");
-                profile.put("os_api", "36");
-                profile.put("resolution", "1280*2772");
-                profile.put("dpi", "520");
-                profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
-                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已启用（FAKE_PROFILE_ENABLED=true）");
-            } else {
-                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已关闭，保持本机真实档案");
-            }
-        } else if (flavor == 2) {
-            // 官方抓包档案：2026-11-27 从官方 7.4.5.32 抓到的 query 里独有的几个字段。
-            profile.put("dragon_device_type", "pad");
-            profile.put("is_android_pad_screen", "1");
-            profile.put("player_so_load", "1");
-            // pv_player 必须等于 version_code（修复前这里写死官方抓包的 74532，而 query 是 74932，
-            // 同一个请求内版本字段就自相矛盾，属本次统一要消灭的那一类）。
-            if (!DeviceProfile.UNIFY_PROFILE) profile.put("pv_player", "74532");
-            profile.put("compliance_status", "0");
-            profile.put("need_personal_recommend", "1");
-        }
+        // query 档案与「本机已注册身份」同源（机型/系统/ABI/分辨率/ROM），v5 与 legacy 共用这一份。
+        LinkedHashMap<String, String> profile = buildPlaybackQuery(route, flavor);
 
         String finalUrl = url;
         LinkedHashMap<String, String> headers;
@@ -3037,21 +3062,9 @@ public final class NetClient {
         //    否则签名集合 ≠ 发送集合，同样是静默 200 空体。
         // 先把 withDeviceQuery 追加的两项并回 profile，保证后续自研回退也签同一份完整 query
         // （rom_version / klink_egdi），且自研 sign() 只会拼一次 '?' + query + _rticket。
-        String withDev = withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
-        String devQuery = withDev.substring(withDev.indexOf('?') + 1);
-        for (String kv : devQuery.split("&")) {
-            int eq = kv.indexOf('=');
-            if (eq <= 0) continue;
-            String k = kv.substring(0, eq);
-            if (!profile.containsKey(k)) {
-                try {
-                    profile.put(k, java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8"));
-                } catch (Exception ignore) {
-                }
-            }
-        }
-        applyMetasecVersionProfile(profile);
-        String msUrl = withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
+        // ★ query 三件套（is_64_* / rom_version / klink_egdi）合并 + metasec 版本档案：
+        // 统一走 buildPlaybackUrl，让 legacy 兜底拿到与 v5 完全同一套拼参。
+        String msUrl = buildPlaybackUrl(url, profile);
         LinkedHashMap<String, String> msBase = msRegularHeaders(gzipPayload);
         // Cookie 也放进送签头集合：native 头块绑定的 Cookie 与 OkHttp 实发完全一致。
         String v5Cookie = DeviceRegister.cookieHeader();
@@ -3241,7 +3254,8 @@ public final class NetClient {
         }
         // 换栈回退只允许一次：本方法内只有这一处换签名栈重发，
         // 分支内部不再递归、也不在回退失败后再回退第二次。
-        if (msSigned && (first == null || firstBiz != null)) {
+        // selfSignLast=true（主取流路径）时这一步不在这里做：挪到本轮 v1 之后（playbackPostV5SelfSign）。
+        if (!selfSignLast && msSigned && (first == null || firstBiz != null)) {
             AppLog.INSTANCE.d(TAG, firstBiz != null
                     ? "PLAYBACK-V5 metasec 业务码 " + firstBiz.bizCode + "（签名类），回退自研签名链重试"
                     : "PLAYBACK-V5 metasec 空 body，回退自研签名链重试");
@@ -3270,6 +3284,7 @@ public final class NetClient {
                 }
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退仍空 body signer="
                         + com.houg.tv.sign.SignerChain.activeBackend());
+
             } catch (Exception e) {
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退异常 " + e.getMessage());
                 if (firstBiz != null) {
@@ -3283,6 +3298,197 @@ public final class NetClient {
         }
         return first;
     }
+
+    // 取流 query 档案：v5 与 legacy 共用（route 只影响 ABI 声明三项）。
+    // route=legacy 时无条件补 is_64_runtime / is_64_device / is_x86_device。
+    private LinkedHashMap<String, String> buildPlaybackQuery(String route, int flavor) {
+        LinkedHashMap<String, String> profile =
+                applyMetasecVersionProfile(com.houg.tv.net.RealProfile.playbackProfile());
+        String dev = DeviceRegister.deviceId();
+        String iid = DeviceRegister.installId();
+        if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
+        if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
+        // HGTV 的业务 query 白名单包含 cdid（客户端设备 UUID）：注册时上报、
+        // 之后每个业务请求都带，缺它会被网关判成「不完整设备」直接 200 空体。
+        String cdid = DeviceRegister.cdid();
+        if (!cdid.isEmpty()) profile.put("cdid", cdid);
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 统一画像：机型/品牌/系统/API/分辨率/dpi/ROM 与内容接口、注册接口用同一份
+            // DeviceProfile（单一来源：本机真实 Build），不再各接口自己拼一套。
+            DeviceProfile.get().putMap(profile);
+            DeviceProfile.get().logOnce("video_model");
+        } else {
+            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
+            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
+            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
+            profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
+            String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
+            profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
+                    ? display : display + " release-keys");
+            try {
+                android.util.DisplayMetrics dm = android.content.res.Resources.getSystem().getDisplayMetrics();
+                int w = dm.widthPixels, h = dm.heightPixels;
+                profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
+                profile.put("dpi", String.valueOf(dm.densityDpi));
+            } catch (Throwable ignore) {
+            }
+        }
+        // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a（变体 0）。
+        // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
+        // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
+        // 这是播放器协议的 ABI 声明，不是注册身份，故不受 FAKE_PROFILE_ENABLED 管辖；
+        // [exp/abi-consistency] 由 AbiExp 统一：变体 0（默认）→ arm64-v8a 且不发 is_64_*。
+        profile.put("host_abi", AbiExp.hostAbi());
+        AbiExp.applyIs64(profile);
+        if (flavor == 1) {
+            // 自愈档案（原 12-02 对拍 spoof_redmi 变体）：默认关闭。
+            // 只有 FakeProfile.FAKE_PROFILE_ENABLED && FAKE_PROFILE_RETRY_ONCE 同时为 true
+            // 才整组写入；关着时 javac 按常量 false 折叠掉整段，32 位包里不存在这条路径。
+            if (FakeProfile.FAKE_PROFILE_ENABLED && FakeProfile.FAKE_PROFILE_RETRY_ONCE) {
+                FakeProfile.applyTo(profile);
+                // 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
+                profile.put("host_abi", AbiExp.hostAbi());
+                AbiExp.applyIs64(profile);
+                // spoof_redmi 变体（12-02 对拍里唯一稳定拿到 body 的档案）
+                profile.put("device_type", "25053RT47C");
+                profile.put("device_brand", "Redmi");
+                profile.put("os_version", "16");
+                profile.put("os_api", "36");
+                profile.put("resolution", "1280*2772");
+                profile.put("dpi", "520");
+                profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
+                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已启用（FAKE_PROFILE_ENABLED=true）");
+            } else {
+                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已关闭，保持本机真实档案");
+            }
+        } else if (flavor == 2) {
+            // 官方抓包档案：2026-11-27 从官方 7.4.5.32 抓到的 query 里独有的几个字段。
+            profile.put("dragon_device_type", "pad");
+            profile.put("is_android_pad_screen", "1");
+            profile.put("player_so_load", "1");
+            // pv_player 必须等于 version_code（修复前这里写死官方抓包的 74532，而 query 是 74932，
+            // 同一个请求内版本字段就自相矛盾，属本次统一要消灭的那一类）。
+            if (!DeviceProfile.UNIFY_PROFILE) profile.put("pv_player", "74532");
+            profile.put("compliance_status", "0");
+            profile.put("need_personal_recommend", "1");
+        }
+
+        if ("legacy".equals(route)) {
+            // 46 份日志：携带 is_64_runtime / is_64_device / is_x86_device 的请求成功率 6.5%，不带 0.63%。
+            // 变体 0 下 AbiExp.applyIs64 是空操作，这里按本机真实能力直接补。
+            profile.put("is_64_runtime", AbiExp.is64Process() ? "1" : "0");
+            profile.put("is_64_device", AbiExp.deviceSupports64() ? "1" : "0");
+            profile.put("is_x86_device", AbiExp.isX86Primary() ? "1" : "0");
+            AppLog.INSTANCE.d(TAG, "HG_LEGACY query abi is64rt=" + profile.get("is_64_runtime")
+                    + " is64dev=" + profile.get("is_64_device") + " x86=" + profile.get("is_x86_device"));
+            AppLog.INSTANCE.d(TAG, "HG_LEGACY query keys cdid=" + (profile.get("cdid") != null)
+                    + " rom_version=" + (profile.get("rom_version") != null));
+        }
+        return profile;
+    }
+
+    // 取流 query 的 URL 合并：先 withDeviceQuery 补 rom_version/klink_egdi 并回写 profile，
+    // 再跑一次 metasec 版本档案，最后重新拼一次（自研链 sign() 只拼一次 "?" + query + _rticket）。
+    // v5 与 legacy 共用这一份，避免「拼一套、签一套」。
+    private String buildPlaybackUrl(String url, LinkedHashMap<String, String> profile) {
+        String withDev = withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
+        String devQuery = withDev.substring(withDev.indexOf('?') + 1);
+        for (String kv : devQuery.split("&")) {
+            int eq = kv.indexOf('=');
+            if (eq <= 0) continue;
+            String k = kv.substring(0, eq);
+            if (!profile.containsKey(k)) {
+                try {
+                    profile.put(k, java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8"));
+                } catch (Exception ignore) {
+                }
+            }
+        }
+        applyMetasecVersionProfile(profile);
+        return withDeviceQuery(url + "?" + PlaybackSignerV5.encodeQuery(profile), profile);
+    }
+
+    // legacy 兜底：player/multi_video_model/v1 + 自研签名链（SignerChain/PlaybackSignerV5），不要求 metasec。
+    //
+    // 依据（46 份线上日志 / 2520 条真实取流请求逐条按响应体分类）：7 条成功全部来自这条路由，
+    // 且都发生在 32 位机 —— nizdo1b2ni.txt（UNT403HS）2 条 len≈4400、tszepkvots.txt（AOSP on p331）
+    // 5 条 len≈26600；而 video_model/v1(v5) 在 32 位机上 1198 空 / 53 成功（53 条集中在 4 台设备）。
+    // legacy 不需要 metasec 6 对头也能出流，所以这里只走自研链。
+    //
+    // 失败不抛异常（交给调用方继续 v1），只打一行固定格式日志供现场 grep：
+    // HG_LEGACY fallback route=multi_video_model/v1 code=%d len=%d ok=%b
+    private JSONObject playbackPostLegacy(String vid, byte[] legacyBody, long deadline) throws Exception {
+        if (!HG_LEGACY_FALLBACK_ENABLED) {
+            AppLog.INSTANCE.d(TAG, "HG_LEGACY disabled（HG_LEGACY_FALLBACK_ENABLED=false）");
+            return null;
+        }
+        if (budgetExhausted(deadline, HG_LEGACY_MIN_SEND_MS, "legacy send")) {
+            return null;
+        }
+        String host = HostPool.at(HostPool.currentIndex());
+        String base = host + HG_LEGACY_PATH;
+        int code = -1;
+        int len = 0;
+        boolean ok = false;
+        JSONObject out = null;
+        try {
+            // query 与 v5 共用一套（buildPlaybackQuery），legacy 额外补 is_64_runtime/is_64_device/is_x86_device：
+            // 日志统计里携带这三项的请求成功率 6.5%，不带 0.63%。
+            LinkedHashMap<String, String> profile = buildPlaybackQuery("legacy", 0);
+            String signUrl = buildPlaybackUrl(base, profile);
+            PlaybackSignerV5.Request req = com.houg.tv.sign.SignerChain.sign(signUrl, profile, legacyBody);
+            if (req == null || req.url == null || req.url.isEmpty()) {
+                AppLog.INSTANCE.d(TAG, "HG_LEGACY 自研链未产出 URL backend="
+                        + com.houg.tv.sign.SignerChain.activeBackend());
+            } else {
+                LinkedHashMap<String, String> headers = new LinkedHashMap<>(req.headers);
+                V5_LAST_RESP.remove();
+                try {
+                    JSONObject json = playbackV5Send(req.url, headers, legacyBody, "legacy",
+                            hgSignerLabel(headers, false), "legacy", hgSigPairs(headers), deadline);
+                    if (json != null && extractVideoModel(json, vid) != null) {
+                        out = json;
+                        ok = true;
+                    }
+                } catch (Exception se) {
+                    AppLog.INSTANCE.d(TAG, "HG_LEGACY 发送失败 " + brief(se.getMessage(), 160));
+                }
+            }
+        } catch (Exception e) {
+            AppLog.INSTANCE.d(TAG, "HG_LEGACY 签名失败 " + brief(e.getMessage(), 160));
+        }
+        V5Resp probe = V5_LAST_RESP.get();
+        if (probe != null) {
+            code = probe.status;
+            len = probe.len;
+        }
+        AppLog.INSTANCE.d(TAG, String.format(Locale.US,
+                "HG_LEGACY fallback route=multi_video_model/v1 code=%d len=%d ok=%b", code, len, ok));
+        return ok ? out : null;
+    }
+
+    // 自研链重打 v5：本轮最后一步（v5 空 → legacy → v1 → 这里）。
+    // 线上 32 位包里 MetasecSigner.supported()==false、msSigned 恒 false，调用点在结构上不满足条件，
+    // 所以 32 位机的总请求数只比现在多 legacy 那 1 次；metasec 可用机型反而从「每条路由各打 1 次」
+    // 收敛成「整轮 1 次」。
+    private JSONObject playbackPostV5SelfSign(String url, byte[] gzipPayload, long deadline)
+            throws Exception {
+        LinkedHashMap<String, String> profile = buildPlaybackQuery("v5", 0);
+        String sendUrl = buildPlaybackUrl(url, profile);
+        PlaybackSignerV5.Request alt = com.houg.tv.sign.SignerChain.sign(sendUrl, profile, gzipPayload);
+        if (alt == null || alt.url == null || alt.url.isEmpty()) {
+            return null;
+        }
+        if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(自研链最后重打)")) {
+            return null;
+        }
+        LinkedHashMap<String, String> altHeaders = new LinkedHashMap<>(alt.headers);
+        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 末位自研链重打 v5（顺序 v5空→legacy→v1→自研链）backend="
+                + com.houg.tv.sign.SignerChain.activeBackend());
+        return playbackV5Send(alt.url, altHeaders, gzipPayload, "v5",
+                hgSignerLabel(altHeaders, false), hgProfileLabel(0), hgSigPairs(altHeaders), deadline);
+    }
+
 
     /**
      * 空体后的一次「真实 ABI」受控重试（只在诊断条件下才发）。
@@ -3391,11 +3597,12 @@ public final class NetClient {
      *                       否则父预算快耗尽时空体重试会被「预算耗尽」直接短路成空转。
      */
     private JSONObject playbackPostV5RetryEmpty(String url, byte[] gzipPayload, int flavor,
-                                                long parentDeadline) throws Exception {
+                                                long parentDeadline, boolean selfSignLast) throws Exception {
         int cap = Math.max(1, Math.min(HG_EMPTY_RETRY_MAX, HG_EMPTY_RETRY_HARD_CAP));
         if (!HG_EMPTY_RETRY_ENABLED) {
             AppLog.INSTANCE.d(TAG, "HgEmptyRetry 已关闭（HG_EMPTY_RETRY_ENABLED=false），单发直连");
-            return playbackPostV5Once(url, gzipPayload, flavor, parentDeadline, "v5");
+            return playbackPostV5Once(url, gzipPayload, flavor, parentDeadline, "v5",
+                    HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS, selfSignLast);
         }
         // AP 列表探测只给第 1 轮：它一旦 false 就不会因「多等」变 true，每轮付 1.5s 会把 45s 吃空。
         long aplistProbeMs = HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS;
@@ -3419,7 +3626,7 @@ public final class NetClient {
             long started = System.currentTimeMillis();
             try {
                 JSONObject json = playbackPostV5Once(roundUrl, gzipPayload, flavor, end, "v5",
-                        round == 1 ? aplistProbeMs : 0L);
+                        round == 1 ? aplistProbeMs : 0L, selfSignLast);
                 if (json != null) {
                     HostPool.reportSuccess(host);
                     AppLog.INSTANCE.d(TAG, "HgEmptyRetry 成功 round=" + round + " empty=" + emptyRounds
