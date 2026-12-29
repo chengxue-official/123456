@@ -1,6 +1,6 @@
 {
-  "_comment": "接口配置（测试版）。接口炸了只改这里，不动代码。数据来源：官方 7.4.5.32 静态+运行时提取。",
-  "version": 8,
+  "_comment": "接口配置（测试版）。接口炸了只改这里，不动代码。数据来源：官方 7.4.5.32 静态+运行时提取。v9：把 3 个详情端点从 v5 播放候选里摘出去（改名 detail_probe_*，不再以 v5_playback_ 开头），候选从 18 条降到 9 条；详情端点在播放链路里必然拿不到 video_model，只烧预算。",
+  "version": 9,
   "generated_from": "novelread 7.4.5.32 (74532)",
   "sign": {
     "field21": 369
@@ -60,22 +60,22 @@
       "path": "/service/settings/v3/",
       "method": "GET"
     },
-    "v5_playback_detail_preload": {
-      "host": "api_primary",
-      "path": "/novel/player/multi_video_detail/preload/v1",
-      "method": "POST"
-    },
     "v5_playback_multi_root": {
       "host": "api_primary",
       "path": "/novel/player/multi_video_model/v1/",
       "method": "POST"
     },
-    "v5_playback_multi_detail": {
+    "detail_probe_detail_preload": {
+      "host": "api_primary",
+      "path": "/novel/player/multi_video_detail/preload/v1",
+      "method": "POST"
+    },
+    "detail_probe_multi_detail": {
       "host": "api_primary",
       "path": "/novel/player/multi_video_detail/v1/",
       "method": "POST"
     },
-    "v5_playback_video_detail": {
+    "detail_probe_video_detail": {
       "host": "api_primary",
       "path": "/novel/player/video_detail/v1/",
       "method": "POST"
