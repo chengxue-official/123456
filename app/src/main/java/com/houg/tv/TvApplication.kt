@@ -69,7 +69,9 @@ object App {
                 // 无论是否本次新注册，身份落盘后都确认 metasec 已按当前身份就绪：
                 // 后台预热线程可能先于注册完成而绑了官方兜底 did，或 init 早于 blob 铺好。
                 com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(app)
-                com.houg.tv.sign.metasec.MetasecSigner.init(app)
+                // init 改到 :signer 独立进程里做（MetasecIso）：主进程不再碰 metasec 的 native，
+                // 32 位机型在这段 native 里必崩，崩了也不能带走主界面。
+                com.houg.tv.sign.metasec.MetasecIso.warmup(app)
                 if (r != null) {
                     // 身份池预热：新注册身份必空（2026-12-04 服务端策略），
                     // 必须提前补注册备用身份让它「养熟」，取流全空时才有老身份可切。
@@ -85,23 +87,34 @@ object App {
 class TvApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        // :signer 子进程只跑 metasec 签名（SignerService），不要在这里重复整套 App 初始化：
+        // 否则子进程也会建 NetClient、跑注册、开看门狗，既浪费又可能把主进程状态搅乱。
+        if (isSignerProcess()) return
         App.init(this)
         // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，这里会把 metasec 永久停用，
         // 之后取流直接走自研签名链 —— 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
         com.houg.tv.sign.metasec.MetasecSigner.recoverFromCrash(this)
-        // [metasec] 官方签名器预热（后台线程，失败不影响主链路，日志 tag=MetasecPort）。
+        // [metasec] 官方签名器预热：init 在 :signer 子进程里做（主进程不碰 native，崩了无感）。
         // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。
         Thread {
-            val prev = Thread.currentThread().uncaughtExceptionHandler
-            Thread.currentThread().uncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
             try {
                 com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(this)
-                com.houg.tv.sign.metasec.MetasecSigner.init(this)
             } catch (t: Throwable) {
-                android.util.Log.w("MetasecPort", "warmup fail", t)
-            } finally {
-                Thread.currentThread().uncaughtExceptionHandler = prev
+                android.util.Log.w("MetasecPort", "settings install fail", t)
+            }
+            if (!com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
+                com.houg.tv.sign.metasec.MetasecIso.warmup(this)
             }
         }.start()
+    }
+
+    private fun isSignerProcess(): Boolean {
+        return try {
+            val pid = android.os.Process.myPid()
+            val cmdline = File("/proc/$pid/cmdline").readText().trim('\u0000', ' ', '\n')
+            cmdline.endsWith(":signer")
+        } catch (t: Throwable) {
+            false
+        }
     }
 }

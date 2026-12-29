@@ -198,6 +198,13 @@ public final class NetClient {
     private static final long METASEC_INIT_WAIT_MS = 3_000L;
 
     /**
+     * 独立签名进程（:signer）一次往返的上限（ms）。
+     * 子进程要跑 init + sign，冷启动首次约 1~3s；上限 8s 是为了「崩了别拖住首播」——
+     * 超时按死亡处理，直接回自研链，用户最多多等一瞬，不会黑屏半分钟。
+     */
+    private static final long ISO_SIGN_MAX_MS = 8_000L;
+
+    /**
      * 是否允许「取流全空 body 时轮换设备身份」。
      * 2026-12-04 关掉：服务端已对新注册身份一律回 200 空 body（台架 12 组组合全空），
      * 轮换只会把还能用的老身份换成必空的新身份（2.3.7 全量崩的直接原因）。
@@ -2691,44 +2698,25 @@ public final class NetClient {
         if (com.houg.tv.sign.metasec.MetasecSigner.supported()
                 && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
             try {
-                // 有界等待后台预热线程完成 init（通常 <1s），再赶在首播前主动调一次
-                // init：若身份已注册，会顺带 rebind，避免 native 头里的 did 与 URL 不符。
-                long iw0 = System.currentTimeMillis();
-                while (!com.houg.tv.sign.metasec.MetasecSigner.ready()
-                        && System.currentTimeMillis() - iw0 < METASEC_INIT_WAIT_MS) {
-                    Thread.sleep(50L);
-                }
-                crashTrace("metasec init 调用（可能触发身份重绑）");
-                // native 段崩溃抓不住：只把标记卡在 native 调用本身，等循环不算（避免误判）。
-                com.houg.tv.sign.metasec.MetasecSigner.beginRisky("v5-init");
-                try {
-                    com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
-                } finally {
-                    com.houg.tv.sign.metasec.MetasecSigner.endRisky();
-                }
-                crashTrace("metasec init 返回 ready=" + com.houg.tv.sign.metasec.MetasecSigner.ready());
-                // ★ 2026-12-05 实测：AP 列表还没采集完（apListReady=false）时签出的
-                // Medusa 确实短约 20B，但网关照样放行 —— 实测 200 + gunzip 25269B 真体。
-                // 原来这里无条件 awaitApListReady(25s)，日志坐实每次白等 23508ms
-                // （readyAt=+-1ms，永远等不到），等于每集起播先黑屏半分钟。
-                // 改成「先签先发」：真空体时再回来等 AP 列表重签（见 first == null 分支）。
-                if (com.houg.tv.sign.metasec.MetasecSigner.supported()
-                        && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
-                    crashTrace("metasec sign 开始");
-                    com.houg.tv.sign.metasec.MetasecSigner.beginRisky("v5-sign");
-                    try {
-                        msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(
-                                msUrl, msBase, gzipPayload);
-                    } finally {
-                        com.houg.tv.sign.metasec.MetasecSigner.endRisky();
-                    }
-                    crashTrace("metasec sign 返回");
-                }
+                // init 与 sign 全部关到 :signer 独立进程里跑（见 MetasecIso）：线上 32 位机型
+                // 在这段 native 里 SIGSEGV，主进程的 try/catch 与 UncaughtExceptionHandler
+                // 都拦不住，只能让崩溃发生在另一个进程里，主界面与播放器不受影响。
+                long isoBudget = Math.min(ISO_SIGN_MAX_MS,
+                        deadline - System.currentTimeMillis() - SINGLE_SEND_MIN_MS - 1200L);
+                isoBudget = Math.max(1500L, isoBudget);
+                crashTrace("metasec iso sign 开始 budget=" + isoBudget + "ms");
+                com.houg.tv.sign.metasec.MetasecIso.Res iso =
+                        com.houg.tv.sign.metasec.MetasecIso.sign(
+                                com.houg.tv.App.INSTANCE.getInstance(),
+                                msUrl, msBase, gzipPayload, isoBudget, "v5-sign");
+                if (iso != null && iso.signed()) msHeaders = iso.headers;
+                crashTrace("metasec iso sign 返回 signed=" + (iso != null && iso.signed())
+                        + " alive=" + (iso == null ? "null" : String.valueOf(iso.alive)));
             } catch (Throwable t) {
-                AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec sign 异常", t);
+                AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec iso sign 异常", t);
             }
         } else {
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 本包不可用（无 dex/so），直接走自研签名链");
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 metasec 本包不可用（无 dex/so 或本机已停用），走自研签名链");
         }
         boolean msSigned = hasHeaderIgnoreCase(msHeaders, "X-Medusa")
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
@@ -2774,26 +2762,30 @@ public final class NetClient {
         // ② 仍空体 / 签名类业务码 → 换自研链重打一次，新栈不能让用户倒退。
         if (first == null && firstBiz == null && msSigned
                 && com.houg.tv.sign.metasec.MetasecSigner.supported()
-                && !com.houg.tv.sign.metasec.MetasecSigner.isApListReady()) {
+                && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
+                && !com.houg.tv.sign.metasec.MetasecIso.apListReady()) {
             long remain = deadline - System.currentTimeMillis()
                     - (SINGLE_SEND_MIN_MS + 1_000L);
             long waitMs = Math.max(0L, Math.min(METASEC_APLIST_MAX_WAIT_MS, remain));
             if (waitMs > 0L) {
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，等 AP 列表再重签 waitMs=" + waitMs);
-                boolean ready = com.houg.tv.sign.metasec.MetasecSigner.awaitApListReady(waitMs);
+                boolean ready = com.houg.tv.sign.metasec.MetasecIso.awaitApListReady(
+                        com.houg.tv.App.INSTANCE.getInstance(), waitMs);
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
                         + (waitMs - Math.max(0L, budgetLeft(deadline) - 1500L)) + "ms waitMs=" + waitMs);
                 if (ready
                         && com.houg.tv.sign.metasec.MetasecSigner.supported()
                         && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
-                    com.houg.tv.sign.metasec.MetasecSigner.beginRisky("v5-aplist");
                     Map<String, String> re;
-                    try {
-                        re = com.houg.tv.sign.metasec.MetasecSigner.sign(
-                                msUrl, msBase, gzipPayload);
-                    } finally {
-                        com.houg.tv.sign.metasec.MetasecSigner.endRisky();
-                    }
+                    com.houg.tv.sign.metasec.MetasecIso.Res isoRe =
+                            com.houg.tv.sign.metasec.MetasecIso.sign(
+                                    com.houg.tv.App.INSTANCE.getInstance(),
+                                    msUrl, msBase, gzipPayload,
+                                    Math.max(1500L, Math.min(ISO_SIGN_MAX_MS,
+                                            deadline - System.currentTimeMillis()
+                                                    - SINGLE_SEND_MIN_MS - 800L)),
+                                    "v5-aplist");
+                    re = isoRe == null ? null : isoRe.headers;
                     if (hasHeaderIgnoreCase(re, "X-Medusa") && hasHeaderIgnoreCase(re, "X-Helios")) {
                         LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
                         if (!budgetExhausted(deadline, SINGLE_SEND_MIN_MS,

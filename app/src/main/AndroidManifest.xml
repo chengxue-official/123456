@@ -27,6 +27,13 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:banner="@mipmap/tv_banner">
 
+        <!-- metasec 签名执行体：跑在 :signer 独立进程。32 位机型在 native 签名段会 SIGSEGV，
+             放这里崩了只死子进程，主进程收到 binder 死亡后回退自研签名链。 -->
+        <service
+            android:name="com.houg.tv.sign.metasec.SignerService"
+            android:exported="false"
+            android:process=":signer" />
+
         <activity
             android:name=".ProfileActivity"
             android:exported="true" />

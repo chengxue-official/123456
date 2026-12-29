@@ -118,6 +118,7 @@ public final class MetasecSigner {
 
     /** 进入会调 native 的高危段：先同步落盘待办标记，进程当场死也留得住。 */
     public static void beginRisky(String what) {
+        if (ISO_MODE) return;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp == null) return;
@@ -128,12 +129,33 @@ public final class MetasecSigner {
 
     /** 高危段正常走完：清标记。native 段崩掉时这一步不会执行，标记留到下次启动。 */
     public static void endRisky() {
+        if (ISO_MODE) return;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp == null) return;
             sp.edit().remove(K_PENDING).commit();
         } catch (Throwable ignore) {
         }
+    }
+
+    /**
+     * 独立签名进程（:signer）里为 true：此时不写崩溃哨兵 prefs。
+     * SharedPreferences 跨进程不安全，记账统一由主进程 MetasecIso 依据 binder 死亡来判。
+     */
+    public static volatile boolean ISO_MODE = false;
+
+    /** 由主进程调用：本机判定 metasec 必崩，落盘停用（跨启动生效）。 */
+    public static void disableOnThisDevice(String why) {
+        signDisabledCache = Boolean.TRUE;
+        hardUnsupported = true;
+        try {
+            android.content.SharedPreferences sp = guardPref();
+            if (sp != null) {
+                sp.edit().remove(K_PENDING).putBoolean(K_DISABLED, true).commit();
+            }
+        } catch (Throwable ignore) {
+        }
+        log("SIGN-DISABLED " + why + "，本机永久停用 metasec");
     }
 
     /** 启动时调用：上个进程若死在 native 签名段，就地停用 metasec 并在日志里留证。 */
