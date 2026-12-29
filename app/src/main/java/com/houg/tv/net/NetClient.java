@@ -743,7 +743,7 @@ public final class NetClient {
         // 用户显式选档（非「自动」）时允许试 HEVC：ROM 谎报/查询失败会把 1080P 电视
         // 误判成「无 HEVC」，只留 H.264 的 360 档，用户看到的就是「锁 360、手动切没用」。
         // 运行期真正解失败过（hevcVetoed）则不再放行，避免反复黑屏。
-        final boolean hevcOk = !hevcVetoed && (allowUnsupported || deviceSupportsHevc());
+        final boolean hevcOk = hevcAcceptable(allowUnsupported);
         boolean ascending = false;
         if (!hevcOk) {
             List<Variant> avcOnly = new ArrayList<>();
@@ -3710,6 +3710,108 @@ public final class NetClient {
     }
 
     /**
+     * 取流编码自适应开关（32 位/弱解码器修复，默认开启）。
+     *
+     * <p>开启后：设备没有 HEVC 硬解（或运行期已否决 HEVC）时，取流不再强制
+     * {@code codec_type=1}（h265），改为先要 h264；只有设备真的能解 HEVC 才继续要 h265。
+     * 置 false 即完全回到改动前「无条件 h265」的行为——线上出问题时的单点回滚开关，
+     * 不需要改其它代码。
+     */
+    static final boolean CODEC_ADAPTIVE_ENABLED = true;
+
+    /** codec_type 实测取值：1 → h265（{@code gear_des_key} 写 {@code 2:h265_hvc1}），见 242cbd9。 */
+    private static final int CODEC_TYPE_H265 = 1;
+
+    /**
+     * h264 的 codec_type 取值：<b>服务端未公开、仓库内无实测记录，属未确认项</b>。
+     *
+     * <p>历史实测（242cbd9，2026-11-11）只覆盖 1→h265、3→bytevc1、2/4/0/5..9→bytevc2(VVC)，
+     * 且是在「只有 VVC 的剧集」上测的，不能据此断定 h264 的取值，所以这里不当成既成事实。
+     * 取 0 作候选，由 {@link #tryAvcFallbackInfo} 拿响应校验：只有服务端确实回了 H.264
+     * 档位才采用，否则自动再要一次 h265（等价于改动前）。现场校正只改这一处常量。
+     */
+    private static final int CODEC_TYPE_H264 = 0;
+
+    /** 要 h264 的那一跳单独缩短预算：拿不到就回退 h265，不让用户在探测上等两轮。 */
+    private static final long CODEC_H264_PROBE_BUDGET_MS = 6_000L;
+
+    /**
+     * 取流/选档共用的 HEVC 放行判定，口径与 {@link #sortVariantsForDevice} 完全一致：
+     * 运行期真解失败过（hevcVetoed）则不放行；用户显式选档（allowUnsupported）时
+     * 允许试本机探测判为不可用的编码。
+     */
+    private static boolean hevcAcceptable(boolean allowUnsupported) {
+        return !hevcVetoed && (allowUnsupported || deviceSupportsHevc());
+    }
+
+    /** 把取流地址里的 {@code codec_type} 改写成指定取值（没有该参数就追加）。 */
+    private static String codecTypeUrl(String url, int codecType) {
+        if (url == null || url.isEmpty()) return url;
+        String pair = "codec_type=" + codecType;
+        int at = url.indexOf("codec_type=");
+        if (at >= 0) {
+            int end = at + "codec_type=".length();
+            while (end < url.length() && Character.isDigit(url.charAt(end))) end++;
+            return url.substring(0, at) + pair + url.substring(end);
+        }
+        return url + (url.contains("?") ? "&" : "?") + pair;
+    }
+
+    /**
+     * 服务端返回的 {@code video_list} 里是否真有可直接播放的 H.264（非 HEVC、非 bytevc2）档位。
+     *
+     * <p>判据与 {@link #fallbackStreamModel} 里真正建 {@link Variant} 的条件对齐：编码要明确
+     * 是 AVC（{@code codec_type} 为空视为未知，不当作 AVC）、地址清洗后是 http(s)。
+     * 宁可判成「没有 h264」回退 h265，也不拿一个不确定的档位去播。
+     */
+    private static boolean hasAvcVariant(JSONObject videoList) {
+        if (videoList == null) return false;
+        for (java.util.Iterator<String> it = videoList.keys(); it.hasNext();) {
+            JSONObject v = videoList.optJSONObject(it.next());
+            if (v == null) continue;
+            String codec = v.optString("codec_type", "").toLowerCase();
+            if (codec.isEmpty() || isHevc(codec)) continue;
+            if (codec.contains("bytevc2") || codec.contains("bvc2")) continue;
+            String main = cleanUrl(v.optString("main_url", ""));
+            if (main.startsWith("https://") || main.startsWith("http://")) return true;
+        }
+        return false;
+    }
+
+    /** 解析 fallback 第二跳的响应体，取 {@code video_info.data}（缺失返回 null）。 */
+    private static JSONObject parseFallbackInfo(String text) throws Exception {
+        JSONObject info = new JSONObject(text).optJSONObject("video_info");
+        return info == null ? null : info.optJSONObject("data");
+    }
+
+    /**
+     * 设备无 HEVC 硬解时的 h264 探测：把 codec_type 改成 {@link #CODEC_TYPE_H264} 要一次，
+     * 响应里确实有 H.264 档位才算成功；否则（服务端不认这个取值 / 网络失败）返回 null，
+     * 由调用方回退 h265——保证改动在任何情况下都不比原来更差。
+     */
+    private JSONObject tryAvcFallbackInfo(String fallbackUrl, boolean allowUnsupported) {
+        try {
+            JSONObject info = parseFallbackInfo(getPlaybackText(
+                    codecTypeUrl(fallbackUrl, CODEC_TYPE_H264),
+                    System.currentTimeMillis() + CODEC_H264_PROBE_BUDGET_MS));
+            JSONObject videoList = info == null ? null : info.optJSONObject("video_list");
+            if (hasAvcVariant(videoList)) {
+                AppLog.INSTANCE.d(TAG, "HgTrace codec 选择 h264 原因=设备无 HEVC 硬解"
+                        + "（探测=" + hevcSupportedCache + " 否决=" + hevcVetoed
+                        + " 显式选档=" + allowUnsupported + "），codec_type="
+                        + CODEC_TYPE_H264 + " 返回了 H.264 档位");
+                return info;
+            }
+            AppLog.INSTANCE.d(TAG, "HgTrace codec 待回退 h265 原因=codec_type="
+                    + CODEC_TYPE_H264 + " 未返回 H.264 档位（服务端未认该取值）");
+        } catch (Exception e) {
+            AppLog.INSTANCE.d(TAG, "HgTrace codec 待回退 h265 原因=要 h264 失败 "
+                    + e.getMessage());
+        }
+        return null;
+    }
+
+    /**
      * 把取流地址里的 {@code codec_type} 改写成 1（h265_hvc1）。
      *
      * <p>实测（2026-11-11）：同一条 fallback 地址只改这一个参数，服务端就会换编码——
@@ -3791,12 +3893,25 @@ public final class NetClient {
      */
     private VideoModel fallbackStreamModel(String vid, JSONObject model, int maxHeight,
                                            boolean allowUnsupported) throws Exception {
-        String fallback = preferHevcCodec(resolveFallbackApi(model));
-        // 第二跳单独封顶：它不属于 App 通道预算，但也不能无限重试。
-        String text = getPlaybackText(fallback,
-                System.currentTimeMillis() + FALLBACK_TEXT_BUDGET_MS);
-        JSONObject info = new JSONObject(text).optJSONObject("video_info");
-        if (info != null) info = info.optJSONObject("data");
+        String fallbackUrl = resolveFallbackApi(model);
+        // 【32 位/弱解码器修复】取流编码按设备解码能力选：无 HEVC 硬解时先要 h264，
+        // 不再无条件 codec_type=1（h265）——否则服务端只回 HEVC 档，下游
+        // sortVariantsForDevice 剔完无档可选，32 位老盒子必然黑屏/INIT_FAILED。
+        // 要 h264 拿不到 H.264 档位时自动回退 h265，与改动前行为等价，不会更差。
+        JSONObject info = null;
+        if (CODEC_ADAPTIVE_ENABLED && !hevcAcceptable(allowUnsupported)) {
+            info = tryAvcFallbackInfo(fallbackUrl, allowUnsupported);
+        }
+        if (info == null) {
+            // 第二跳单独封顶：它不属于 App 通道预算，但也不能无限重试。
+            info = parseFallbackInfo(getPlaybackText(preferHevcCodec(fallbackUrl),
+                    System.currentTimeMillis() + FALLBACK_TEXT_BUDGET_MS));
+            boolean hevcWanted = !CODEC_ADAPTIVE_ENABLED || hevcAcceptable(allowUnsupported);
+            AppLog.INSTANCE.d(TAG, "HgTrace codec 选择 h265 原因=" + (hevcWanted
+                    ? (hevcVetoed ? "运行期已否决 HEVC，但服务端只有 HEVC 可要"
+                            : "设备支持 HEVC 硬解")
+                    : "设备无 HEVC 硬解且服务端未给 h264，退回原行为"));
+        }
         if (info == null) throw new Exception("没有播放资源");
         JSONObject videoList = info.optJSONObject("video_list");
         if (videoList == null) throw new Exception("没有可用清晰度");
