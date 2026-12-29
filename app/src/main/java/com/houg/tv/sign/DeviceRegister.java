@@ -97,15 +97,27 @@ public final class DeviceRegister {
             "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
                     + "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
 
-    /** 与 SignedRequest 固定 query 画像保持一致（注册与业务请求须是同一台“设备”）。 */
-    private static final String PROFILE_MODEL = "25053RT47C";
-    private static final String PROFILE_BRAND = "Redmi";
-    private static final String PROFILE_MANUFACTURER = "Xiaomi";
+    /**
+     * 与 SignedRequest 固定 query 画像保持一致（注册与业务请求须是同一台“设备”）。
+     *
+     * <p>2026-12-29：型号/品牌/厂商/系统版本/系统 API/分辨率/dpi 这 7 项不再在这里写死。
+     * 原来注册 header 固定报 25053RT47C / Redmi / Xiaomi / 16 / 36 / 1280*2772 / 520，
+     * 注册出来的身份从一开始就和本机硬件（以及 v5 取流通道报的真机值）互相矛盾——
+     * 线上表现为「失败设备普遍上报大屏机顶盒却自称红米手机」，详见
+     * docs/qa/32bit/real-device-fields.md。现在统一走 {@link RealDeviceFields} 的真机取值口；
+     * 旧值留在 {@code RealDeviceFields.LEGACY_*}，只供 {@code TRUE_DEVICE_FIELDS_ALWAYS=false}
+     * 回滚时返回。
+     *
+     * <p>仍保留写死的两项，且都**不是**本机硬件事实：
+     * <ul>
+     *   <li>{@link #PROFILE_CPU_ABI}：刻意声明 arm64-v8a。线上纯 32 位电视实测
+     *       host_abi/cpu_abi=armeabi-v7a 一律 200 空体，改回真机值会直接废掉出流
+     *       （见 NetClient 取流处的同款注释）；</li>
+     *   <li>{@link #PROFILE_DRAGON_DEVICE_TYPE}：面向服务的设备类型声明（phone/pad），
+     *       与屏幕像素无关。</li>
+     * </ul>
+     */
     private static final String PROFILE_CPU_ABI = "arm64-v8a";
-    private static final String PROFILE_OS_VERSION = "16";   // 必须字符串
-    private static final int PROFILE_OS_API = 36;
-    private static final String PROFILE_RESOLUTION = "1280*2772";
-    private static final int PROFILE_DPI = 520;
     /** 与播放画像（PlaybackSigner/SignedRequest）保持一致：注册时声明为手机端。 */
     private static final String PROFILE_DRAGON_DEVICE_TYPE = "phone";
 
@@ -343,15 +355,16 @@ public final class DeviceRegister {
         header.put("git_hash", "3a88f4e");
         header.put("release_build", "b5e187f");
         header.put("os", "Android");
-        header.put("os_version", PROFILE_OS_VERSION); // 字符串！
-        header.put("os_api", PROFILE_OS_API);
-        header.put("device_model", PROFILE_MODEL);
-        header.put("device_brand", PROFILE_BRAND);
-        header.put("device_manufacturer", PROFILE_MANUFACTURER);
+        // 硬件字段恒取真机值（见类上 PROFILE_* 注释与 docs/qa/32bit/real-device-fields.md）。
+        header.put("os_version", RealDeviceFields.osVersion()); // 字符串！
+        header.put("os_api", RealDeviceFields.osApiInt());
+        header.put("device_model", RealDeviceFields.model());
+        header.put("device_brand", RealDeviceFields.brand());
+        header.put("device_manufacturer", RealDeviceFields.manufacturer());
         header.put("cpu_abi", PROFILE_CPU_ABI);
-        header.put("density_dpi", PROFILE_DPI);
-        header.put("display_density", "xxhdpi");
-        header.put("resolution", PROFILE_RESOLUTION);
+        header.put("density_dpi", RealDeviceFields.dpiInt());
+        header.put("display_density", RealDeviceFields.densityClass());
+        header.put("resolution", RealDeviceFields.resolution());
         header.put("language", "zh");
         header.put("timezone", 8);
         header.put("access", "wifi");
@@ -382,6 +395,11 @@ public final class DeviceRegister {
         header.put("is_system_app", 0);
         header.put("sdk_flavor", "china");
         header.put("guest_mode", 0);
+        // 身份日志（HgIdent）：注册是「这台设备是谁」的第一次声明，必须留一行，
+        // 线上才能比对「注册时的硬件值」与「取流 query 的硬件值」是不是同一台机器。
+        // 注册本身很便宜（缓存 + 60s 冷却），这里不做去重，每次注册都写。
+        RealDeviceFields.stamp(null,
+                RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS ? "real" : "fake");
 
         JSONObject root = new JSONObject();
         root.put("magic_tag", "ss_app_log");

@@ -2407,6 +2407,9 @@ public final class NetClient {
                 profile.put("pv_player", "74532");
                 profile.put("compliance_status", "0");
             }
+            // 诊断请求同样不许自报假硬件：原来这段只把型号/品牌/系统版本改成真机，
+            // resolution/dpi 还是假档案的 1280*2772/520，一台机顶盒在诊断里自称红米手机。
+            com.houg.tv.sign.RealDeviceFields.stamp(profile, "real");
             byte[] body = official ? officialBody(vid) : buildV5Body(vid).toString().getBytes(UTF8);
             byte[] gz = gzip(body);
             String url = official
@@ -2639,14 +2642,23 @@ public final class NetClient {
         }
         if (flavor == 1) {
             // 自愈档案：与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
-            profile.put("device_type", "25053RT47C");
-            profile.put("device_brand", "Redmi");
-            profile.put("os_version", "16");
-            profile.put("os_api", "36");
-            profile.put("host_abi", "arm64-v8a");
-            profile.put("resolution", "1280*2772");
-            profile.put("dpi", "520");
-            profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
+            //
+            // ★ 2026-12-29：整组硬件字段覆写只在回滚态（TRUE_DEVICE_FIELDS_ALWAYS=false）
+            //   保留。开关打开后本分支不再碰 device_type/brand/os_version/os_api/
+            //   resolution/dpi/rom_version —— 「假档案」只剩渠道/版本/会话类字段
+            //   （channel、version_*、pv_player 等，见 defaultDeviceProfile），与真机
+            //   硬件不再自相矛盾。param-mine.md 里周期性插入的 25053RT47C / 1280*2772 /
+            //   dpi 520 模板，线上就是这条分支发出去的。
+            if (!com.houg.tv.sign.RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS) {
+                profile.put("device_type", "25053RT47C");
+                profile.put("device_brand", "Redmi");
+                profile.put("os_version", "16");
+                profile.put("os_api", "36");
+                profile.put("host_abi", "arm64-v8a");
+                profile.put("resolution", "1280*2772");
+                profile.put("dpi", "520");
+                profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
+            }
         } else if (flavor == 2) {
             // 官方抓包档案：2026-11-27 从官方 7.4.5.32 抓到的 query 里独有的几个字段。
             profile.put("dragon_device_type", "pad");
@@ -2656,6 +2668,15 @@ public final class NetClient {
             profile.put("compliance_status", "0");
             profile.put("need_personal_recommend", "1");
         }
+        // 出门前的最后一道闸：硬件字段（型号/品牌/厂商/系统版本/API/分辨率/dpi/ROM）
+        // 一律用真机值覆盖档案，并打一行 HgIdent 身份日志。放在 flavor 分支之后，
+        // 保证任何自愈/镜像变体都盖不掉真机值（只覆盖档案里已有的键，不新增 query 参数，
+        // 所以协议面与改动前完全一致）。
+        com.houg.tv.sign.RealDeviceFields.stamp(profile,
+                flavor == 1
+                        ? (com.houg.tv.sign.RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS
+                        ? "mixed" : "fake")
+                        : "real");
 
         String finalUrl = url;
         LinkedHashMap<String, String> headers;
@@ -3154,6 +3175,10 @@ public final class NetClient {
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
         profile.put("host_abi", "arm64-v8a");
+        // v1 通道原来整份用假档案（分辨率/dpi/型号/系统版本全是 25053RT47C 那套），
+        // 与 v5 通道报的真机值互相打脸；这里用真机值盖章后再交给 signer
+        // （签名与实发参数始终同源，签名链本身不动）。
+        com.houg.tv.sign.RealDeviceFields.stamp(profile, "real");
         playbackSigner.updateDevice(profile);
 
         // 签名必须每次重算：ts/_rticket/随机数都在变，缓存即作废。
