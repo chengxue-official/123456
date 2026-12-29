@@ -25,47 +25,30 @@ import java.util.Map;
  */
 public final class PlaybackSigner {
 
-    public static final String VIDEO_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-                    + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-    public static final String APP_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+    /**
+     * 播放器 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），不再写死假机型。
+     *
+     * <p>历史值 {@code 25053RT47C / BP2A.250605.031.A3 / Android 16} 已收进
+     * {@code FakeProfile}，真实请求路径一律取本机 Build。
+     */
+    public static final String VIDEO_UA = com.houg.tv.net.RealProfile.videoUa();
+    public static final String APP_UA = com.houg.tv.net.RealProfile.appUa();
 
-    /** 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。 */
+    /**
+     * 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。
+     *
+     * <p>取值是 {@link com.houg.tv.net.FakeProfile#signingBaseline()}：签名对拍的固定
+     * 向量基线（{@code app/src/test/resources/signing.json} 那 12 条），所以不能改值。
+     * <b>真实请求路径拿到这份 map 后必须立刻用
+     * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖 8 个设备字段</b>，
+     * 推荐直接用 {@link com.houg.tv.net.RealProfile#playbackProfile()}。
+     */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
-        LinkedHashMap<String, String> m = new LinkedHashMap<>();
-        m.put("iid", "1905892595382586");
-        m.put("device_id", "1905892595378490");
-        m.put("ac", "wifi");
-        m.put("channel", "69310258a");
-        m.put("aid", "8662");
-        m.put("app_name", "novelread");
-        m.put("version_code", "74732");
-        m.put("version_name", "7.4.7.32");
-        m.put("device_platform", "android");
-        m.put("os", "android");
-        m.put("ssmix", "a");
-        m.put("device_type", "25053RT47C");
-        m.put("device_brand", "Redmi");
-        m.put("language", "zh");
-        m.put("os_api", "36");
-        m.put("os_version", "16");
-        m.put("manifest_version_code", "74732");
-        m.put("resolution", "1280*2772");
-        m.put("dpi", "520");
-        m.put("update_version_code", "74732");
-        m.put("host_abi", "arm64-v8a");
-        m.put("dragon_device_type", "phone");
-        m.put("pv_player", "74732");
-        m.put("compliance_status", "0");
-        m.put("need_personal_recommend", "1");
-        m.put("player_so_load", "1");
-        m.put("is_android_pad_screen", "0");
-        return m;
+        return com.houg.tv.net.FakeProfile.signingBaseline();
     }
 
-    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它）。 */
-    private static final Map<String, String> BUILTIN = defaultDeviceProfile();
+    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它；对拍基线，勿改值）。 */
+    private static final Map<String, String> BUILTIN = com.houg.tv.net.FakeProfile.signingBaseline();
 
     /** AesV3 用的 1024 字节替换盒。 */
     private static final byte[] SBOX = decode64(
@@ -268,11 +251,11 @@ public final class PlaybackSigner {
     }
 
     private String deviceType() {
-        return deviceValue("device_type", "25053RT47C");
+        return deviceValue("device_type", com.houg.tv.net.RealProfile.model());
     }
 
     private String deviceBrand() {
-        return deviceValue("device_brand", "Redmi");
+        return deviceValue("device_brand", com.houg.tv.net.RealProfile.brand());
     }
 
     private String versionName() {
