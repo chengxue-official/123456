@@ -22,8 +22,8 @@ android {
         // 閫傞厤 Android 5.0锛圓PI 21锛夊強浠ヤ笂锛欻G鐗囨簮涓?HEVC+CENC锛岄渶 API 21 璧风殑 HEVC 纭В鑳藉姏
         minSdk = 21
         targetSdk = 35
-        versionCode = 220
-        versionName = "2.1.6.4"
+        versionCode = 221
+        versionName = "2.1.7.0"
         val msVc = if (abiTarget == "64") 74732 else 74932
         val msVn = if (abiTarget == "64") "7.4.7.32" else "7.4.9.32"
         buildConfigField("int", "METASEC_VC", msVc.toString())

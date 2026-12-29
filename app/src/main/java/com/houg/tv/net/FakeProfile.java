@@ -1,5 +1,7 @@
 package com.houg.tv.net;
 
+import com.houg.tv.BuildConfig;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -80,6 +82,13 @@ public final class FakeProfile {
      * <p>历史值，<b>不得</b>当成请求档案用：真实请求路径拿到这份 map 后必须立刻用
      * {@link RealProfile#applyTo(Map)} 覆盖机型/系统/ABI/分辨率/ROM 这 8 个字段
      * （见 {@link RealProfile#playbackProfile()}）。保留原样是为了让签名对拍不漂移。
+     *
+     * <p>版本族（version_code / version_name / manifest_version_code /
+     * update_version_code / pv_player）<b>不再硬编码官方 64 位包的 747 版本号</b>，
+     * 改为从 {@link BuildConfig#METASEC_VC} / {@link BuildConfig#METASEC_VN} 派生：
+     * 32 位包自动取 749 版本（与注入的 749 so、UA、取流 query 同口径），
+     * 64 位包仍取 747 版本。原先是 32 位包里唯一还报 747 的地方，
+     * 会造成「同进程两套版本口径」。
      */
     public static LinkedHashMap<String, String> signingBaseline() {
         LinkedHashMap<String, String> m = new LinkedHashMap<>();
@@ -89,8 +98,8 @@ public final class FakeProfile {
         m.put("channel", "69310258a");
         m.put("aid", "8662");
         m.put("app_name", "novelread");
-        m.put("version_code", "74732");
-        m.put("version_name", "7.4.7.32");
+        m.put("version_code", String.valueOf(BuildConfig.METASEC_VC));
+        m.put("version_name", BuildConfig.METASEC_VN);
         m.put("device_platform", "android");
         m.put("os", "android");
         m.put("ssmix", "a");
@@ -99,13 +108,13 @@ public final class FakeProfile {
         m.put("language", "zh");
         m.put("os_api", OS_API);
         m.put("os_version", OS_VERSION);
-        m.put("manifest_version_code", "74732");
+        m.put("manifest_version_code", String.valueOf(BuildConfig.METASEC_VC));
         m.put("resolution", RESOLUTION);
         m.put("dpi", DPI);
-        m.put("update_version_code", "74732");
+        m.put("update_version_code", String.valueOf(BuildConfig.METASEC_VC));
         m.put("host_abi", HOST_ABI);
         m.put("dragon_device_type", "phone");
-        m.put("pv_player", "74732");
+        m.put("pv_player", String.valueOf(BuildConfig.METASEC_VC));
         m.put("compliance_status", "0");
         m.put("need_personal_recommend", "1");
         m.put("player_so_load", "1");
