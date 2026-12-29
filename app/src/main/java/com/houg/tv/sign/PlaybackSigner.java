@@ -25,11 +25,29 @@ import java.util.Map;
  */
 public final class PlaybackSigner {
 
-    public static final String VIDEO_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-                    + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-    public static final String APP_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+    /**
+     * 宿主版本号必须与包内注入的 metasec 世代一致（32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32）。
+     *
+     * <p>2026-12-29 32 位播放失败定位：注入的 dex+so 是 749 世代、{@code BuildConfig.METASEC_VC}
+     * 也是 74932（metasec 常规头已跟着变），但取流 UA 里仍写死 74732，同一次会话出现
+     * 「签名版本 74932 + UA 版本 74732」的前后矛盾，网关判版本不一致 → HTTP 200 空 body，
+     * 客户端重试到预算耗尽 → 播不了。64 位包两者都是 74732，所以不发作。
+     *
+     * <p>改为从 BuildConfig 派生：64 位包取值不变（行为零变化），32 位包自动跟随 74932。
+     */
+    private static final String MS_VERSION_CODE = String.valueOf(com.houg.tv.BuildConfig.METASEC_VC);
+    private static final String MS_VERSION_NAME = com.houg.tv.BuildConfig.METASEC_VN;
+
+    public static final String VIDEO_UA;
+    public static final String APP_UA;
+
+    static {
+        VIDEO_UA = "com.phoenix.read/" + MS_VERSION_CODE
+                + " (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
+                + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+        APP_UA = "com.phoenix.read/" + MS_VERSION_CODE
+                + " (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+    }
 
     /** 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。 */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
@@ -40,8 +58,8 @@ public final class PlaybackSigner {
         m.put("channel", "69310258a");
         m.put("aid", "8662");
         m.put("app_name", "novelread");
-        m.put("version_code", "74732");
-        m.put("version_name", "7.4.7.32");
+        m.put("version_code", MS_VERSION_CODE);
+        m.put("version_name", MS_VERSION_NAME);
         m.put("device_platform", "android");
         m.put("os", "android");
         m.put("ssmix", "a");
@@ -50,13 +68,13 @@ public final class PlaybackSigner {
         m.put("language", "zh");
         m.put("os_api", "36");
         m.put("os_version", "16");
-        m.put("manifest_version_code", "74732");
+        m.put("manifest_version_code", MS_VERSION_CODE);
         m.put("resolution", "1280*2772");
         m.put("dpi", "520");
-        m.put("update_version_code", "74732");
+        m.put("update_version_code", MS_VERSION_CODE);
         m.put("host_abi", "arm64-v8a");
         m.put("dragon_device_type", "phone");
-        m.put("pv_player", "74732");
+        m.put("pv_player", MS_VERSION_CODE);
         m.put("compliance_status", "0");
         m.put("need_personal_recommend", "1");
         m.put("player_so_load", "1");
