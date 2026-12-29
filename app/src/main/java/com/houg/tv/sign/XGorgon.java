@@ -45,8 +45,10 @@ public final class XGorgon {
         }
     }
 
+    /** 与包内注入的 metasec 世代一致（32 位 74932 / 64 位 74732），见 PlaybackSigner.MS_VERSION_CODE。 */
     public static final String USER_AGENT =
-        "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
+        "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC
+      + " (Linux; U; Android 16; zh_CN; 25053RT47C; "
       + "Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 "
       + "QuicVersion:c67e9834 2025-09-08)";
 

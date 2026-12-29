@@ -85,8 +85,10 @@ public final class DeviceRegister {
             "https://is.snssdk.com",
     };
 
+    /** 与包内注入的 metasec 世代一致（32 位 74932 / 64 位 74732）。 */
     private static final String REGISTER_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
+            "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC
+                    + " (Linux; U; Android 16; zh_CN; 25053RT47C; "
                     + "Build/BP2A.250605.031.A3)";
 
     /** ttEncrypt 魔数（6 字节）。 */
@@ -336,8 +338,8 @@ public final class DeviceRegister {
         header.put("aid", 8662);
         header.put("channel", "69310258a");
         header.put("package", "com.phoenix.read");
-        header.put("version_code", 74732);
-        header.put("app_version", "7.4.7.32");
+        header.put("version_code", com.houg.tv.BuildConfig.METASEC_VC);
+        header.put("app_version", com.houg.tv.BuildConfig.METASEC_VN);
         header.put("sdk_version", "3.7.0-rc.34-fanqie-xiaoshuo");
         header.put("sdk_target_version", 29);
         header.put("git_hash", "3a88f4e");

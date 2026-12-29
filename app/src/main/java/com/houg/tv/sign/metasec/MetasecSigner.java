@@ -63,8 +63,8 @@ public final class MetasecSigner {
             new java.util.concurrent.atomic.AtomicInteger();
 
     /** Official package version for PackageManager / ms.bd.c.q identity spoofing. */
-    public static volatile int officialVersionCode = 74732;
-    public static volatile String officialVersionName = "7.4.7.32";
+    public static volatile int officialVersionCode = com.houg.tv.BuildConfig.METASEC_VC;
+    public static volatile String officialVersionName = com.houg.tv.BuildConfig.METASEC_VN;
     /** Fallback Medusa tag10 fix switch (used only if MedusaFixer class is present). */
     public static volatile boolean MEDUSA_FIX_ENABLED = true;
     public static final String OFFICIAL_CERT_BASE64 = "MIIDQzCCAiugAwIBAgIEBw0StTANBgkqhkiG9w0BAQsFADBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMCAXDTIyMDYxNTA1Mjc0OVoYDzIxNDcwNTE2MDUyNzQ5WjBRMQswCQYDVQQGEwI4NjELMAkGA1UECBMCZ2QxCzAJBgNVBAcTAnN6MQswCQYDVQQKEwJmcTELMAkGA1UECxMCZnExDjAMBgNVBAMTBW5vdmVsMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuB1/uxDh/YLg6a0ebBuelHUpv29c0hOxTx26uEqpx3zVdp4qb3i0V4UPOQhrZEwxW/HYv+03fJik7al019Y9jbtjefpHPdichIYfGz/AUUINkzYgP/3zok0wLpLxantgslv/skYhq/QPH86ZoGKagIlzWU3wtyiTyFaZOdU/9Xt9AEgeglR5YXp1ofsQnMoQxnar2ri/++VXJQACjxobryWKz2zYmQnqgR4klQXc0tlz7KkkOmX18GAMhIXVHzySB31o4nm+QGo3sZv7np52ACcEZg6zjT0hx9cfBxwHm+YNB9npzPcnE+w/YwRDFefRwOWFGE8RIB+9lth9fB58nQIDAQABoyEwHzAdBgNVHQ4EFgQUUz9p4bQzfOciFlgs6PYFMu1UU3swDQYJKoZIhvcNAQELBQADggEBAIwwnLAY2vZI8udQ98Si4YrDUAYV6QoarYU/BynSEm1Mg/0zlyHDlsDz6Esdojn28RmMlruNSxAfFd0GyMQ78LicIl8l9wN+iNxmOAK9YodJRYQHLc6KXntrCFJsfzLdbUg27JXKEui+rC69tuwXuyJmXDVwq3zD0yY0kdbZVV9X4R9IiIgD/kAp7I6hnqDEPWRxlI/WgiIA2vhvJbRNrES4vmrh9cXnSfM1WTRB1gwOdS3HQqInYZrdQMuHMj+55Yhfkggjvik6QbqYMOKE/gqtt/DFzZYdLNHYcIDLYhItGU/qfoCx7vKHUsI64/FNx/dBgyeWKMu2ln4NgsOis0k=";
