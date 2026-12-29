@@ -76,10 +76,10 @@ public final class PlaybackSignerV5 {
     public static String ua(Map<String, String> profile) {
         return ascii(UA_TEMPLATE
                 .replace("%VC%", str(profile, "version_code",
-                        String.valueOf(com.houg.tv.BuildConfig.METASEC_VC)))
+                        PlaybackSigner.versionCodeStr()))
                 .replace("%OS%", str(profile, "os_version", "16"))
                 .replace("%MODEL%", str(profile, "device_type", "25053RT47C")),
-                "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC
+                "com.phoenix.read/" + PlaybackSigner.versionCodeStr()
                         + " (Linux; U; Android 16; zh_CN; 25053RT47C)");
     }
 
@@ -790,7 +790,7 @@ public final class PlaybackSignerV5 {
         byte[] querySm3 = sm3(queryBytes);
         byte[] f13 = hashF13(querySm3, bodyMd5, khronos);
         String version = versionName == null || versionName.isEmpty()
-                ? com.houg.tv.BuildConfig.METASEC_VN : versionName;
+                ? PlaybackSigner.msVersionName() : versionName;
         byte[] nonceBytes = new byte[18];
         for (int i = 0; i < 18; i++) {
             nonceBytes[i] = (byte) (randomSource.next32() & 255);

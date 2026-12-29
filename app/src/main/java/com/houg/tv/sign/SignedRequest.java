@@ -46,10 +46,10 @@ public final class SignedRequest {
         HttpUrl.Builder b = HttpUrl.parse(base + path).newBuilder();
         b.addQueryParameter("aid", "8662");
         b.addQueryParameter("app_name", "novelread");
-        b.addQueryParameter("version_code", String.valueOf(com.houg.tv.BuildConfig.METASEC_VC));
-        b.addQueryParameter("version_name", com.houg.tv.BuildConfig.METASEC_VN);
-        b.addQueryParameter("manifest_version_code", String.valueOf(com.houg.tv.BuildConfig.METASEC_VC));
-        b.addQueryParameter("update_version_code", String.valueOf(com.houg.tv.BuildConfig.METASEC_VC));
+        b.addQueryParameter("version_code", PlaybackSigner.versionCodeStr());
+        b.addQueryParameter("version_name", PlaybackSigner.msVersionName());
+        b.addQueryParameter("manifest_version_code", PlaybackSigner.versionCodeStr());
+        b.addQueryParameter("update_version_code", PlaybackSigner.versionCodeStr());
         b.addQueryParameter("channel", "update_64");
         b.addQueryParameter("device_platform", "android");
         b.addQueryParameter("os", "android");

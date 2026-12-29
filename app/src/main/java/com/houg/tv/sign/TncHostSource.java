@@ -172,8 +172,8 @@ public final class TncHostSource {
         sb.append("app=1&settings_time=0");
         sb.append("&_rticket=").append(System.currentTimeMillis());
         sb.append("&aid=8662&app_name=novelread&version_code=")
-                .append(com.houg.tv.BuildConfig.METASEC_VC)
-                .append("&version_name=").append(com.houg.tv.BuildConfig.METASEC_VN);
+                .append(PlaybackSigner.versionCodeStr())
+                .append("&version_name=").append(PlaybackSigner.msVersionName());
         sb.append("&device_platform=android&os=android&channel=update_64&language=zh");
         sb.append("&ac=wifi&ssmix=a");
         String dev = DeviceRegister.registered() ? DeviceRegister.deviceId() : "";

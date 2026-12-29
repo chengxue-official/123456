@@ -34,9 +34,37 @@ public final class PlaybackSigner {
      * 客户端重试到预算耗尽 → 播不了。64 位包两者都是 74732，所以不发作。
      *
      * <p>改为从 BuildConfig 派生：64 位包取值不变（行为零变化），32 位包自动跟随 74932。
+     *
+     * <p><b>版本串统一总开关</b>（集成分支为 fix/ua-version 补的开关，原分支是硬派生、无开关）。
+     *
+     * <p>true：请求头 / query / UA 的版本串全部从 {@code BuildConfig.METASEC_VC/VN} 派生
+     * （32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32）——与包内注入的 metasec 世代一致；
+     * false：整体回滚到 main 的硬编码 {@code 74732 / 7.4.7.32}（一键回滚，不用 revert）。
      */
-    private static final String MS_VERSION_CODE = String.valueOf(com.houg.tv.BuildConfig.METASEC_VC);
-    private static final String MS_VERSION_NAME = com.houg.tv.BuildConfig.METASEC_VN;
+    public static final boolean UA_VERSION_UNIFY = true;
+
+    /** 生效的版本号（int 语境：注册头 version_code / metasec 身份）。 */
+    private static final int MS_VC_INT = UA_VERSION_UNIFY
+            ? com.houg.tv.BuildConfig.METASEC_VC : 74732;
+
+    private static final String MS_VERSION_CODE = String.valueOf(MS_VC_INT);
+    private static final String MS_VERSION_NAME = UA_VERSION_UNIFY
+            ? com.houg.tv.BuildConfig.METASEC_VN : "7.4.7.32";
+
+    /** 版本号，int 语境（DeviceRegister 注册头 / MetasecSigner 身份伪造）。 */
+    public static int versionCodeInt() {
+        return MS_VC_INT;
+    }
+
+    /** 版本号，字符串语境（UA / query / 签名档案）。 */
+    public static String versionCodeStr() {
+        return MS_VERSION_CODE;
+    }
+
+    /** 版本名（7.4.x.32）。注意：本类另有一个实例方法 {@code private String versionName()}，故用 ms 前缀。 */
+    public static String msVersionName() {
+        return MS_VERSION_NAME;
+    }
 
     public static final String VIDEO_UA;
     public static final String APP_UA;
