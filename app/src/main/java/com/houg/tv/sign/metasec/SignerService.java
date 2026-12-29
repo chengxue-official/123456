@@ -38,6 +38,9 @@ public class SignerService extends Service {
     public static final String K_READY = "ready";
     public static final String K_APLIST = "aplist";
     public static final String K_ERR = "err";
+    /** 主进程当前身份：子进程的 prefs 缓存看不到主进程后写入的注册结果，必须靠消息带过来。 */
+    public static final String K_DID = "did";
+    public static final String K_IID = "iid";
 
     private static final String TAG = "MetasecPort";
 
@@ -103,7 +106,13 @@ public class SignerService extends Service {
             if (hb != null) {
                 for (String k : hb.keySet()) headers.put(k, hb.getString(k));
             }
+            // 主进程透传的身份优先：本进程 prefs 镜像可能还停在上次启动的状态。
+            String pushDid = in == null ? null : in.getString(K_DID);
+            String pushIid = in == null ? null : in.getString(K_IID);
+            if (pushDid != null && !pushDid.trim().isEmpty()) MetasecSigner.INJECT_DID = pushDid.trim();
+            if (pushIid != null && !pushIid.trim().isEmpty()) MetasecSigner.INJECT_IID = pushIid.trim();
             boolean inited = MetasecSigner.init(getApplicationContext());
+            logIdentity(url);
             out.putBoolean(K_READY, MetasecSigner.ready());
             out.putBoolean(K_APLIST, MetasecSigner.isApListReady());
             if (url == null) {
@@ -137,6 +146,44 @@ public class SignerService extends Service {
                 + " cost=" + (System.currentTimeMillis() - t0) + "ms"
                 + (out.getBoolean(K_OK) ? "" : " err=" + out.getString(K_ERR)));
         reply(msg, MSG_SIGN, out);
+    }
+
+    /**
+     * 把「子进程实际绑定的身份」和「URL 里携带的身份」并排打出来。
+     *
+     * <p>为什么要专门记这一条：v5 取流网关按 did 校验签名头，两边不一致时返回 200 空体，
+     * 客户端只看到「接口未返回有效数据」，现场无法区分是签名坏了还是身份错了。
+     */
+    private void logIdentity(String url) {
+        String did = "?", iid = "?", boundDid = "?", boundIid = "?";
+        boolean reg = false;
+        try {
+            reg = com.houg.tv.sign.DeviceRegister.registered();
+            did = com.houg.tv.sign.DeviceRegister.deviceId();
+            iid = com.houg.tv.sign.DeviceRegister.installId();
+            boundDid = MetasecSigner.boundDid();
+            boundIid = MetasecSigner.boundIid();
+        } catch (Throwable ignore) {
+        }
+        Log.i(TAG, "SIGNER-SVC identity reg=" + reg
+                + " did=" + did + " iid=" + iid
+                + " boundDid=" + boundDid + " boundIid=" + boundIid
+                + " urlDid=" + param(url, "device_id") + " urlIid=" + param(url, "iid"));
+    }
+
+    private static String param(String url, String key) {
+        if (url == null) return "-";
+        String p = key + "=";
+        int i = url.indexOf(p);
+        if (i < 0) return "-";
+        int s = i + p.length();
+        int e = s;
+        while (e < url.length()) {
+            char c = url.charAt(e);
+            if (c == '&' || c == '#') break;
+            e++;
+        }
+        return e > s ? url.substring(s, e) : "-";
     }
 
     private void reply(Message msg, int what, Bundle data) {

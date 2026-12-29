@@ -191,6 +191,16 @@ public final class MetasecIso {
                         }
                     }
                     in.putBundle(SignerService.K_HEADERS, hb);
+                    // 身份必须显式带过去：SharedPreferences 在子进程里是「进程启动那一刻」的快照，
+                    // 主进程注册完再写盘，子进程读到的仍是空的/旧值，于是绑占位 did、签名头与
+                    // URL 里的 did 不一致，网关给 200 空体（2.1.6.3 线上复现的就是这条）。
+                    try {
+                        if (com.houg.tv.sign.DeviceRegister.registered()) {
+                            in.putString(SignerService.K_DID, com.houg.tv.sign.DeviceRegister.deviceId());
+                            in.putString(SignerService.K_IID, com.houg.tv.sign.DeviceRegister.installId());
+                        }
+                    } catch (Throwable ignore) {
+                    }
                     req.setData(in);
                     req.replyTo = replyTo;
                     new Messenger(service).send(req);

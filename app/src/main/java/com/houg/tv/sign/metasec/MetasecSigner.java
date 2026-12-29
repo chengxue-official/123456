@@ -287,6 +287,11 @@ public final class MetasecSigner {
         return boundDid;
     }
 
+    /** native 侧当前绑定的 install_id（与 URL 里的 iid 比对用）。 */
+    public static String boundIid() {
+        return boundIid;
+    }
+
     private static String currentDid() {
         String inject = INJECT_DID;
         if (inject != null && !inject.trim().isEmpty()) return inject.trim();
