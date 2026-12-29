@@ -1896,7 +1896,9 @@ public final class MetasecSigner {
                 || s.startsWith("HgIdent")
                 // 32 位取流 is_64_* 三参数（fix/is64-params）：这一行是「到底发了什么」的唯一
                 // 现场证据，必须进 applog.txt。
-                || s.startsWith("HgIs64");
+                || s.startsWith("HgIs64")
+                // UA 对拍日志（同 RealDeviceFields，前缀 HgUa）：UA 与 query 是否同源一眼可见。
+                || s.startsWith("HgUa");
     }
 
     /**

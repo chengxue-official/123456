@@ -12,6 +12,7 @@ import com.houg.tv.sign.HostPool;
 import com.houg.tv.sign.MediaCrypto;
 import com.houg.tv.sign.PlaybackSigner;
 import com.houg.tv.sign.PlaybackSignerV5;
+import com.houg.tv.sign.RealDeviceFields;
 import com.houg.tv.sign.SignConfig;
 import com.houg.tv.sign.SignedRequest;
 import com.houg.tv.util.AppLog;
@@ -4074,16 +4075,12 @@ public final class NetClient {
         h.put("lc", "101");
         h.put("passport-sdk-version", "5051452");
         h.put("sdk-version", "2");
+        // ★ 合并裁决（fix/ua-consistency × 统一档案实验）：两层开关都保留。
+        //   UNIFY_PROFILE 开 → 统一档案的 metasec 常规头 UA（原行为）；关 → RealDeviceFields.metasecUa()
+        //   （内部再受 UA_CONSISTENT 控制，关掉即回到改动前的整串拼接）。
         h.put("user-agent", DeviceProfile.UNIFY_PROFILE
                 ? DeviceProfile.get().userAgentSimple()
-                : "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
-                        + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE,
-                                com.houg.tv.net.RealProfile.osVersion())
-                        + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL,
-                                com.houg.tv.net.RealProfile.model())
-                        + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY,
-                                com.houg.tv.net.RealProfile.buildId())
-                        + ";tt-ok/3.12.13.20)");
+                : RealDeviceFields.metasecUa());
         h.put("x-tt-store-region", "cn-hb");
         h.put("x-tt-store-region-src", "did");
         h.put("x-vc-bdturing-sdk-version", "4.0.3.cn");
@@ -4322,6 +4319,15 @@ public final class NetClient {
         if (khronos != null) {
             req.headers.put("x-medusa", playbackSigner.medusa(req.url, payload, Integer.parseInt(khronos)));
         }
+        // UA 与 query 必须同源：PlaybackSigner 内部常量保持零改动（它是纯 JDK 回归件，
+        // 不能引 android.os.Build），这里在发出前把同一条头覆盖成真机 UA——
+        // 只换取值来源，头的名字、份数、签名输入（gorgon/argus/medusa 都不含 UA）都不变。
+        // ★ 合并裁决（fix/ua-consistency × 统一档案实验）：UNIFY_PROFILE 开时用统一档案 UA
+        //   （原行为），关时用 RealDeviceFields.videoUa()（内部再受 UA_CONSISTENT 控制）。
+        //   这一句排在下面前三行之前：hgSigPairs 采的是「最终发出的头」，UA 必须先落定。
+        req.headers.put("User-Agent", DeviceProfile.UNIFY_PROFILE
+                ? DeviceProfile.get().userAgentCronet()
+                : RealDeviceFields.videoUa());
         // 归因上下文改用实际发出的 URL/头（query 里才有真正发出的 version_code）
         hg.url = req.url;
         hg.signer = hgSignerLabel(req.headers, false);
@@ -4953,9 +4959,11 @@ public final class NetClient {
                         : "&version_code=74332&version_name=7.4.3.32")
                 + "&count=" + count + "&offset=0";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                // ★ 合并裁决：UNIFY_PROFILE 决定用不用统一档案 UA，UA_CONSISTENT 决定
+                //   「档案/真机 UA 是否与 query 同源」，两个实验各留一层。
                 .header("User-Agent", DeviceProfile.UNIFY_PROFILE
                         ? DeviceProfile.get().userAgentCronet()
-                        : PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
+                        : RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -4995,9 +5003,11 @@ public final class NetClient {
         String url = "https://api5-normal-lq.fqnovel.com/passport/account/info/v2/"
                 + "?aid=8662&app_name=novelread&device_platform=android&language=zh";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                // ★ 合并裁决：UNIFY_PROFILE 决定用不用统一档案 UA，UA_CONSISTENT 决定
+                //   「档案/真机 UA 是否与 query 同源」，两个实验各留一层。
                 .header("User-Agent", DeviceProfile.UNIFY_PROFILE
                         ? DeviceProfile.get().userAgentCronet()
-                        : PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
+                        : RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -5058,9 +5068,11 @@ public final class NetClient {
                 + "&book_type=2"
                 + "&count=" + count + "&offset=" + offset;
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                // ★ 合并裁决：UNIFY_PROFILE 决定用不用统一档案 UA，UA_CONSISTENT 决定
+                //   「档案/真机 UA 是否与 query 同源」，两个实验各留一层。
                 .header("User-Agent", DeviceProfile.UNIFY_PROFILE
                         ? DeviceProfile.get().userAgentCronet()
-                        : PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
+                        : RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -5859,9 +5871,10 @@ public final class NetClient {
             }
             try {
                 Request req = new Request.Builder().url(url)
+                        // ★ 合并裁决：同上，统一档案开关在外、UA 同源开关在内。
                         .header("User-Agent", DeviceProfile.UNIFY_PROFILE
                                 ? DeviceProfile.get().userAgentCronet()
-                                : PlaybackSigner.VIDEO_UA)
+                                : RealDeviceFields.videoUa())
                         .header("Accept-Language", "zh-CN,zh;q=0.9")
                         .get()
                         .build();

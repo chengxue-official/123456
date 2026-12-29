@@ -98,9 +98,13 @@ public final class TncHostSource {
             OkHttpClient client = HttpClientProvider.INSTANCE.get();
             Request req = new Request.Builder()
                     .url(SETTINGS_URL + buildQuery())
+                    // ★ 合并裁决（fix/ua-consistency × 统一档案实验）：两层开关都保留。
+                    //   UNIFY_PROFILE 开 → 统一档案 UA（原行为）；关 → RealDeviceFields.appUa()，
+                    //   后者再受 UA_CONSISTENT 控制。域名设置查询本来就跟注册/取流同源，
+                    //   这里不引入新的取值口。
                     .header("User-Agent", DeviceProfile.UNIFY_PROFILE
                             ? DeviceProfile.get().userAgentRegister()
-                            : PlaybackSigner.APP_UA)
+                            : RealDeviceFields.appUa())
                     .header("Accept", "application/json")
                     .build();
             String text;

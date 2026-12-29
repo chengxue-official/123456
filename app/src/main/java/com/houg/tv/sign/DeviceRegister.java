@@ -85,8 +85,18 @@ public final class DeviceRegister {
             "https://is.snssdk.com",
     };
 
-    /** 注册 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），版本串随 UA_VERSION_UNIFY 统一。 */
-    private static final String REGISTER_UA = com.houg.tv.net.RealProfile.registerUa();
+    /**
+     * 注册请求头 UA：与注册 body / query 的硬件字段同源（{@link RealDeviceFields#appUa()}）。
+     * 原来写死 "Android 16; zh_CN; 25053RT47C; Build/BP2A…"，与同一请求 body 里已换成真机的
+     * os_version/os_api/device_model/device_brand 自相矛盾（同一请求自称两块设备）。
+     *
+     * <p>★ 合并裁决（fix/ua-consistency × 统一档案实验）：UNIFY_PROFILE 开时仍先走统一档案 UA
+     * （原行为，{@link com.houg.tv.net.RealProfile#registerUa()}），否则走
+     * RealDeviceFields.appUa()；后者自身再受 {@link RealDeviceFields#UA_CONSISTENT} 控制。
+     */
+    private static final String REGISTER_UA = DeviceProfile.UNIFY_PROFILE
+            ? com.houg.tv.net.RealProfile.registerUa()
+            : RealDeviceFields.appUa();
 
     /** ttEncrypt 魔数（6 字节）。 */
     private static final byte[] MAGIC = {0x74, 0x63, 0x05, 0x10, 0x00, 0x00};
