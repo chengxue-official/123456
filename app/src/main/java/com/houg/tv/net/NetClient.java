@@ -49,6 +49,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -375,6 +376,29 @@ public final class NetClient {
      * 与搜索/详情用的旧 X-Gorgon 是两套：播放接口 2026-10-14 起只认完整签名链。
      */
     private final PlaybackSigner playbackSigner = new PlaybackSigner();
+
+    /* ==================== 取流归因汇总（HgReq / HgPlaySummary / HgEnv） ==================== */
+
+    /**
+     * 取流归因汇总开关。
+     *
+     * <p>true：每一轮取流 HTTP 只写一条 {@code HgReq ...} 键值行；进程启动写一条
+     * {@code HgEnv ...}；一集播放结束写一条 {@code HgPlaySummary ...}。原来「每步一条」的
+     * 请求/响应细节行（POST URL、HTTP len body、空 body 头、签名档位行）不再写。
+     *
+     * <p>false：完全回到改动前的日志（Hg* 一行不打，旧散行原样输出）。
+     *
+     * <p>字段里不含签名头内容、token、cookie、完整 URL：host 只留短标记 a/b/c…
+     * （取值规则与示例见 docs/qa/32bit/applog-enrich.md）。
+     */
+    static final boolean HG_REQ_SUMMARY = true;
+
+    /** 本集（一次播放会话）取流计数：以 HTTP 轮为单位，供 {@code HgPlaySummary} 汇总。 */
+    private final AtomicInteger hgOkCount = new AtomicInteger();
+    private final AtomicInteger hgEmptyCount = new AtomicInteger();
+    private final AtomicInteger hgErrCount = new AtomicInteger();
+    /** 本集最后一次实际生效的签名档位（metasec|builtin|none），播放结束时进总账。 */
+    private volatile String hgSignerUsed = "-";
 
     /* ---- 播放模型缓存（首播加速，2026-11-03） ---- */
 
@@ -1921,7 +1945,7 @@ public final class NetClient {
                         }
                         JSONObject json = null;
                         try {
-                            json = playbackPostV5(v5Url, v5Body, 0, deadline);
+                            json = playbackPostV5(v5Url, v5Body, 0, deadline, "v5");
                         } catch (Exception e) {
                             lastError = e;
                             networkErrorCount++;
@@ -1939,7 +1963,7 @@ public final class NetClient {
                             if (!spoofTried) {
                                 spoofTried = true;
                                 try {
-                                    JSONObject sp = playbackPostV5(v5Url, v5Body, 1, deadline);
+                                    JSONObject sp = playbackPostV5(v5Url, v5Body, 1, deadline, "v5");
                                     if (sp != null) {
                                         JSONObject spModel = extractVideoModel(sp, vid);
                                         if (spModel != null) {
@@ -1986,7 +2010,8 @@ public final class NetClient {
                 for (int r = 0; r <= EMPTY_BODY_RETRIES; r++) {
                     JSONObject json;
                     try {
-                        json = playbackPost(host + "/novel/player/multi_video_model/v1/", payload);
+                        json = playbackPost(host + "/novel/player/multi_video_model/v1/", payload,
+                                deadline, "v1");
                     } catch (Exception e) {
                         lastError = e;
                         networkErrorCount++; // BUG-105：真·网络错误，不是身份指纹
@@ -2492,7 +2517,7 @@ public final class NetClient {
                     String combo = "#" + idx + " body=" + (bi == 0 ? "official" : "ours")
                             + " 档案=" + flavor + " 域名=" + (OFFICIAL_PLAYBACK_URL.equals(u) ? "reading" : "config");
                     try {
-                        JSONObject j = playbackPostV5(u, body, flavor, deadline);
+                        JSONObject j = playbackPostV5(u, body, flavor, deadline, "rescue");
                         if (j == null) {
                             AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> EMPTY");
                             continue;
@@ -2550,7 +2575,7 @@ public final class NetClient {
             probed++;
             try {
                 byte[] body = gzip(buildV5Body(vid));
-                JSONObject json = playbackPostV5(url, body, 0, healDeadline);
+                JSONObject json = playbackPostV5(url, body, 0, healDeadline, "rescue");
                 JSONObject model = extractVideoModel(json, vid);
                 if (model != null) {
                     SignConfig.persist(candidate);
@@ -2570,11 +2595,13 @@ public final class NetClient {
     }
 
     private JSONObject playbackPostV5(String url, byte[] gzipPayload) throws Exception {
-        return playbackPostV5(url, gzipPayload, 0);
+        return playbackPostV5(url, gzipPayload, 0,
+                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS, "v5");
     }
 
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, boolean spoof) throws Exception {
-        return playbackPostV5(url, gzipPayload, spoof ? 1 : 0);
+        return playbackPostV5(url, gzipPayload, spoof ? 1 : 0,
+                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS, "v5");
     }
 
     /**
@@ -2589,15 +2616,16 @@ public final class NetClient {
      */
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor) throws Exception {
         return playbackPostV5(url, gzipPayload, flavor,
-                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS);
+                System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS, "v5");
     }
 
     /**
      * @param deadline 调用方（fetchVideoModel）的整条 App 通道总预算截止时刻。
      *                 metasec 的 AP 列表等待必须受它约束，否则「等就绪」会把预算吃光。
+     * @param route    归因用路由标记：v5（主路径）/ v1（兜底）/ rescue（自愈）
      */
-    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline)
-            throws Exception {
+    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline,
+                                      String route) throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
@@ -2722,29 +2750,37 @@ public final class NetClient {
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
                 && hasHeaderIgnoreCase(msHeaders, "X-Gorgon");
         crashTrace("签名完成 msSigned=" + msSigned);
+        String hgProfile = hgProfileLabel(flavor);
         if (msSigned) {
             finalUrl = msUrl;
             headers = mergeHeadersKeepFirst(msHeaders, msBase);
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=metasec headers=" + headers.size()
-                    + " pairs=" + msHeaders.size()
-                    + " boundDid=" + com.houg.tv.sign.metasec.MetasecSigner.boundDid()
-                    + " urlDid=" + profile.get("device_id"));
+            if (!HG_REQ_SUMMARY) {
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=metasec headers=" + headers.size()
+                        + " pairs=" + msHeaders.size()
+                        + " boundDid=" + com.houg.tv.sign.metasec.MetasecSigner.boundDid()
+                        + " urlDid=" + profile.get("device_id"));
+            }
         } else {
             // 回退可插拔签名链：自研 → 官方 dex → 官方 so（材料缺失自动回退）
             PlaybackSignerV5.Request req = com.houg.tv.sign.SignerChain.sign(url, profile, gzipPayload);
             finalUrl = req.url;
             headers = req.headers;
             String med = req.headers.get("x-medusa");
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
-                    + " (metasec 不可用) medusaLen=" + (med == null ? 0 : med.length()));
+            if (!HG_REQ_SUMMARY) {
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 signer=" + com.houg.tv.sign.SignerChain.activeBackend()
+                        + " (metasec 不可用) medusaLen=" + (med == null ? 0 : med.length()));
+            }
         }
+        // 归因口径：signer/pairs 取实际发出的那套头（只数个数，不输出内容）
+        String hgSigner = hgSignerLabel(headers, msSigned);
+        int hgPairs = msSigned ? msHeaders.size() : hgSigPairs(headers);
         // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
         if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(首发)")) return null;
         JSONObject first = null;
         V5BizException firstBiz = null;
         try {
             crashTrace("v5 首发请求发出");
-            first = playbackV5Send(finalUrl, headers, body);
+            first = playbackV5Send(finalUrl, headers, body, route, hgSigner, hgProfile, hgPairs, deadline);
             crashTrace("v5 首发返回 body=" + (first == null ? "null" : first.length()));
         } catch (V5BizException e) {
             // 业务码不再直接穿透：先判它是不是「签名/风控类」。
@@ -2790,7 +2826,8 @@ public final class NetClient {
                         LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
                         if (!budgetExhausted(deadline, SINGLE_SEND_MIN_MS,
                                 "v5Send(AP 就绪重签)")) {
-                            JSONObject again = playbackV5Send(msUrl, h2, body);
+                            JSONObject again = playbackV5Send(msUrl, h2, body, route,
+                                    "metasec", hgProfile, re == null ? 0 : re.size(), deadline);
                             if (again != null) {
                                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
                                 return again;
@@ -2821,7 +2858,8 @@ public final class NetClient {
                 if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(自研链重打)")) {
                     return null;
                 }
-                JSONObject second = playbackV5Send(alt.url, altHeaders, body);
+                JSONObject second = playbackV5Send(alt.url, altHeaders, body, route,
+                        hgSignerLabel(altHeaders, false), hgProfile, hgSigPairs(altHeaders), deadline);
                 if (second != null) {
                     AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 回退成功 signer="
                             + com.houg.tv.sign.SignerChain.activeBackend()
@@ -2910,8 +2948,10 @@ public final class NetClient {
      * 打一次 v5 取流请求。返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃），
      * 由调用方决定是换签名链重试还是走兜底。
      */
-    private JSONObject playbackV5Send(String finalUrl, Map<String, String> headers, byte[] body)
-            throws Exception {
+    private JSONObject playbackV5Send(String finalUrl, Map<String, String> headers, byte[] body,
+                                      String route, String signer, String profile, int pairs,
+                                      long deadline) throws Exception {
+        HgReq hg = new HgReq(route, signer, profile, pairs, deadline, finalUrl);
         Request.Builder rb = new Request.Builder().url(finalUrl);
         for (Map.Entry<String, String> e : headers.entrySet()) {
             rb.header(e.getKey(), e.getValue());
@@ -2921,44 +2961,67 @@ public final class NetClient {
             if (!cookie.isEmpty()) rb.header("Cookie", cookie);
         }
         rb.post(RequestBody.create(JSON_TYPE, body));
-        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 POST " + finalUrl);
-        try (Response resp = client.newCall(rb.build()).execute()) {
-            int code = resp.code();
-            byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
-            // 我们的常规头里写了 accept-encoding: gzip，而 OkHttp 只在它自己添加该头时
-            // 才做透明解压——手动设头后它把原始 gzip 字节原样交给调用方。不解压就会
-            // 把「已经放行」误判成「仍然空体」（JSON 解析抛异常 → 上层报无效数据）。
-            byte[] raw = bytes;
-            bytes = maybeGunzip(bytes);
-            String text = new String(bytes, UTF8);
-            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + raw.length
-                    + (raw.length != bytes.length ? "(gunzip " + bytes.length + ")" : "")
-                    + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
-            checkClockSkew(resp.header("Date"));
-            if (code != 200) {
-                throw new Exception("v5 播放接口 HTTP " + code);
-            }
-            if (text.isEmpty()) {
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body 头 | via=" + resp.header("via")
-                        + " | logid=" + resp.header("X-Tt-Logid")
-                        + " | ip=" + resp.header("x-request-ip")
-                        + " | origin=" + resp.header("X-Dsa-Origin-Status"));
-                return null;
-            }
-            JSONObject json = new JSONObject(text);
-            int bizCode = json.optInt("Code", json.optInt("code", 0));
-            if (bizCode != 0) {
-                // 官方取流不判 code==0（_metasec/port/ERR_STRINGS.md §5）：
-                // WorksVideoPlayerContentKt$loadVideoModel$2 同步拿到 data 后直接读
-                // data.videoModel，靠 response/data/videoModel is empty 三个异常兜底。
-                // 也就是「业务码非 0 但 data 有效」官方照常播放，而我方此前任何非 0
-                // 码都 throw，比官方更严，会把本可播放的响应白白丢掉。
-                if (!hasAnyVideoModel(json)) {
-                    throw new V5BizException(bizCode);
+        if (!HG_REQ_SUMMARY) {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 POST " + finalUrl);
+        }
+        try {
+            try (Response resp = client.newCall(rb.build()).execute()) {
+                int code = resp.code();
+                hg.httpCode = code;
+                byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                // 我们的常规头里写了 accept-encoding: gzip，而 OkHttp 只在它自己添加该头时
+                // 才做透明解压——手动设头后它把原始 gzip 字节原样交给调用方。不解压就会
+                // 把「已经放行」误判成「仍然空体」（JSON 解析抛异常 → 上层报无效数据）。
+                byte[] raw = bytes;
+                hg.rawLen = raw.length;
+                bytes = maybeGunzip(bytes);
+                hg.gzLen = hgGzLen(raw, bytes);
+                String text = new String(bytes, UTF8);
+                if (!HG_REQ_SUMMARY) {
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 -> HTTP " + code + " len=" + raw.length
+                            + (raw.length != bytes.length ? "(gunzip " + bytes.length + ")" : "")
+                            + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
                 }
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 业务码 " + bizCode + " 但 data 有效，按官方口径继续");
+                checkClockSkew(resp.header("Date"));
+                if (code != 200) {
+                    hg.failed = true;
+                    throw new Exception("v5 播放接口 HTTP " + code);
+                }
+                if (text.isEmpty()) {
+                    hg.empty = true;
+                    if (!HG_REQ_SUMMARY) {
+                        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body 头 | via=" + resp.header("via")
+                                + " | logid=" + resp.header("X-Tt-Logid")
+                                + " | ip=" + resp.header("x-request-ip")
+                                + " | origin=" + resp.header("X-Dsa-Origin-Status"));
+                    }
+                    return null;
+                }
+                JSONObject json = new JSONObject(text);
+                int bizCode = json.optInt("Code", json.optInt("code", 0));
+                hg.bizCode = bizCode;
+                if (bizCode != 0) {
+                    // 官方取流不判 code==0（_metasec/port/ERR_STRINGS.md §5）：
+                    // WorksVideoPlayerContentKt$loadVideoModel$2 同步拿到 data 后直接读
+                    // data.videoModel，靠 response/data/videoModel is empty 三个异常兜底。
+                    // 也就是「业务码非 0 但 data 有效」官方照常播放，而我方此前任何非 0
+                    // 码都 throw，比官方更严，会把本可播放的响应白白丢掉。
+                    if (!hasAnyVideoModel(json)) {
+                        hg.failed = true;
+                        throw new V5BizException(bizCode);
+                    }
+                    if (!HG_REQ_SUMMARY) {
+                        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 业务码 " + bizCode + " 但 data 有效，按官方口径继续");
+                    }
+                }
+                return json;
             }
-            return json;
+        } catch (Exception e) {
+            // 任何异常路径都在 finally 里落一条 HgReq（code/len 已填的用已填值）
+            hg.failed = true;
+            throw e;
+        } finally {
+            hgReqFinish(hg);
         }
     }
 
@@ -3146,7 +3209,9 @@ public final class NetClient {
      * 播放器签名通道：PlaybackSigner（branch-0 抖动 + 完整 Argus/Ladon + helios）+ 设备注册 Cookie。
      * 返回 null 表示「200 + 空 body」（网关挡掉），由调用方原地重试。
      */
-    private JSONObject playbackPost(String url, byte[] payload) throws Exception {
+    private JSONObject playbackPost(String url, byte[] payload, long deadline, String route)
+            throws Exception {
+        HgReq hg = new HgReq(route, "builtin", "fake", 0, deadline, url);
         // 播放接口用合并档案：内置 27 字段 + 注册下发的本机身份（device_id/iid）。
         Map<String, String> profile = PlaybackSigner.defaultDeviceProfile();
         String dev = DeviceRegister.deviceId();
@@ -3164,6 +3229,10 @@ public final class NetClient {
         if (khronos != null) {
             req.headers.put("x-medusa", playbackSigner.medusa(req.url, payload, Integer.parseInt(khronos)));
         }
+        // 归因上下文改用实际发出的 URL/头（query 里才有真正发出的 version_code）
+        hg.url = req.url;
+        hg.signer = hgSignerLabel(req.headers, false);
+        hg.pairs = hgSigPairs(req.headers);
         Request.Builder rb = new Request.Builder().url(req.url);
         for (Map.Entry<String, String> e : req.headers.entrySet()) {
             rb.header(e.getKey(), e.getValue());
@@ -3175,37 +3244,370 @@ public final class NetClient {
         }
         rb.post(RequestBody.create(JSON_TYPE, payload));
         AppLog.INSTANCE.setLastGorgon(req.headers.get("x-gorgon"));
-        AppLog.INSTANCE.d(TAG, "PLAYBACK POST " + req.url);
+        if (!HG_REQ_SUMMARY) {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK POST " + req.url);
+        }
 
-        try (Response resp = client.newCall(rb.build()).execute()) {
-            int code = resp.code();
-            byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
-            bytes = maybeGunzip(bytes);
-            String text = new String(bytes, UTF8);
-            AppLog.INSTANCE.d(TAG, "PLAYBACK -> HTTP " + code + " len=" + bytes.length
-                    + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
-            // 日志增强（C10）：服务端 Date 与本地时钟偏差过大时，签名 ts 会被判过期，
-            // 表现为 200 空 body / 业务码异常——把偏差记下来，避免再把时钟问题当身份问题查。
-            checkClockSkew(resp.header("Date"));
-            if (code != 200) {
-                throw new Exception("播放接口 HTTP " + code);
+        try {
+            try (Response resp = client.newCall(rb.build()).execute()) {
+                int code = resp.code();
+                hg.httpCode = code;
+                byte[] bytes = resp.body() == null ? new byte[0] : resp.body().bytes();
+                byte[] raw = bytes;
+                hg.rawLen = raw.length;
+                bytes = maybeGunzip(bytes);
+                hg.gzLen = hgGzLen(raw, bytes);
+                String text = new String(bytes, UTF8);
+                if (!HG_REQ_SUMMARY) {
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK -> HTTP " + code + " len=" + bytes.length
+                            + " body=" + (text.length() > 400 ? text.substring(0, 400) : text));
+                }
+                // 日志增强（C10）：服务端 Date 与本地时钟偏差过大时，签名 ts 会被判过期，
+                // 表现为 200 空 body / 业务码异常——把偏差记下来，避免再把时钟问题当身份问题查。
+                checkClockSkew(resp.header("Date"));
+                if (code != 200) {
+                    hg.failed = true;
+                    throw new Exception("播放接口 HTTP " + code);
+                }
+                if (text.isEmpty()) {
+                    // 空 body 时记录网关响应头：线上实证空响应是源站网关主动回 200+0 字节，
+                    // 记下 via / logid / 边缘 IP 才能判断用户被打到哪个节点、是否所有域名都空。
+                    hg.empty = true;
+                    if (!HG_REQ_SUMMARY) {
+                        AppLog.INSTANCE.d(TAG, "PLAYBACK 空 body 头 | via=" + resp.header("via")
+                                + " | logid=" + resp.header("X-Tt-Logid")
+                                + " | ip=" + resp.header("x-request-ip")
+                                + " | origin=" + resp.header("X-Dsa-Origin-Status")
+                                + " | timing=" + resp.header("Server-Timing"));
+                    }
+                    return null; // 网关挡掉：200 + 0 字节，必须当失败
+                }
+                JSONObject json = new JSONObject(text);
+                int bizCode = json.optInt("Code", json.optInt("code", 0));
+                hg.bizCode = bizCode;
+                if (bizCode != 0) {
+                    hg.failed = true;
+                    throw new Exception("播放接口业务码 " + bizCode);
+                }
+                return json;
             }
-            if (text.isEmpty()) {
-                // 空 body 时记录网关响应头：线上实证空响应是源站网关主动回 200+0 字节，
-                // 记下 via / logid / 边缘 IP 才能判断用户被打到哪个节点、是否所有域名都空。
-                AppLog.INSTANCE.d(TAG, "PLAYBACK 空 body 头 | via=" + resp.header("via")
-                        + " | logid=" + resp.header("X-Tt-Logid")
-                        + " | ip=" + resp.header("x-request-ip")
-                        + " | origin=" + resp.header("X-Dsa-Origin-Status")
-                        + " | timing=" + resp.header("Server-Timing"));
-                return null; // 网关挡掉：200 + 0 字节，必须当失败
+        } catch (Exception e) {
+            hg.failed = true;
+            throw e;
+        } finally {
+            hgReqFinish(hg);
+        }
+    }
+
+    /* ==================== 取流归因：HgReq / HgPlaySummary / HgEnv 实现 ==================== */
+
+    /** 一轮取流的归因上下文：一个 HTTP 请求对应一条 {@code HgReq}。 */
+    private static final class HgReq {
+        final String route;
+        final long deadline;
+        String signer;
+        String profile;
+        int pairs;
+        String url;
+        int httpCode;
+        int bizCode;
+        int rawLen = -1;
+        String gzLen = "-";
+        boolean empty;
+        boolean failed;
+        boolean emitted;
+
+        HgReq(String route, String signer, String profile, int pairs, long deadline, String url) {
+            this.route = route;
+            this.signer = signer;
+            this.profile = profile;
+            this.pairs = pairs;
+            this.deadline = deadline;
+            this.url = url;
+        }
+    }
+
+    /** 签名类头（只数个数，绝不输出内容）。 */
+    private static final String[] HG_SIG_HEADERS = {
+            "x-gorgon", "x-khronos", "x-helios", "x-medusa", "x-argus", "x-ladon", "x-bogus"
+    };
+
+    /**
+     * 一轮取流结束：计数 + 写一条 {@code HgReq}（开关关闭时只计数不写，旧散行原样）。
+     *
+     * <p>由发送方法的 finally 调用，保证「成功 / 200 空 body / 非 200 / 网络异常」
+     * 都只落一行，不重不漏。
+     */
+    private void hgReqFinish(HgReq r) {
+        if (r == null || r.emitted) return;
+        r.emitted = true;
+        if (r.failed) {
+            hgErrCount.incrementAndGet();
+        } else if (r.empty) {
+            hgEmptyCount.incrementAndGet();
+        } else {
+            hgOkCount.incrementAndGet();
+        }
+        if (!HG_REQ_SUMMARY) return;
+        try {
+            if (r.signer != null && !"none".equals(r.signer)) hgSignerUsed = r.signer;
+            String vc = hgQueryParam(r.url, "version_code");
+            String vn = hgQueryParam(r.url, "version_name");
+            if (vc == null || vc.isEmpty()) vc = String.valueOf(com.houg.tv.BuildConfig.METASEC_VC);
+            if (vn == null || vn.isEmpty()) vn = com.houg.tv.BuildConfig.METASEC_VN;
+            String code;
+            if (r.httpCode == 0) {
+                code = "-";
+            } else if (r.httpCode != 200) {
+                code = String.valueOf(r.httpCode);
+            } else {
+                code = String.valueOf(r.bizCode);
             }
-            JSONObject json = new JSONObject(text);
-            int bizCode = json.optInt("Code", json.optInt("code", 0));
-            if (bizCode != 0) {
-                throw new Exception("播放接口业务码 " + bizCode);
+            String left = r.deadline > 0 ? String.valueOf(budgetLeft(r.deadline)) : "-";
+            AppLog.INSTANCE.d(TAG, "HgReq vc=" + vc
+                    + " vn=" + vn
+                    + " abi=" + hgAbiShort() + "/proc" + (hgProc64() ? "64" : "32")
+                    + " profile=" + hgSafe(r.profile, "?")
+                    + " signer=" + hgSafe(r.signer, "none")
+                    + " pairs=" + r.pairs
+                    + " route=" + hgSafe(r.route, "v5")
+                    + " code=" + code
+                    + " len=" + (r.rawLen < 0 ? "-" : String.valueOf(r.rawLen))
+                    + " gz=" + r.gzLen
+                    + " host=" + hgHostMark(r.url)
+                    + " budgetLeft=" + left);
+        } catch (Throwable ignore) {
+            // 归因日志本身绝不影响取流
+        }
+    }
+
+    /** 解压后长度：无 gzip magic 时等于 raw；解压失败（原样返回）记 "-"。 */
+    private static String hgGzLen(byte[] raw, byte[] decoded) {
+        if (raw == null) return "-";
+        boolean gzipped = raw.length > 2 && raw[0] == 0x1f && raw[1] == (byte) 0x8b;
+        if (!gzipped) return String.valueOf(raw.length);
+        if (decoded == null || decoded == raw) return "-";
+        return String.valueOf(decoded.length);
+    }
+
+    /** 从实际发出去的 URL query 取参数：记录真正发出的 version_code/version_name。 */
+    private static String hgQueryParam(String url, String key) {
+        if (url == null || key == null) return null;
+        try {
+            int q = url.indexOf('?');
+            if (q < 0) return null;
+            String qs = url.substring(q + 1);
+            int hash = qs.indexOf('#');
+            if (hash >= 0) qs = qs.substring(0, hash);
+            for (String kv : qs.split("&")) {
+                int eq = kv.indexOf('=');
+                if (eq <= 0) continue;
+                if (!kv.substring(0, eq).equals(key)) continue;
+                return java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
             }
-            return json;
+        } catch (Throwable ignore) {
+        }
+        return null;
+    }
+
+    /** host 短标记：按取流候选地址/域名池次序给 a/b/c…，认不出时只留首段（≤10 字符）。 */
+    private static String hgHostMark(String url) {
+        String host = hgHostOf(url);
+        if (host.isEmpty()) return "-";
+        try {
+            List<String> v5 = EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl());
+            for (int i = 0; i < v5.size(); i++) {
+                if (host.equals(hgHostOf(v5.get(i)))) {
+                    return String.valueOf((char) ('a' + Math.min(i, 25)));
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        try {
+            int n = HostPool.size();
+            for (int i = 0; i < n; i++) {
+                if (host.equals(hgHostOf(HostPool.at(i)))) {
+                    return String.valueOf((char) ('a' + Math.min(i, 25)));
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        int dot = host.indexOf('.');
+        String head = dot > 0 ? host.substring(0, dot) : host;
+        return head.length() > 10 ? head.substring(0, 10) : head;
+    }
+
+    /** 只取 host（不含 scheme/path/query），供短标记匹配用。 */
+    private static String hgHostOf(String url) {
+        if (url == null) return "";
+        try {
+            String u = url;
+            int sp = u.indexOf("://");
+            if (sp >= 0) u = u.substring(sp + 3);
+            int end = u.length();
+            for (int i = 0; i < u.length(); i++) {
+                char c = u.charAt(i);
+                if (c == '/' || c == '?' || c == '#') {
+                    end = i;
+                    break;
+                }
+            }
+            String host = u.substring(0, end);
+            int at = host.indexOf('@');
+            if (at >= 0) host = host.substring(at + 1);
+            int colon = host.indexOf(':');
+            if (colon > 0) host = host.substring(0, colon);
+            return host;
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
+    /** 签名头对数（只用于归因计数）。 */
+    private static int hgSigPairs(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) return 0;
+        int n = 0;
+        for (String k : headers.keySet()) {
+            if (k == null) continue;
+            String lk = k.toLowerCase(Locale.US);
+            for (String s : HG_SIG_HEADERS) {
+                if (s.equals(lk)) {
+                    n++;
+                    break;
+                }
+            }
+        }
+        return n;
+    }
+
+    /** 签名档位标签：metasec（六头齐）/builtin（自研或 dex/so 链）/none。 */
+    private static String hgSignerLabel(Map<String, String> headers, boolean metasec) {
+        if (metasec) return "metasec";
+        return hgSigPairs(headers) > 0 ? "builtin" : "none";
+    }
+
+    /** 档案标签：v5 flavor 0 用本机真实 Build 值；flavor 1/2 与 v1 都是写死的假档案。 */
+    private static String hgProfileLabel(int flavor) {
+        return flavor == 0 ? "real" : "fake";
+    }
+
+    /** 进程实际 ABI（不是设备 ABI）：32 位进程就报 32 位表里的首项。 */
+    private static String hgProcessAbi() {
+        boolean p64 = hgProc64();
+        try {
+            String[] arr = p64 ? android.os.Build.SUPPORTED_64_BIT_ABIS
+                    : android.os.Build.SUPPORTED_32_BIT_ABIS;
+            if (arr != null) {
+                for (String a : arr) {
+                    if (a != null && !a.isEmpty()) return a;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return deviceHostAbi();
+    }
+
+    /** 短 ABI：v7a/v8a/x86/x86_64（日志里省字符，便于手机端肉眼比对）。 */
+    private static String hgAbiShort() {
+        String abi = hgProcessAbi();
+        if ("arm64-v8a".equals(abi)) return "v8a";
+        if ("armeabi-v7a".equals(abi)) return "v7a";
+        if ("armeabi".equals(abi)) return "v5te";
+        return abi == null || abi.isEmpty() ? "-" : abi;
+    }
+
+    /** 进程是否 64 位（API 23 之前一律按 32 位处理）。 */
+    private static boolean hgProc64() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 23) return android.os.Process.is64Bit();
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    /** kv 值净化：空白换下划线，避免一行式日志被拆词。 */
+    private static String hgSafe(String v, String def) {
+        if (v == null) return def;
+        String s = v.trim().replace(' ', '_').replace('\n', '_').replace('\r', '_');
+        return s.isEmpty() ? def : s;
+    }
+
+    /** 本集取流计数清零（PlayerActivity 每集起播前调用）。 */
+    public void hgSessionReset() {
+        hgOkCount.set(0);
+        hgEmptyCount.set(0);
+        hgErrCount.set(0);
+        hgSignerUsed = "-";
+    }
+
+    /**
+     * 一次播放结束时的总账行：取流轮数/结果分布 + 首帧耗时 + 解码格式 + 实际清晰度 +
+     * 本次生效的签名档位。开关关闭时返回 null（调用方据此不打）。
+     *
+     * @param firstFrameMs 起播到首帧渲染的毫秒数，-1 表示本次没出首帧
+     */
+    public String hgPlaySummary(long firstFrameMs, String codec, String resolution) {
+        if (!HG_REQ_SUMMARY) return null;
+        try {
+            int ok = hgOkCount.get();
+            int empty = hgEmptyCount.get();
+            int err = hgErrCount.get();
+            return "HgPlaySummary rounds=" + (ok + empty + err)
+                    + " ok=" + ok + " empty=" + empty + " err=" + err
+                    + " firstFrameMs=" + firstFrameMs
+                    + " codec=" + hgSafe(codec, "-")
+                    + " resolution=" + hgSafe(resolution, "-")
+                    + " signerUsed=" + hgSafe(hgSignerUsed, "-");
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
+    /**
+     * 进程启动时的环境行：vc/vn/ABI/位数/机型/内存/系统版本/安装时间。
+     * 只写一行、不读签名材料；开关关闭时返回 null。
+     */
+    public static String hgEnvLine() {
+        if (!HG_REQ_SUMMARY) return null;
+        try {
+            StringBuilder sb = new StringBuilder(160);
+            sb.append("HgEnv vc=").append(com.houg.tv.BuildConfig.VERSION_CODE)
+                    .append(" vn=").append(com.houg.tv.BuildConfig.VERSION_NAME)
+                    .append(" abi=").append(hgAbiShort())
+                    .append(" proc32=").append(hgProc64() ? "0" : "1")
+                    .append(" model=").append(hgSafe(android.os.Build.MODEL, "-"));
+            long totalMem = 0L;
+            try {
+                android.app.Application app = com.houg.tv.App.INSTANCE.getInstance();
+                android.app.ActivityManager am = (android.app.ActivityManager)
+                        app.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    totalMem = mi.totalMem;
+                }
+            } catch (Throwable ignore) {
+            }
+            sb.append(" ram=").append(totalMem > 0 ? String.valueOf(totalMem / (1024L * 1024L)) : "-")
+                    .append("MB")
+                    .append(" android=").append(hgSafe(android.os.Build.VERSION.RELEASE, "-"))
+                    .append('/').append(android.os.Build.VERSION.SDK_INT)
+                    .append(" installedAt=").append(hgInstalledAt());
+            return sb.toString();
+        } catch (Throwable t) {
+            return "HgEnv error=" + t.getClass().getSimpleName();
+        }
+    }
+
+    /** 安装时间（首次安装，yyyy-MM-dd）：区分「老用户升上来的包」与「刚装就报错」。 */
+    private static String hgInstalledAt() {
+        try {
+            android.app.Application app = com.houg.tv.App.INSTANCE.getInstance();
+            android.content.pm.PackageInfo pi = app.getPackageManager()
+                    .getPackageInfo(app.getPackageName(), 0);
+            return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(pi.firstInstallTime));
+        } catch (Throwable ignore) {
+            return "-";
         }
     }
 

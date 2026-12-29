@@ -51,6 +51,9 @@ object App {
         searchHistory = SearchHistory(app)
         // 开启日志文件持久化（全量、跨启动保留），必须在第一笔日志之前
         AppLog.attach(app)
+        // 取流归因：进程启动打一条环境行（HgEnv），云端拿到 applog 即可确认版本/ABI/机型。
+        // 开关在 NetClient.HG_REQ_SUMMARY，关掉返回 null 即不写。
+        NetClient.hgEnvLine()?.let { AppLog.d("HgEnv", it) }
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)
