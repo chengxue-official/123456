@@ -3,6 +3,7 @@ package com.houg.tv
 import android.app.Application
 import com.houg.tv.data.SearchHistory
 import com.houg.tv.data.WatchHistory
+import com.houg.tv.net.HevcVeto
 import com.houg.tv.net.HttpClientProvider
 import com.houg.tv.net.NetClient
 import com.houg.tv.sign.DeviceRegister
@@ -57,6 +58,9 @@ object App {
         // 取流归因：进程启动打一条环境行（HgEnv），云端拿到 applog 即可确认版本/ABI/机型。
         // 开关在 NetClient.HG_REQ_SUMMARY，关掉返回 null 即不写。
         NetClient.hgEnvLine()?.let { AppLog.d("HgEnv", it) }
+        // HEVC 解码否决持久化：扫上一次启动的日志判断是不是解码器把进程拖死的，
+        // 并载入已落盘的否决标记（冷启动后取流仍只挑 H.264）。必须在 AppLog.attach 之后。
+        HevcVeto.attach(app)
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)
