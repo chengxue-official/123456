@@ -26,7 +26,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>调用走 binder，子进程崩了主进程只收到 onServiceDisconnected，回 null 后走自研链；</li>
  *   <li>第 1 次死亡只做会话级规避（MetasecSigner.vetoThisSession，不落盘），
  *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；</li>
- *   <li>超时同样按死亡处理（子进程卡在 native 里和崩了没区别，不能拖住首播预算）。</li>
+ *   <li>超时也记一次死亡（子进程卡在 native 里同样不能拖住首播预算），但不做会话级否决：
+ *       超时可能只是慢机冷启动一次没等到，否决会让整段播放期都掉到自研链。</li>
  * </ul>
  */
 public final class MetasecIso {
@@ -39,7 +40,8 @@ public final class MetasecIso {
     private static final long BIND_TIMEOUT_MS = 2000L;
 
     /**
-     * 本轮会话熔断：任一次 binder 超时 / 子进程消失就置位，此后取流直接跳过原生。
+     * 本轮会话熔断：任一次子进程真的消失（binder-dead）就置位，此后取流直接跳过原生。
+     * 纯超时不置位——超时只进死亡台账，连续发生同样会走到停用（见 {@link #noteDeath}）。
      *
      * <p>为什么一次就够：单次死亡已经证明这台机器的 native 段不可靠；再拉一次子进程
      * 不会得到不同结果，只会把首播预算再烧 2.5s，并在 tombstone 里多留一具尸体。
@@ -337,10 +339,13 @@ public final class MetasecIso {
     private static void noteDeath(Context ctx, String stage, String why) {
         int n = deaths(ctx) + 1;
         lastReady = false;
-        // 一次「子进程真的死了/卡死」就够：本轮后续取流不再拉子进程（=「不足也不许崩」的熔断）。
+        // 一次「子进程真的死了」就够：本轮后续取流不再拉子进程（=「不足也不许崩」的熔断）。
         // bind-fail 不算：全新安装/刚被覆盖时 bindService 会短暂失败，那次没碰到 native，
         // 用计数（2 次落盘停用）兜住反复失败，别把一次瞬时故障升级成整场会话降级。
-        boolean subprocessTouched = "binder-dead".equals(why) || "timeout".equals(why);
+        // 纯超时不算「碰过 native」：超时只进死亡台账（n 照样 +1，到 MAX_DEATHS /
+        // SIGN_DEATH_LIMIT 一样升级、停用），否决权收窄到 binder-dead——理由见下面
+        // binder-dead 分支的注释（一次 2.5s 等待否决整场会话会把播放期压到 builtin 链）。
+        boolean subprocessTouched = "binder-dead".equals(why);
         if (subprocessTouched) {
             nativeVeto = true;
             vetoCount++;
