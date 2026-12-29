@@ -144,6 +144,125 @@ public final class MetasecSigner {
      */
     public static volatile boolean ISO_MODE = false;
 
+    // ------------------------------------------------------------ 三条护栏开关（可回滚）
+    // 线上 2.1.6.1(217)：MI PAD(q201)/Tegra K1 纯 32 位机型 21 次启动 21 次在取流前整进程
+    // 消失，0 条 signer= / POST 日志（docs/qa/32bit/restart-at-playback.md）。死点只有一个：
+    // 取流路径上 headless 的 native 签名段 SIGSEGV，Java 侧 try/catch 与
+    // UncaughtExceptionHandler 都抓不到。所以护栏不能是「catch 一下」，只能是
+    // 「把 native 关进别的进程 + 别在 32 位上推开新分支 + 崩过一次就别再拉」。
+
+    /**
+     * 主进程内禁止落 native：只有 :signer 子进程（SignerService）能执行 {@link #init}/
+     * {@link #sign}，主进程一律走 binder。置 false 恢复 2.1.6.x 的「谁先调谁执行」。
+     */
+    public static final boolean SIGN_IN_SUBPROCESS_ONLY = true;
+
+    /**
+     * 6 头硬门槛按 ABI 降级：64 位维持 Argus/Gorgon/Helios/Khronos/Ladon/Medusa 六头全在；
+     * 32 位放宽为「Medusa/Helios/Gorgon 三头非空即可发」，并且不再调用 2.1.2 从未用过的
+     * k3.a(100663297)——纯 32 位 native 上正是这条分支 SIGSEGV（该机型只产 5 头，
+     * 六头门槛必然把它推进去）。
+     */
+    public static final boolean PAIRS_GATE_ABI_AWARE = false;
+
+    /** 死亡升级：:signer 累计死亡到 {@link #SIGN_DEATH_LIMIT} 后，本会话永久跳过原生。 */
+    public static final boolean SIGN_DEATH_ESCALATE = true;
+
+    /** 死亡升级阈值（次）。与 MetasecIso.MAX_DEATHS 同值时：2 次既落盘停用，也当轮熔断。 */
+    public static final int SIGN_DEATH_LIMIT = 2;
+
+    /** 单次 binder 签名的硬上限：超了就当子进程卡死在 native 里，绝不烧掉首播预算。 */
+    public static final long SIGN_SUBPROCESS_TIMEOUT_MS = 2500L;
+
+    /**
+     * 32 位是否允许调用 k3.a(100663297) —— 默认 false（永不调用）。
+     *
+     * <p>与 {@link #PAIRS_GATE_ABI_AWARE} 分开是故意的，两个独立语义：
+     * <ul>
+     *   <li>{@code PAIRS_GATE_ABI_AWARE=false} + 本开关 false = 32 位完全不碰 native
+     *       （六头门槛原样，拿不到就回 null 走自研链，也不进死点分支）——这是 32 位机型
+     *       最保守的配置；</li>
+     *   <li>本开关 true = 恢复 2.1.6.x 的「32 位也敢调」，仅在确认 100663297 在 32 位上
+     *       安全时打开（目前没有任何证据支持，只会复现 SIGSEGV）。</li>
+     * </ul>
+     */
+    public static final boolean SIGN_ALLOW_32BIT_BRANCH_B = false;
+
+    /** ABI 判定缓存：0=未判 1=纯 32 位 2=有 64 位能力。 */
+    private static volatile int abi32Cache = 0;
+    /** :signer 进程判定缓存：-1=未判 0=否 1=是。 */
+    private static volatile int signerProcCache = -1;
+
+    /**
+     * 当前进程是不是 :signer 签名进程。
+     *
+     * <p>{@link #ISO_MODE} 由 SignerService.onCreate 置位，是权威信号；进程名判定用于兜住
+     * 「子进程还没进 onCreate 就被调」和「有人把 service 挪回主进程」两种走样配置——
+     * 后者一旦发生，native 就又回到主进程，护栏必须靠进程名自己认出来。
+     */
+    public static boolean inSignerProcess() {
+        if (ISO_MODE) return true;
+        int c = signerProcCache;
+        if (c >= 0) return c == 1;
+        boolean yes = false;
+        String name = null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                name = android.app.Application.getProcessName();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (name == null) {
+            try {
+                java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline");
+                byte[] buf = new byte[256];
+                int n = in.read(buf);
+                in.close();
+                if (n > 0) name = new String(buf, 0, n).trim();
+            } catch (Throwable ignore) {
+            }
+        }
+        if (name != null) yes = name.endsWith(":signer");
+        signerProcCache = yes ? 1 : 0;
+        log("HgIso proc=" + name + " signerProcess=" + yes);
+        return yes;
+    }
+
+    /**
+     * 是否按 32 位规则走（无 arm64 能力，或本进程就是 32 位）。
+     *
+     * <p>判定源与 adb 上看到的一致：Build.SUPPORTED_ABIS 就是 ro.product.cpu.abilist，
+     * Build.SUPPORTED_64_BIT_ABIS 为空 = 系统根本没有 64 位 ABI；有 64 位能力但我们的
+     * armeabi-v7a 包在跑 = Process.is64Bit() 为 false，即「进程位数是 32」。
+     */
+    public static boolean is32bitAbi() {
+        int c = abi32Cache;
+        if (c != 0) return c == 1;
+        boolean b32 = true;
+        boolean proc64 = false;
+        boolean dev64 = false;
+        try {
+            String[] a64 = android.os.Build.SUPPORTED_64_BIT_ABIS;
+            dev64 = a64 != null && a64.length > 0;
+            boolean canQueryProc = android.os.Build.VERSION.SDK_INT >= 23;
+            if (canQueryProc) {
+                try {
+                    proc64 = android.os.Process.is64Bit();
+                } catch (Throwable ignore) {
+                }
+            }
+            // API 21/22 没有 Process.is64Bit()：退回「设备无 64 位 ABI」这个近似。
+            b32 = !dev64 || (canQueryProc && !proc64);
+        } catch (Throwable t) {
+            log("HgAbi probe fail " + t);
+        }
+        abi32Cache = b32 ? 1 : 2;
+        log("HgAbi mode=" + (b32 ? "32bit" : "64bit")
+                + " abiList=" + java.util.Arrays.toString(android.os.Build.SUPPORTED_ABIS)
+                + " dev64=" + dev64 + " proc64=" + proc64);
+        return b32;
+    }
+
     /** 由主进程调用：本机判定 metasec 必崩，落盘停用（跨启动生效）。 */
     public static void disableOnThisDevice(String why) {
         signDisabledCache = Boolean.TRUE;
@@ -323,6 +442,14 @@ public final class MetasecSigner {
             hardUnsupported = true;
             return false;
         }
+        // 主进程不许碰 native：init 里 System.loadLibrary(JNI_OnLoad)+k3.a(16777219) 已经
+        // 踩进 native，32 位机型在这条路上同样有崩面。这里只拒绝执行，**不**置
+        // hardUnsupported —— supported() 还要留着让 NetClient 走 :signer 的 binder 路。
+        if (SIGN_IN_SUBPROCESS_ONLY && !inSignerProcess()) {
+            initError = "init suppressed in main process (SIGN_IN_SUBPROCESS_ONLY)";
+            log("HgIso deny call=init reason=subprocess-only");
+            return false;
+        }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
         // 若一直不重绑，native 头里嵌的 did 与 URL 里的 did 不一致，取流永远空体。
         final String wantDid = currentDid();
@@ -494,6 +621,13 @@ public final class MetasecSigner {
      */
     public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
         if (signDisabled()) return null;
+        // 最后一道闸：主进程直连 native 是本机唯一的「点播放就闪退」来源。
+        // 任何绕过 MetasecIso 的调用都在这里被打回，只留 logcat/AppLog 证据。
+        if (SIGN_IN_SUBPROCESS_ONLY && !inSignerProcess()) {
+            initError = "sign suppressed in main process (SIGN_IN_SUBPROCESS_ONLY)";
+            log("HgIso deny call=sign reason=subprocess-only");
+            return null;
+        }
         Method a = k3a;
         if (!initialized || a == null || url == null) return null;
         long hh = realHandle();
@@ -520,6 +654,7 @@ public final class MetasecSigner {
 
         // Official branch (a): http/https branch k3.a(50331649, 0, h5Handle, url, arrStrict)
         Map<String, String> mA = null;
+        log("sign official try=50331649");
         try {
             Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
             mA = pairsToMap(r, "official_50331649", System.currentTimeMillis());
@@ -534,7 +669,16 @@ public final class MetasecSigner {
 
         // Official branch (b): k3.a(100663297, 0, h5Handle, null, [...arrStrict, "URL", url])
         // Tried when (a) lacks X-Medusa or lacks any of the 6 official security headers.
+        // 纯 32 位 native 上这条分支是 SIGSEGV 死点（MI PAD 21/21 次启动全灭，且 2.1.2
+        // 从未调用过它）。默认 32 位一律不碰：拿不到三头就回 null，让上层落到自研链 ——
+        // 宁可空体，也不许整进程消失。要恢复旧行为见 SIGN_ALLOW_32BIT_BRANCH_B。
+        if (!SIGN_ALLOW_32BIT_BRANCH_B && is32bitAbi()) {
+            initError = "sign: 32bit skips k3.a(100663297)";
+            log("HgPairsGate branch=100663297 skipped reason=32bit-abi");
+            return null;
+        }
         try {
+            log("sign official try=100663297");
             Object r = a.invoke(null, 100663297, 0, hh, null, arrWithUrl);
             Map<String, String> mB = pairsToMap(r, "official_100663297", System.currentTimeMillis());
             if (isSecurity(mB)) {
@@ -547,7 +691,9 @@ public final class MetasecSigner {
         }
 
         // Never fall back to frameSign(33554442), monitor http_sign_gen_all(131074) or featureHash(0x2000006).
-        initError = "sign: no complete 6 security headers (official 50331649/100663297 only)";
+        initError = "sign: no complete security headers (need="
+                + (PAIRS_GATE_ABI_AWARE && is32bitAbi() ? "3of6@32bit" : "6of6@64bit")
+                + ", official 50331649 only)";
         log("sign FAILED official branches only: hasMedusaA=" + (mA != null && getHeaderIgnoreCase(mA, "X-Medusa") != null));
         return null;
     }
@@ -561,12 +707,40 @@ public final class MetasecSigner {
     /** Full 6 official security headers required (case-insensitive), must include Medusa & Helios. */
     private static boolean isSecurity(Map<String, String> m) {
         if (m == null) return false;
+        // ABI 感知降级：纯 32 位 native 只产 5 头（实测缺 Khronos 或 Ladon），六头硬门槛会
+        // 把请求顶进 k3.a(100663297) —— 那条分支在这类机型上必崩。32 位放宽成
+        // 「Medusa/Helios/Gorgon 三头非空」，与 NetClient 侧 msSigned 判定同源、口径一致。
+        if (PAIRS_GATE_ABI_AWARE && is32bitAbi()) {
+            boolean ok = nonEmptyHeader(m, "X-Medusa")
+                    && nonEmptyHeader(m, "X-Helios")
+                    && nonEmptyHeader(m, "X-Gorgon");
+            log("HgPairsGate mode=32bit-relaxed have=" + securityCount(m)
+                    + " need=3(medusa,helios,gorgon) ok=" + ok);
+            return ok;
+        }
         String[] req = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
         for (String n : req) {
-            String v = getHeaderIgnoreCase(m, n);
-            if (v == null || v.isEmpty()) return false;
+            if (!nonEmptyHeader(m, n)) {
+                log("HgPairsGate mode=64bit-strict have=" + securityCount(m) + " miss=" + n);
+                return false;
+            }
         }
         return true;
+    }
+
+    private static boolean nonEmptyHeader(Map<String, String> m, String name) {
+        String v = getHeaderIgnoreCase(m, name);
+        return v != null && !v.isEmpty();
+    }
+
+    /** 6 个官方安全头里有几个非空（只用于日志计数）。 */
+    private static int securityCount(Map<String, String> m) {
+        String[] names = {"X-Argus", "X-Gorgon", "X-Helios", "X-Khronos", "X-Ladon", "X-Medusa"};
+        int n = 0;
+        for (String s : names) {
+            if (nonEmptyHeader(m, s)) n++;
+        }
+        return n;
     }
 
     private static String getHeaderIgnoreCase(Map<String, String> m, String name) {
@@ -1009,7 +1183,11 @@ public final class MetasecSigner {
                 || s.startsWith("k3LoadedNative=") || s.startsWith("collectMode=")
                 || s.startsWith("dex FAIL") || s.startsWith("loadLibrary FAIL")
                 || s.startsWith("MSARM ") || s.startsWith("[ARM]") || s.startsWith("getToken ->")
-                || s.startsWith("SETTINGCONFIG ->") || s.startsWith("report(");
+                || s.startsWith("SETTINGCONFIG ->") || s.startsWith("report(")
+                // 护栏三件套（HgIso/HgAbi/HgPairsGate）必须进 applog.txt：现场只拿得到
+                // 用户上传的日志文件，logcat 是拿不到的；这三行就是「崩在哪个分支」的答案。
+                || s.startsWith("HgIso") || s.startsWith("HgAbi") || s.startsWith("HgPairsGate")
+                || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto");
     }
 
     /**
