@@ -602,8 +602,10 @@ public final class NetClient {
      * 取流归因汇总开关。
      *
      * <p>true：每一轮取流 HTTP 只写一条 {@code HgReq ...} 键值行；进程启动写一条
-     * {@code HgEnv ...}；一集播放结束写一条 {@code HgPlaySummary ...}。原来「每步一条」的
-     * 请求/响应细节行（POST URL、HTTP len body、空 body 头、签名档位行）不再写。
+     * {@code HgEnv ...}；一集播放写 {@code HgPlaySummary ...}（首帧 / 正常结束 / 失败退出
+     * 三处各一条，口径见 {@link #hgPlaySummary(String, String, long, String, String)}）。
+     * 原来「每步一条」的请求/响应细节行（POST URL、HTTP len body、空 body 头、签名档位行）
+     * 不再写。
      *
      * <p>false：完全回到改动前的日志（Hg* 一行不打，旧散行原样输出）。
      *
@@ -4413,10 +4415,13 @@ public final class NetClient {
             String left = r.deadline > 0 ? String.valueOf(budgetLeft(r.deadline)) : "-";
             AppLog.INSTANCE.d(TAG, "HgReq vc=" + vc
                     + " vn=" + vn
-                    + " abi=" + hgAbiShort() + "/proc" + (hgProc64() ? "64" : "32")
+                    + " abi=" + hgPackageAbi()
+                    + " abiList=" + hgAbiListSummary()
+                    + " proc32=" + (hgProc64() ? "0" : "1")
                     + " profile=" + hgSafe(r.profile, "?")
                     + " signer=" + hgSafe(r.signer, "none")
                     + " pairs=" + r.pairs
+                    + " apList=" + hgApListState(r.signer, r.pairs)
                     + " route=" + hgSafe(r.route, "v5")
                     + " code=" + code
                     + " len=" + (r.rawLen < 0 ? "-" : String.valueOf(r.rawLen))
@@ -4538,38 +4543,201 @@ public final class NetClient {
         return flavor == 0 ? "real" : "fake";
     }
 
-    /** 进程实际 ABI（不是设备 ABI）：32 位进程就报 32 位表里的首项。 */
-    private static String hgProcessAbi() {
-        boolean p64 = hgProc64();
+    /* ---------- 包 ABI 口径（判「32 位包 / 64 位包」，不是进程位数也不是 os.arch） ---------- */
+
+    /**
+     * 包（APK）实际采用的 ABI。
+     *
+     * <p><b>为什么不能再拿 {@code os.arch} 当包 ABI</b>：Houdini/ARM 翻译层上，32 位 ARM 包
+     * 跑在 x86 进程里，{@code os.arch=x86} 只是宿主指令集（现场 5559：{@code abi=x86 proc32=1}，
+     * 实际是 armeabi-v7a 的 32 位包），既不能说包是 x86 包，也判不出包位数。
+     *
+     * <p>解析顺序（进程内只解析一次，启动期 {@code HgEnv} 首次调用即完成）：
+     * <ol>
+     *   <li>Gradle 注入的 {@code BuildConfig.ABI_TARGET}（本项目按 abiTarget 只打一个 ABI：
+     *       {@code 32 → armeabi-v7a}、{@code 64 → arm64-v8a}，见 {@code app/build.gradle.kts} 的
+     *       {@code ndk.abiFilters}）；
+     *   <li>{@link android.content.pm.ApplicationInfo#primaryCpuAbi}：系统实际为该包选定的 ABI；
+     *   <li>{@code ro.product.cpu.abilist} 里的第一个 arm 项；
+     *   <li>{@code os.arch} 映射（最后兜底，仅当以上全空）。
+     * </ol>
+     */
+    static String hgPackageAbi() {
+        String cached = HG_PKG_ABI;
+        if (cached != null) return cached;
+        synchronized (NetClient.class) {
+            if (HG_PKG_ABI == null) HG_PKG_ABI = hgResolvePackageAbi();
+            return HG_PKG_ABI;
+        }
+    }
+
+    private static String hgResolvePackageAbi() {
+        // 1) BuildConfig 注入的打包目标：32 位包 = armeabi-v7a，64 位包 = arm64-v8a
         try {
-            String[] arr = p64 ? android.os.Build.SUPPORTED_64_BIT_ABIS
-                    : android.os.Build.SUPPORTED_32_BIT_ABIS;
-            if (arr != null) {
-                for (String a : arr) {
-                    if (a != null && !a.isEmpty()) return a;
+            String byTarget = hgAbiFromBuildTarget(com.houg.tv.BuildConfig.ABI_TARGET);
+            if (byTarget != null) return byTarget;
+        } catch (Throwable ignore) {
+            // 旧构建若没有该字段：落到 primaryCpuAbi
+        }
+        // 2) 系统为这个包选定的 ABI（Houdini 下 arm 包报 armeabi-v7a，而不是宿主的 x86）。
+        //    primaryCpuAbi 是 @hide 字段，只能反射读；Android 9+ 隐藏 API 限制下可能被拒，
+        //    失败就落到下一级，绝不影响取流。
+        try {
+            android.app.Application app = com.houg.tv.App.INSTANCE.getInstance();
+            if (app != null) {
+                android.content.pm.ApplicationInfo ai = app.getPackageManager()
+                        .getApplicationInfo(app.getPackageName(), 0);
+                if (ai != null) {
+                    java.lang.reflect.Field f = android.content.pm.ApplicationInfo.class
+                            .getField("primaryCpuAbi");
+                    Object v = f.get(ai);
+                    String p = hgTrimAbi(v instanceof String ? (String) v : null);
+                    if (p != null) return p;
                 }
             }
         } catch (Throwable ignore) {
         }
-        return deviceHostAbi();
+        // 3) 系统属性 ro.product.cpu.abilist 里第一个 arm 项
+        try {
+            String list = hgSystemProperty("ro.product.cpu.abilist");
+            for (String a : list.split(",")) {
+                String s = hgTrimAbi(a);
+                if (s != null && s.startsWith("arm")) return s;
+            }
+        } catch (Throwable ignore) {
+        }
+        // 4) 最后才用 os.arch（历史口径，仅兜底）
+        return hgAbiFromOsArch();
     }
 
-    /** 短 ABI：v7a/v8a/x86/x86_64（日志里省字符，便于手机端肉眼比对）。 */
-    private static String hgAbiShort() {
-        String abi = hgProcessAbi();
-        if ("arm64-v8a".equals(abi)) return "v8a";
-        if ("armeabi-v7a".equals(abi)) return "v7a";
-        if ("armeabi".equals(abi)) return "v5te";
-        return abi == null || abi.isEmpty() ? "-" : abi;
+    /** BuildConfig.ABI_TARGET → 包 ABI；无法识别返回 null（交给下一级）。 */
+    private static String hgAbiFromBuildTarget(String target) {
+        if (target == null) return null;
+        String t = target.trim();
+        if (t.isEmpty()) return null;
+        if ("32".equals(t) || "v7a".equalsIgnoreCase(t) || "arm".equalsIgnoreCase(t)) {
+            return "armeabi-v7a";
+        }
+        if ("64".equals(t) || "v8a".equalsIgnoreCase(t)) return "arm64-v8a";
+        return hgIsKnownAbi(t) ? t : null;
     }
 
-    /** 进程是否 64 位（API 23 之前一律按 32 位处理）。 */
+    /** ABI 字符串净化：空白/未知值一律当没有。 */
+    private static String hgTrimAbi(String abi) {
+        if (abi == null) return null;
+        String s = abi.trim();
+        return s.isEmpty() || !hgIsKnownAbi(s) ? null : s;
+    }
+
+    private static boolean hgIsKnownAbi(String s) {
+        return "arm64-v8a".equals(s) || "armeabi-v7a".equals(s) || "armeabi".equals(s)
+                || "x86".equals(s) || "x86_64".equals(s) || "mips".equals(s)
+                || "mips64".equals(s) || "riscv64".equals(s);
+    }
+
+    /** os.arch → 包 ABI（仅兜底；Houdini 下这里是宿主架构，不能直接当结论）。 */
+    private static String hgAbiFromOsArch() {
+        try {
+            String arch = System.getProperty("os.arch", "");
+            String a = arch == null ? "" : arch.toLowerCase(Locale.US);
+            if (a.contains("aarch64") || a.contains("arm64")) return "arm64-v8a";
+            if (a.startsWith("arm")) return "armeabi-v7a";
+            if (a.contains("x86_64") || a.contains("amd64")) return "x86_64";
+            if (a.contains("x86") || a.contains("i386") || a.contains("i686")) return "x86";
+        } catch (Throwable ignore) {
+        }
+        return "-";
+    }
+
+    /**
+     * 设备支持 ABI 列表的摘要（最多取 4 项，多出的记 {@code ,+N}）。
+     * 用来一眼看清「宿主是 x86、但设备同时支持 arm」这类现场。
+     */
+    static String hgAbiListSummary() {
+        String cached = HG_ABI_LIST;
+        if (cached != null) return cached;
+        String summary = hgBuildAbiListSummary();
+        HG_ABI_LIST = summary;
+        return summary;
+    }
+
+    private static String hgBuildAbiListSummary() {
+        try {
+            String[] abis = android.os.Build.SUPPORTED_ABIS;
+            if (abis == null || abis.length == 0) {
+                String prop = hgSystemProperty("ro.product.cpu.abilist");
+                return prop.isEmpty() ? "-" : hgTrimTo(prop, 60);
+            }
+            StringBuilder sb = new StringBuilder(48);
+            int n = 0;
+            for (String a : abis) {
+                if (a == null || a.isEmpty()) continue;
+                if (n > 0) sb.append(',');
+                sb.append(a);
+                n++;
+                if (n >= 4) break;
+            }
+            if (n == 0) return "-";
+            if (abis.length > n) sb.append(",+").append(abis.length - n);
+            return sb.toString();
+        } catch (Throwable ignore) {
+            return "-";
+        }
+    }
+
+    /** 读系统属性（hidden API，失败静默）：只在 ABI 兜底与 abilist 摘要里用。 */
+    private static String hgSystemProperty(String key) {
+        try {
+            Class<?> c = Class.forName("android.os.SystemProperties");
+            Object v = c.getMethod("get", String.class).invoke(null, key);
+            return v == null ? "" : v.toString().trim();
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
+    private static String hgTrimTo(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max);
+    }
+
+    /** 进程是否 64 位（API 23 之前一律按 32 位处理）。语义不变：proc32 只报进程位数。 */
     private static boolean hgProc64() {
         try {
             if (android.os.Build.VERSION.SDK_INT >= 23) return android.os.Process.is64Bit();
         } catch (Throwable ignore) {
         }
         return false;
+    }
+
+    /** 包 ABI 缓存（null=未解析；"-"=解析失败）。 */
+    private static volatile String HG_PKG_ABI;
+    /** abilist 摘要缓存。 */
+    private static volatile String HG_ABI_LIST;
+
+    /**
+     * 本请求的 AP 列表归因：{@code ready|empty|disabled}。
+     *
+     * <p>{@code disabled} = 当前 gate 分支不需要 AP 列表：
+     * <ul>
+     *   <li>metasec 签名成功（六件套 pairs≥6）——签名所需材料已齐，AP 列表没就绪不影响本次请求；
+     *   <li>非 metasec 链（builtin/none）——这条回退链根本不读 AP 列表。
+     * </ul>
+     *
+     * <p>于是现场常见的 {@code pairs=6 + apListReady=false} 会同时出现
+     * {@code pairs=6 + apList=disabled}：这是正常组合，不该读成「AP 列表采集异常」。
+     * 只有 metasec 已签但不足六件套（需要 AP 列表补齐重签）时才报 {@code ready/empty}。
+     */
+    private static String hgApListState(String signer, int pairs) {
+        if (!"metasec".equals(signer)) return "disabled";
+        if (pairs >= 6) return "disabled";
+        boolean ready;
+        try {
+            ready = com.houg.tv.sign.metasec.MetasecIso.apListReady()
+                    || com.houg.tv.sign.metasec.MetasecSigner.isApListReady();
+        } catch (Throwable t) {
+            ready = false;
+        }
+        return ready ? "ready" : "empty";
     }
 
     /** kv 值净化：空白换下划线，避免一行式日志被拆词。 */
@@ -4594,12 +4762,29 @@ public final class NetClient {
      * @param firstFrameMs 起播到首帧渲染的毫秒数，-1 表示本次没出首帧
      */
     public String hgPlaySummary(long firstFrameMs, String codec, String resolution) {
+        return hgPlaySummary("end", "exit", firstFrameMs, codec, resolution);
+    }
+
+    /**
+     * 三处打点共用的总账行（不读不写任何计数器，所以重复调用/多处打点不会重复计数）。
+     *
+     * @param state        firstframe（首帧渲染成功即刻打） / end（onDestroy、用户返回、
+     *                     切集前） / fail（失败退出）
+     * @param reason       只有 fail 有意义（player_init/empty_list/start_fail/io_corrupt/
+     *                     soft_oom/decode/quality_unsupported/no_video_track/av1_no_frame），
+     *                     其余传 "-" 或 exit/switch
+     * @param firstFrameMs 起播到首帧渲染的毫秒数，-1 表示本次没出首帧
+     */
+    public String hgPlaySummary(String state, String reason, long firstFrameMs,
+                                String codec, String resolution) {
         if (!HG_REQ_SUMMARY) return null;
         try {
             int ok = hgOkCount.get();
             int empty = hgEmptyCount.get();
             int err = hgErrCount.get();
-            return "HgPlaySummary rounds=" + (ok + empty + err)
+            return "HgPlaySummary state=" + hgSafe(state, "end")
+                    + " reason=" + hgSafe(reason, "-")
+                    + " rounds=" + (ok + empty + err)
                     + " ok=" + ok + " empty=" + empty + " err=" + err
                     + " firstFrameMs=" + firstFrameMs
                     + " codec=" + hgSafe(codec, "-")
@@ -4611,7 +4796,9 @@ public final class NetClient {
     }
 
     /**
-     * 进程启动时的环境行：vc/vn/ABI/位数/机型/内存/系统版本/安装时间。
+     * 进程启动时的环境行：vc/vn/包ABI/设备ABI列表/位数/机型/内存/系统版本/安装时间。
+     * abi 是「包 ABI」而不是 os.arch（Houdini 下 os.arch=x86 会把 32 位 ARM 包误判成 x86 包），
+     * 详见 {@link #hgPackageAbi()}；proc32 口径不变，仍是进程位数。
      * 只写一行、不读签名材料；开关关闭时返回 null。
      */
     public static String hgEnvLine() {
@@ -4620,7 +4807,8 @@ public final class NetClient {
             StringBuilder sb = new StringBuilder(160);
             sb.append("HgEnv vc=").append(com.houg.tv.BuildConfig.VERSION_CODE)
                     .append(" vn=").append(com.houg.tv.BuildConfig.VERSION_NAME)
-                    .append(" abi=").append(hgAbiShort())
+                    .append(" abi=").append(hgPackageAbi())
+                    .append(" abiList=").append(hgAbiListSummary())
                     .append(" proc32=").append(hgProc64() ? "0" : "1")
                     .append(" model=").append(hgSafe(android.os.Build.MODEL, "-"));
             long totalMem = 0L;

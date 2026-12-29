@@ -167,10 +167,14 @@ class PlayerActivity : AppCompatActivity() {
      * AV1 有声黑屏（线上 au20esnxau，TCL MT5879 / OMX.MS.AV1.Decoder）。
      */
     private var firstFrameRendered = false
-    /* ---- 取流归因（HgPlaySummary）：本集起播时刻 / 首帧耗时 / 是否已打总账 ---- */
+    /* ---- 取流归因（HgPlaySummary）：本集起播时刻 / 首帧耗时 / 是否已打总账 ----
+     * 三处打点（firstframe / end / fail）共享同一份计数：计数器只在 NetClient 侧累加，
+     * 打点只读，因此不会重复计数。hgEpisodeActive 是「本集总账未打」的闸门，
+     * 任一处打完置 false；hgFirstFrameLogged 只守卫首帧那一行，不影响本集继续播放。 */
     private var hgPlayStartedAt = 0L
     private var hgFirstFrameMs = -1L
     private var hgEpisodeActive = false
+    private var hgFirstFrameLogged = false
 
     /** AV1 集是否已经为「无首帧」自动切过一次软解（防无限重试）。 */
     private var av1SoftRetried = false
@@ -543,6 +547,8 @@ class PlayerActivity : AppCompatActivity() {
             stallQuietUntil = 0L
             stallFrameConfirm = 0
             AppLog.d("PlayerActivity", "首帧渲染 编码=" + currentVariantCodec + playbackTag())
+            // 取流归因：首帧出来立刻打一条 state=firstframe（不再等退出才打总账）
+            emitHgPlaySummary("firstframe", "rendered")
             // 真正出画面的那一刻才收起转圈（无感切集的核心：有画面就不该有 loading）
             hideLoading()
         }
@@ -618,7 +624,8 @@ class PlayerActivity : AppCompatActivity() {
                     playCurrent()
                     return
                 }
-                showError("视频文件异常，请检查设备存储空间后重试（" + error.errorCodeName + "）")
+                showError("视频文件异常，请检查设备存储空间后重试（" + error.errorCodeName + "）",
+                        reason = "io_corrupt")
                 return
             }
 
@@ -701,7 +708,8 @@ class PlayerActivity : AppCompatActivity() {
                                 // 总开关关闭：严格回到旧行为（直接给可读错误终态）
                                 AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
                                         + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
-                                showError(getString(R.string.decoder_hevc_soft_oom))
+                                showError(getString(R.string.decoder_hevc_soft_oom),
+                                        reason = "soft_oom")
                                 return
                             }
                             AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
@@ -736,7 +744,7 @@ class PlayerActivity : AppCompatActivity() {
                     return
                 }
             }
-            showError(describePlaybackError(error))
+            showError(describePlaybackError(error), reason = "decode")
         }
     }
 
@@ -1061,7 +1069,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         AppLog.e("PlayerActivity", "HgSoftDecode fallback=exhausted vid=" + vid
                 + " ram=" + (if (decision.ramMb > 0) decision.ramMb else "unknown") + "MB", null)
-        showError(getString(R.string.decoder_quality_unsupported))
+        showError(getString(R.string.decoder_quality_unsupported), reason = "quality_unsupported")
     }
 
     /**
@@ -1227,7 +1235,8 @@ class PlayerActivity : AppCompatActivity() {
             buildPlayer()
         } catch (t: Throwable) {
             AppLog.e("PlayerActivity", "创建播放器失败（系统库冲突=" + sysRisk + "）", t)
-            showError("本机系统组件与播放器冲突，暂时无法播放。请把电视系统升级到最新版后重试")
+            showError("本机系统组件与播放器冲突，暂时无法播放。请把电视系统升级到最新版后重试",
+                    reason = "player_init")
             return
         }
         player!!.setVideoSurfaceView(surfaceView)
@@ -1376,7 +1385,7 @@ class PlayerActivity : AppCompatActivity() {
         if (vidList.isEmpty()) {
             // 没有可播内容：提示而不是 finish()，避免用户看到"莫名其妙退回选集"
             releaseSwitchGuard()
-            showError(getString(R.string.empty))
+            showError(getString(R.string.empty), reason = "empty_list")
             return
         }
         if (currentPos < 0 || currentPos >= vidList.size) {
@@ -1387,8 +1396,9 @@ class PlayerActivity : AppCompatActivity() {
         val vid = vidList[currentPos]
 
         // 取流归因：上一集若还挂着未打的总账（比如切集没走 onDestroy），先补打一条
-        if (hgEpisodeActive) emitHgPlaySummary()
+        if (hgEpisodeActive) emitHgPlaySummary("end", "switch")
         hgEpisodeActive = true
+        hgFirstFrameLogged = false
         hgPlayStartedAt = System.currentTimeMillis()
         hgFirstFrameMs = -1L
         App.netClient.hgSessionReset()
@@ -1616,7 +1626,15 @@ class PlayerActivity : AppCompatActivity() {
                                 "网络异常：域名解析失败，请检查电视的网络或 DNS 设置后重试"
                             else -> e.message ?: getString(R.string.load_failed)
                         },
-                        canRetry = limited || e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG)
+                        canRetry = limited || e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG,
+                        reason = when {
+                            limited -> "limited"
+                            e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG -> "identity"
+                            isMemoryError(e) -> "memory"
+                            e.message?.contains("无法解析主机") == true
+                                    || e.message?.contains("UnknownHost") == true -> "dns"
+                            else -> "start_fail"
+                        })
             }
         }
     }
@@ -2325,14 +2343,25 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * 取流归因：一次播放结束打一条总账 HgPlaySummary（字段口径见 docs/qa/32bit/applog-enrich.md）。
+     * 取流归因：一集播放打一条总账 HgPlaySummary（字段口径见 docs/qa/32bit/applog-enrich.md）。
+     * 三处打点：state=firstframe（首帧渲染即刻打）/ end（onDestroy、用户返回、切集前）/
+     * fail（失败退出）。计数器只由 NetClient 在每轮取流时累加，这里只读，所以重复调用
+     * 不会重复计数；hgEpisodeActive 闸门保证同一集不会打出两条「终结」总账。
      * firstFrameMs 未出首帧写 -1；codec 归一成 h264/h265/av1；resolution 写 "<N>P" 或 "-"。
      */
-    private fun emitHgPlaySummary() {
+    private fun emitHgPlaySummary(state: String, reason: String = "-") {
         if (!hgEpisodeActive) return
-        hgEpisodeActive = false
+        if (state == "firstframe") {
+            // 首帧行打完本集还要继续播：只守卫这一行，不动 hgEpisodeActive
+            if (hgFirstFrameLogged) return
+            hgFirstFrameLogged = true
+        } else {
+            hgEpisodeActive = false
+        }
         val height = actualQualityHeight()
         val line = App.netClient.hgPlaySummary(
+            state,
+            reason,
             hgFirstFrameMs,
             hgCodecLabel(currentVariantCodec),
             if (height > 0) "${height}P" else "-"
@@ -2489,7 +2518,7 @@ class PlayerActivity : AppCompatActivity() {
         currentEpisodeFailed = true
         AppLog.d("PlayerActivity", "【检验环节4】STATE_READY 无视频轨（audio-only），快速失败")
         try { player?.stop() } catch (_: Exception) {}
-        showError(getString(R.string.play_error_no_video_track))
+        showError(getString(R.string.play_error_no_video_track), reason = "no_video_track")
     }
 
     /**
@@ -2554,7 +2583,8 @@ class PlayerActivity : AppCompatActivity() {
             AppLog.e("PlayerActivity", "AV1 集 " + (AV1_FIRST_FRAME_TIMEOUT_MS / 1000)
                     + "s 未渲染首帧（有声黑屏）vid=" + this.vidList.getOrNull(this.currentPos), null)
             player?.pause()
-            showError("该集片源是 AV1，本机解码器只出声音不出画面，请按上下键换一集", true)
+            showError("该集片源是 AV1，本机解码器只出声音不出画面，请按上下键换一集", true,
+                    reason = "av1_no_frame")
         }, AV1_FIRST_FRAME_TIMEOUT_MS)
     }
 
@@ -3701,7 +3731,12 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showError(message: String, canRetry: Boolean = false) {
+    /**
+     * 失败退出：展示错误面板，并打一条 state=fail 的取流归因总账（reason 为机器可读的失败档位）。
+     * 同一集若已打过终结总账（hgEpisodeActive=false），这里不会再重复打。
+     */
+    private fun showError(message: String, canRetry: Boolean = false, reason: String = "error") {
+        emitHgPlaySummary("fail", reason)
         errorText.text = getString(R.string.play_error, message)
         errorPanel.visibility = View.VISIBLE
         errorRetry.visibility = if (canRetry) View.VISIBLE else View.GONE
@@ -4712,8 +4747,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // 一次播放结束：先落取流总账（HgPlaySummary），再关播放器
-        emitHgPlaySummary()
+        // 一次播放结束：先落取流总账（state=end），再关播放器；失败退出那条已在 showError 打过，
+        // hgEpisodeActive 已置 false，这里不会重复打。
+        emitHgPlaySummary("end", "exit")
         scope.cancel()
         handler.removeCallbacksAndMessages(null)
         recordHistory(force = true)
