@@ -463,6 +463,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
+            // 画幅变化 = 解码器刚被重配（换档 / 首播升级 / 重建播放器）：从这一刻起给停滞看门狗
+            // 一个宽限期，别把「新解码器还没出第一帧」的 1~2s 空窗判成画面停滞。
+            videoPipelineRebuiltAt = System.currentTimeMillis()
             // tkhd 解析结果优先（解密时已拿到，含旋转元数据）；无 tkhd 时回退 ExoPlayer 回调
             if (tkhdWidth > 0 && tkhdHeight > 0) {
                 if (tkhdRotation == 90 || tkhdRotation == 270) {
@@ -505,9 +508,30 @@ class PlayerActivity : AppCompatActivity() {
                 hgFirstFrameMs = System.currentTimeMillis() - hgPlayStartedAt
             }
             lastVideoFrameAt = System.currentTimeMillis()
+            videoPipelineRebuiltAt = lastVideoFrameAt
+            stallQuietUntil = 0L
+            stallFrameConfirm = 0
             AppLog.d("PlayerActivity", "首帧渲染 编码=" + currentVariantCodec + playbackTag())
             // 真正出画面的那一刻才收起转圈（无感切集的核心：有画面就不该有 loading）
             hideLoading()
+        }
+
+        /**
+         * 拖动 / seek / 换档后时间轴会跳变，画面在跳变瞬间本来就是空的：
+         * 重置「画面链路刚重建」基准，让看门狗进入 [HG_WARMUP_MS] 宽限期。
+         * 没有这一步时，用户在 1.0x 下拖一下进度条就可能触发一次「仅画面停滞」误判。
+         */
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            val now = System.currentTimeMillis()
+            videoPipelineRebuiltAt = now
+            lastVideoFrameAt = now
+            stallSampleAt = now
+            stallSamplePos = newPosition.positionMs
+            stallFrameConfirm = 0
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -686,6 +710,40 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile
     private var lastDecoderName = ""
 
+    // ============ 「仅画面停滞」修复（fix/stall-render）新增状态 ============
+
+    /**
+     * 逐帧心跳的帧序号（与 [lastVideoFrameAt] 配套）。
+     * 只看时间戳分不清「回调没来」和「回调来了但同一帧重复上屏」；有了序号，
+     * 自救前可以先确认解码器**确实一帧新画面都没输出**（见 [checkVideoStallFixed]）。
+     */
+    @Volatile
+    private var videoFrameSeq = 0L
+
+    /** 「仅画面」帧停的连续确认次数：500ms 轮询一次，确认 [HG_FRAME_CONFIRM_SAMPLES] 次才动作。 */
+    private var stallFrameConfirm = 0
+
+    /** 首次确认帧停时的播放位置，用来区分「仅画面冻结」（位置还在走）与「整体冻结」。 */
+    private var stallFrameConfirmPos = 0L
+
+    /** 递进式自救已走到第几级（0 = 本集还没动过），见 [escalateStall]。 */
+    private var stallLadderStep = 0
+
+    /** 当前自救阶梯属于哪一集（[vidList] 里的 vid）：换集才清零，同集内重建继续往下一级走。 */
+    private var stallLadderVid = ""
+
+    /** 「换 Surface」这一级只做一次（换过还不行就只能重进播放器了）。 */
+    private var stallSurfaceSwapped = false
+
+    /** 自救动作后的静默期：给新解码器出首帧的时间，期间不判定停滞。 */
+    private var stallQuietUntil = 0L
+
+    /** 画面链路（解码器 / Surface / 画幅）最近一次被重建的时间，宽限见 [HG_WARMUP_MS]。 */
+    private var videoPipelineRebuiltAt = 0L
+
+    /** 自救阶梯已耗尽并打过日志，之后不再每 500ms 刷一行。 */
+    private var stallGaveUp = false
+
     /** 软解降速提示是否已经弹过（每次进入播放器只提醒一次，不每集都弹）。 */
     private var softSpeedCapNotified = false
 
@@ -710,6 +768,7 @@ class PlayerActivity : AppCompatActivity() {
     private val frameHeartbeat = androidx.media3.exoplayer.video.VideoFrameMetadataListener {
             _, _, _, _ ->
         lastVideoFrameAt = System.currentTimeMillis()
+        videoFrameSeq++
     }
 
     private val frameAnalytics = object : AnalyticsListener {
@@ -1048,18 +1107,9 @@ class PlayerActivity : AppCompatActivity() {
         epBtnPrev.setOnClickListener { switchEpGroup(-1) }
         epBtnNext.setOnClickListener { switchEpGroup(1) }
 
-        surfaceView.setOnClickListener {
-            // 手机端没有菜单键：菜单展开时点画面先收起菜单，其余情况维持点按暂停
-            when {
-                menuPanel.visibility == View.VISIBLE -> hideMenu()
-                // 失败提示带「重试」时，点画面/按确定键直接重播。
-                // 注意：遥控器确定键会先被这个 click 监听消费（不会走到 onKeyDown），
-                // 所以这里必须优先判定错误态，否则 OK 键会被当成「暂停/继续」。
-                errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE ->
-                    retryPlayback()
-                else -> togglePlayPause()
-            }
-        }
+        // 手机端没有菜单键：菜单展开时点画面先收起菜单，其余情况维持点按暂停。
+        // 判定抽到 [onSurfaceTap]：停滞自救第 4 级会换一块新的 SurfaceView，监听要能复用。
+        surfaceView.setOnClickListener { onSurfaceTap() }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
@@ -1199,6 +1249,18 @@ class PlayerActivity : AppCompatActivity() {
         lastVideoFrameAt = 0L
         stallSamplePos = 0L
         stallSampleAt = 0L
+        stallFrameConfirm = 0
+        stallQuietUntil = 0L
+        videoPipelineRebuiltAt = 0L
+        // 自救阶梯按「集」清零，而不是按「每次 playCurrent」：自救动作自己就会
+        // rebuildPlayer→playCurrent，若在这里无脑清零，梯队在「降档→重建→又被判停滞→
+        // 再降档」里原地循环，等价于 8 连救那个 bug 的另一种形态。
+        if (stallLadderVid != vid) {
+            stallLadderVid = vid
+            stallLadderStep = 0
+            stallSurfaceSwapped = false
+            stallGaveUp = false
+        }
 
         updateEpisodeInfo()
         // 无感切集：不立刻弹转圈，延迟 400ms 仍没出画面再显示（见 scheduleLoading）。
@@ -3618,6 +3680,11 @@ class PlayerActivity : AppCompatActivity() {
      * 每集最多重建 [STALL_MAX_REBUILDS] 次，超限不再动（源本身坏掉时避免无限重建闪屏）。
      */
     private fun checkVideoStall(p: ExoPlayer) {
+        if (HG_STALL_FIX) checkVideoStallFixed(p) else checkVideoStallLegacy(p)
+    }
+
+    /** 旧判定（[HG_STALL_FIX] = false 时的回滚路径），行为与 2.1.6.4 完全一致。 */
+    private fun checkVideoStallLegacy(p: ExoPlayer) {
         val now = System.currentTimeMillis()
         val pos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
         // 暂停 / 缓冲 / 拖动进度条 / 切集准备期：画面与进度本来就不该动，重置基准
@@ -3704,6 +3771,237 @@ class PlayerActivity : AppCompatActivity() {
         try {
             p.seekTo(pos)
         } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * 修复版停滞判定（[HG_STALL_FIX] = true 时生效），相对 [checkVideoStallLegacy] 只改「判定」，
+     * 不改「看什么信号」：
+     *
+     * 1. **不该有帧的时段一律不算停滞**：拖动、切集、首帧未到、解码器/画幅刚重建、自救静默期
+     *    都重置基准。旧实现只判「暂停 / 非 READY」，于是换档、首播升级（720P→1080P 切回高清）、
+     *    seek 之后的 1~2s 正常空窗会被 1s 阈值判成停滞——applog-old2 首帧渲染后 1.76s 就报了
+     *    一次「帧停=1341ms 类型=仅画面」，紧接着同一集又渲染了一次 1080x1920 首帧，正好复现。
+     * 2. **「仅画面」要 4s（[HG_STALL_FRAME_MS]）才动，或位置前进下连续两次确认**：500ms 采样
+     *    很容易落在「刚丢完一批帧、下一批还没上屏」的瞬间，1.0x/1.5x 都一样。
+     * 3. **位置不走就不算「仅画面」**：进度也冻住说明是整体卡死，走 hard 分支（同样放宽到
+     *    [HG_STALL_HARD_MS]），不在缓冲/起播尾巴里抢跑做动作；真在缓冲（isLoading）再给
+     *    [HG_BUFFER_GRACE_MS] 宽限，慢网不被当成死锁。
+     *
+     * 动作交给 [escalateStall]（递进式、每级一次），不再「每 6s 重新数一次自救次数」。
+     */
+    private fun checkVideoStallFixed(p: ExoPlayer) {
+        val now = System.currentTimeMillis()
+        val pos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
+        // ① 本来就不该有帧的时段
+        if (!p.isPlaying || p.playbackState != Player.STATE_READY
+                || tracking || switchingEpisode
+                || (!firstFrameRendered && videoFrameSeq == 0L)
+                || now - videoPipelineRebuiltAt < HG_WARMUP_MS
+                || now < stallQuietUntil) {
+            lastVideoFrameAt = now
+            stallSamplePos = pos
+            stallSampleAt = now
+            stallFrameConfirm = 0
+            return
+        }
+        if (lastVideoFrameAt == 0L) lastVideoFrameAt = now
+        if (stallSampleAt == 0L) stallSampleAt = now
+        if (pos != stallSamplePos) {
+            stallSamplePos = pos
+            stallSampleAt = now
+        }
+
+        val frameFrozenMs = now - lastVideoFrameAt
+        val posFrozenMs = now - stallSampleAt
+        // ② 整体冻结（进度也不走）
+        val hard = posFrozenMs >= HG_STALL_HARD_MS
+        if (!hard && frameFrozenMs < HG_STALL_FRAME_MS) {
+            stallFrameConfirm = 0
+            return
+        }
+        // 真在缓冲（isLoading）时进度停是正常的：给 8s，慢网别当死锁
+        if (hard && p.isLoading && posFrozenMs < HG_BUFFER_GRACE_MS) return
+        // ③ 「仅画面」：位置必须真的在前进，且连续两次采样都冻住才动作
+        if (!hard) {
+            if (pos <= stallFrameConfirmPos) return
+            if (stallFrameConfirm == 0) {
+                stallFrameConfirm = 1
+                stallFrameConfirmPos = pos
+                return
+            }
+            stallFrameConfirm++
+            if (stallFrameConfirm < HG_FRAME_CONFIRM_SAMPLES) return
+        }
+        stallFrameConfirm = 0
+
+        val cause = "帧停=${frameFrozenMs}ms 进度停=${posFrozenMs}ms 位置=$pos" +
+                " 解码器=$lastDecoderName 硬解=${!decoderSoft && !softDecoding}" +
+                " 档=${currentVariantHeight}P 类型=${if (hard) "整体冻结" else "仅画面"}"
+        escalateStall(p, cause, hard)
+    }
+
+    /**
+     * 递进式自救：**每级只做一次**，做不动就跳下一级，4 级走完就彻底停手。
+     *
+     *  1. `decoder-reinit`：摘掉再挂回输出 Surface。Media3 看到 Surface 变化会重配渲染器，
+     *     等价于在同集内重建解码器，但保留取流/解密缓存，代价最小；
+     *  2. `tier-down-…`：降一档（只在「自动」清晰度下做，用户显式选的档不悄悄降）；
+     *  3. `soft-decode`：切软解并重建播放器，绕开楔死的厂商 OMX 硬解；
+     *  4. `surface-rebuild`：换一块全新的 SurfaceView 再重建播放器——旧 Surface 的
+     *     BufferQueue 被解码器写坏时，复用同一块 Surface 重建也会继续黑屏。
+     *
+     * 旧实现（[checkVideoStallLegacy]）的形态是「第 1 次原地 seek、第 2 次才重建播放器」，
+     * 而 `STALL_RESCUE_ENABLED=false` 时**一个动作都不做**，只在 6s 间隔里反复打日志：
+     * applog2 第 1 集 720P 连打 8 条、42 秒画面全程冻着，就是这么来的。
+     */
+    private fun escalateStall(p: ExoPlayer, cause: String, hard: Boolean) {
+        if (stallGaveUp) return
+        if (stallLadderStep >= HG_LADDER_STEPS) {
+            stallGaveUp = true
+            AppLog.d("PlayerActivity", "HgStallFix action=give-up cause=" + cause + playbackTag())
+            return
+        }
+        val now = System.currentTimeMillis()
+        lastStallRecoverAt = now
+        stallRecoveries++
+        var action = "none"
+        while (stallLadderStep < HG_LADDER_STEPS) {
+            when (stallLadderStep) {
+                0 -> {
+                    stallLadderStep = 1
+                    action = "decoder-reinit"
+                    reinitVideoDecoder()
+                    break
+                }
+                1 -> {
+                    stallLadderStep = 2
+                    val next = stallTierDown()
+                    if (next > 0) {
+                        action = "tier-down-" + currentVariantHeight + "P-to-" + next + "P"
+                        applyStallTierDown(next)
+                        break
+                    }
+                }
+                2 -> {
+                    stallLadderStep = 3
+                    if (!decoderSoft && softDecodeViable()) {
+                        action = "soft-decode"
+                        applyStallSoftDecode()
+                        break
+                    }
+                }
+                else -> {
+                    stallLadderStep = HG_LADDER_STEPS
+                    if (!stallSurfaceSwapped) {
+                        action = "surface-rebuild"
+                        applyStallSurfaceRebuild()
+                    }
+                    break
+                }
+            }
+        }
+        // 动作之后给新解码器出首帧的时间：这段静默期里判定直接短路，避免「自救→立刻又判停滞」
+        stallQuietUntil = now + if (hard) HG_HARD_QUIET_MS else HG_QUIET_MS
+        videoPipelineRebuiltAt = now
+        lastVideoFrameAt = now
+        stallSampleAt = now
+        stallSamplePos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
+        stallFrameConfirm = 0
+        AppLog.d("PlayerActivity", "HgStallFix action=" + action + " cause=" + cause
+                + " level=" + stallLadderStep + playbackTag())
+    }
+
+    /**
+     * 第 1 级：摘掉再挂回输出 Surface，让渲染器重配解码器（保留取流与解密缓存）。
+     * 挂回延后 [HG_SURFACE_REATTACH_DELAY_MS]：立刻挂回时 Media3 可能把两次 Surface 变化
+     * 合并成一次空操作，解码器反而不会真的重建。
+     */
+    private fun reinitVideoDecoder() {
+        val p = player ?: return
+        try { p.setVideoSurfaceView(null) } catch (_: Exception) {}
+        handler.postDelayed({
+            val q = player ?: return@postDelayed
+            if (isFinishing || isDestroyed) return@postDelayed
+            try {
+                q.setVideoSurfaceView(surfaceView)
+                q.playWhenReady = true
+            } catch (_: Exception) {
+            }
+        }, HG_SURFACE_REATTACH_DELAY_MS)
+    }
+
+    /**
+     * 停滞降档的目标档：只在「自动」清晰度下生效（与 [softCapActive] 同款约定——
+     * 480/720/1080/原画是用户显式选择，必须尊重）。不适用时返回 0，由 [escalateStall] 跳到下一级。
+     */
+    private fun stallTierDown(): Int {
+        if (qualityIndex != QUALITY_AUTO) return 0
+        val tierNow = if (currentVariantHeight > 0) currentVariantHeight else maxVariantHeight()
+        if (tierNow <= 0) return 0
+        // 优先挑「本集真实下发过的」下一档；拿不到就按服务端常见档位递减
+        val next = availableHeights.filter { it in 1 until tierNow }.maxOrNull()
+                ?: nextTierDown(tierNow)
+        val floor = if (stallCapHeight > 0) stallCapHeight else Int.MAX_VALUE
+        if (next !in 1 until minOf(tierNow, floor)) return 0
+        return next
+    }
+
+    /** 第 2 级：降一档并重建播放器（等价于旧实现里 STALL_AUTO_DOWNGRADE 的那条路）。 */
+    private fun applyStallTierDown(next: Int) {
+        stallCapHeight = next
+        toast("画面卡顿，已自动降到 " + next + "P")
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /** 第 3 级：切软解并重建播放器（状态与持久化跟菜单 [cycleDecoder] 完全一致）。 */
+    private fun applyStallSoftDecode() {
+        decoderSoft = true
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean(PREF_DECODER_SOFT, true).apply()
+        softDecoding = false
+        updateDecoderLabel()
+        updateQualityLabel()
+        updateSpeedLabel()
+        val label = getString(R.string.menu_decoder_soft)
+        toast(getString(R.string.menu_decoder_switched, label))
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /** 第 4 级：换一块全新的 SurfaceView 再重建播放器。 */
+    private fun applyStallSurfaceRebuild() {
+        replaceSurfaceView()
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /**
+     * 把 [surfaceView] 换成全新实例：厂商解码器楔死时，那块 Surface 的 BufferQueue 可能已经
+     * 「解码器侧还占着、App 侧再也收不到帧」，此时复用同一块 Surface 重建播放器照样黑屏。
+     * 替换后字段指向新实例，后续 [buildPlayer]/[rebuildPlayer] 的 setVideoSurfaceView
+     * 与生命周期回调都自动跟到新 Surface。
+     */
+    private fun replaceSurfaceView() {
+        val parent = surfaceView.parent as? android.view.ViewGroup ?: return
+        val lp = surfaceView.layoutParams
+        parent.removeView(surfaceView)
+        val fresh = SurfaceView(this)
+        fresh.layoutParams = lp
+        fresh.isClickable = true
+        fresh.setOnClickListener { onSurfaceTap() }
+        parent.addView(fresh, 0)
+        surfaceView = fresh
+    }
+
+    /** 画面点击（点暂停 / 收菜单 / 错误态重播）：换过 SurfaceView 之后同样要能用。 */
+    private fun onSurfaceTap() {
+        when {
+            menuPanel.visibility == View.VISIBLE -> hideMenu()
+            errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE ->
+                retryPlayback()
+            else -> togglePlayPause()
         }
     }
 
@@ -4214,6 +4512,48 @@ private const val VIDEO_STALL_MS = 1000L
 
         /** 每集最多「弃缓存 + 重建播放器」的次数，超出就停止自救（源本身坏掉时防无限闪屏）。 */
         private const val STALL_MAX_REBUILDS = 2
+
+        // ============ 「仅画面停滞」修复（fix/stall-render）新增开关与阈值 ============
+
+        /**
+         * 本次修复总开关：true = 走 [checkVideoStallFixed] + [escalateStall]；
+         * false = 原样回到 [checkVideoStallLegacy]（1s 阈值 + 6s 间隔 + 受
+         * [STALL_RESCUE_ENABLED] 约束的旧自救），用于线上出问题时一键回滚。
+         */
+        private const val HG_STALL_FIX = true
+
+        /**
+         * 「仅画面」停滞判定阈值（ms）。
+         *
+         * 旧值 1000ms 与真实解码行为不符：换档、首播升级（720P→1080P 切回高清）、seek 之后
+         * 解码器重建本来就有 1~2s 空窗，1s 阈值必然误报。4s 仍远小于用户可感知的「卡死」（>8s），
+         * 也不会漏掉真正的硬解楔死（applog2 故障态帧停是 6000ms 起步）。
+         */
+        private const val HG_STALL_FRAME_MS = 4_000L
+
+        /** 「整体冻结」（进度也不走）判定阈值（ms）：缓冲/起播尾巴 1~2s 很常见，旧 1s 太急。 */
+        private const val HG_STALL_HARD_MS = 2_500L
+
+        /** 「仅画面」需要的连续确认次数（500ms 一次轮询）：两次 = 至少 1s 的稳定冻结。 */
+        private const val HG_FRAME_CONFIRM_SAMPLES = 2
+
+        /** 画面链路刚重建（首帧 / 画幅变化 / seek / 自救动作）后的判定宽限（ms）。 */
+        private const val HG_WARMUP_MS = 3_000L
+
+        /** 自救动作后的静默期（ms）：给新解码器出首帧的时间，期间不判停滞。 */
+        private const val HG_QUIET_MS = 6_000L
+
+        /** 整体冻结自救后的静默期（ms）：要重走取流+重建，给得更宽。 */
+        private const val HG_HARD_QUIET_MS = 10_000L
+
+        /** 真在缓冲（isLoading）时，进度冻结多少毫秒才当成死锁而不是慢网。 */
+        private const val HG_BUFFER_GRACE_MS = 8_000L
+
+        /** 递进式自救的总级数：重建解码器 → 降档 → 切软解 → 换 Surface，每级只做一次。 */
+        private const val HG_LADDER_STEPS = 4
+
+        /** 第 1 级「摘 Surface → 挂回」之间的间隔（ms），太短会被 Media3 合并成空操作。 */
+        private const val HG_SURFACE_REATTACH_DELAY_MS = 120L
 
         /**
          * 切集后等待上一集解码器会话释放的最小间隔（ms，从切集起点起算）。
