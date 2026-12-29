@@ -151,6 +151,71 @@ public final class NetClient {
     /** 单个域名返回「200 但空 body」时，在本域名上再试的次数（共 [EMPTY_BODY_RETRIES]+1 次）。 */
     private static final int EMPTY_BODY_RETRIES = 1;
 
+    /* ---- 空体（HTTP 200 len=0）专用重试预算：2026-12-29 32 位真机取流专项 ---- */
+
+    /**
+     * 空体专用重试总开关。置 false 即回滚到「单发 + 旧 AP 列表长等之后」的老行为，
+     * 不用改代码、不用 revert（rollback 只翻这一个布尔）。
+     */
+    private static final boolean HG_EMPTY_RETRY_ENABLED = true;
+
+    /**
+     * 空体专用重试的次数上限（默认 48，硬上限 {@link #HG_EMPTY_RETRY_HARD_CAP}）。
+     *
+     * <p><b>为什么是 48</b>：真机日志 {@code _crashlogs2/fr4k4bgqfr.txt:97-98} 记录同一集
+     * <b>连续 24 次</b> {@code HTTP 200 len=0} 后第 25 次拿到 {@code len=18914} 并成功
+     * （{@code 取流成功 round=3 空body=24}）。也就是服务端是<b>概率性放行</b>，不是永久拒绝；
+     * 旧预算（每域名仅 1 次 {@link #EMPTY_BODY_RETRIES}，且 25s 总预算里大半喂给 AP 列表长等）
+     * 根本撞不到第 25 次。48 = 已观测必要次数 24 × 2 余量。
+     */
+    private static final int HG_EMPTY_RETRY_MAX = 48;
+
+    /** 空体重试次数硬上限：调参时别越过它（单次空体约 0.1~0.3s，打太多会进风控）。 */
+    private static final int HG_EMPTY_RETRY_HARD_CAP = 96;
+
+    /**
+     * 空体重试的总时长上限（ms），从进入重试时开始算，<b>独立于</b>父级 App 通道预算。
+     *
+     * <p>自带预算的理由与 {@link #SELF_HEAL_BUDGET_MS} 同款：空体重试往往在父预算
+     * （{@link #APP_CHANNEL_BUDGET_MS}=25s）快耗尽时才真正需要打满，复用父 deadline
+     * 等于永远打不满 48 次。
+     */
+    private static final long HG_EMPTY_RETRY_BUDGET_MS = 45_000L;
+
+    /** 空体重试指数退避基数（ms）：200 → 400 → 800 → 1600 → 封顶 2000。 */
+    private static final long HG_EMPTY_BACKOFF_BASE_MS = 200L;
+
+    /** 空体重试退避上限（ms）。 */
+    private static final long HG_EMPTY_BACKOFF_MAX_MS = 2_000L;
+
+    /** 空体重试退避抖动比例（±30%）：多端同打时错开，避免同步撞同一个边缘节点。 */
+    private static final double HG_EMPTY_JITTER_RATIO = 0.30d;
+
+    /** 空体重试里「还值得再发一次」所需的最低剩余预算（ms）。 */
+    private static final long HG_EMPTY_MIN_SEND_MS = 1_200L;
+
+    /**
+     * 连续空体达到这个数就切「放行边缘」快节奏：退避砍到 1/4（仍留 ±30% 抖动）。
+     *
+     * <p>算过账：按 200/400/800/1600/2000 的慢节奏，45s 预算只够约 22~25 轮，
+     * 而证据要求撞到第 25 轮才有戏 —— 差一点点就打不完。真机日志显示连空 24 次时
+     * 服务端已在「放行边缘」，此时再等 2s 只是浪费预算，故 8 次后压到 200ms 级，
+     * 48 轮可落进 45s（≈38s）。
+     */
+    private static final int HG_EMPTY_FASTPATH_EMPTIES = 8;
+
+    /**
+     * 空体重试轮换用的主机（a/b 交替；两者都在真机日志里出现过）。
+     *
+     * <p>X-Gorgon/Medusa 只绑 path+query+body，<b>不绑 host</b>（见 {@code HostPool} 类注释），
+     * 所以同一份签名可以换主机重放，换主机是「零成本换一条边缘链路」。
+     * 日志里 {@code api5-normal-hl} 也成功过；要扩池只改这个数组即可（长度自动参与轮换）。
+     */
+    private static final String[] HG_EMPTY_HOSTS = {
+            "https://api5-normal-sinf\u006fnlinea.fqn\u006fvel.com",
+            "https://api5-normal-sinf\u006fnlineb.fqn\u006fvel.com"
+    };
+
     /**
      * App 播放通道的**总耗时预算**（BUG-107）。
      *
@@ -188,6 +253,19 @@ public final class NetClient {
 
     /** metasec AP 列表采集的等待上限（native 定时器，实测约 17.5s 触发一次）。 */
     private static final long METASEC_APLIST_MAX_WAIT_MS = 25_000L;
+
+    /**
+     * 空体后「快速探测 AP 列表就绪」的上限（ms）。2026-12-29 起取代 25s 长等。
+     *
+     * <p><b>为什么砍到 1.5s</b>：17 份线上日志里 {@code awaitApListReady -> false} 反复出现
+     * （{@code 21vuxhlt21/dxg9eqyfdx/l91yhhmol9/uhmlgpl2uh/xqbbpp1oxq/...}），
+     * 真机一次 {@code -> false} 要白等 7.8s / 20.6s（fr4k4bgqfr.txt:693、:756），
+     * 这段等待在生产上基本只是把预算从空体重试嘴里抢走。未就绪直接继续即可。
+     */
+    private static final long HG_APLIST_PROBE_MS = 1_500L;
+
+    /** AP 列表「快速探测」开关：false 时回滚到旧的 {@link #METASEC_APLIST_MAX_WAIT_MS} 长等。 */
+    private static final boolean HG_APLIST_FAST_PROBE = true;
 
     /**
      * 首播前等待 metasec 初始化完成的上限（ms）。
@@ -237,6 +315,15 @@ public final class NetClient {
 
     /** 单次重取签名交给 native 的上限：超过 3s 窗口的一半就不该再试，宁可直接降级发送。 */
     private static final long PAIRS6_RESIGN_SIGN_MAX_MS = 2_500L;
+
+    /**
+     * 空体可诊断化总开关（fix/emptybody-diag）。
+     *
+     * <p>置 false：不打 {@code HgEmptyBody} / {@code HgSignChain} 日志，也不做「真实 ABI」
+     * 受控重试，回到 main 的纯空体路径（首发空体 → AP 就绪重签 → 换自研链）。
+     * 只是一行日志 + 一次夹在 deadline 内的重试，默认开；现场要排除「诊断本身干扰时序」时翻它。
+     */
+    private static final boolean EMPTY_BODY_DIAG_ENABLED = true;
 
     /**
      * 空体后「真实 ABI」受控重试的硬上限（ms）。
@@ -1967,7 +2054,9 @@ public final class NetClient {
                         }
                         JSONObject json = null;
                         try {
-                            json = playbackPostV5(v5Url, v5Body, 0, deadline);
+                            // 主路径：空体专用重试（48 次 / 45s / 换主机 / 指数退避+抖动），
+                            // 首个非空 body 立即返回。见 playbackPostV5RetryEmpty。
+                            json = playbackPostV5RetryEmpty(v5Url, v5Body, 0, deadline);
                         } catch (Exception e) {
                             lastError = e;
                             networkErrorCount++;
@@ -1985,7 +2074,7 @@ public final class NetClient {
                             if (!spoofTried) {
                                 spoofTried = true;
                                 try {
-                                    JSONObject sp = playbackPostV5(v5Url, v5Body, 1, deadline);
+                                    JSONObject sp = playbackPostV5Once(v5Url, v5Body, 1, deadline);
                                     if (sp != null) {
                                         JSONObject spModel = extractVideoModel(sp, vid);
                                         if (spModel != null) {
@@ -2538,7 +2627,7 @@ public final class NetClient {
                     String combo = "#" + idx + " body=" + (bi == 0 ? "official" : "ours")
                             + " 档案=" + flavor + " 域名=" + (OFFICIAL_PLAYBACK_URL.equals(u) ? "reading" : "config");
                     try {
-                        JSONObject j = playbackPostV5(u, body, flavor, deadline);
+                        JSONObject j = playbackPostV5Once(u, body, flavor, deadline);
                         if (j == null) {
                             AppLog.INSTANCE.d(TAG, "救援 " + combo + " -> EMPTY");
                             continue;
@@ -2596,7 +2685,7 @@ public final class NetClient {
             probed++;
             try {
                 byte[] body = gzip(buildV5Body(vid));
-                JSONObject json = playbackPostV5(url, body, 0, healDeadline);
+                JSONObject json = playbackPostV5Once(url, body, 0, healDeadline);
                 JSONObject model = extractVideoModel(json, vid);
                 if (model != null) {
                     SignConfig.persist(candidate);
@@ -2634,16 +2723,30 @@ public final class NetClient {
      * <p>返回 null 表示「HTTP 200 + 空 body」（网关静默丢弃，业务层没执行）。
      */
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor) throws Exception {
-        return playbackPostV5(url, gzipPayload, flavor,
+        return playbackPostV5Once(url, gzipPayload, flavor,
                 System.currentTimeMillis() + APP_CHANNEL_BUDGET_MS);
     }
 
     /**
      * @param deadline 调用方（fetchVideoModel）的整条 App 通道总预算截止时刻。
      *                 metasec 的 AP 列表等待必须受它约束，否则「等就绪」会把预算吃光。
+     *
+     * <p>这是<b>单发</b>实现（签名 → 发送 → 单次换栈兜底），不含空体重试；
+     * 空体 48 次重试见 {@link #playbackPostV5RetryEmpty}。
      */
-    private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline)
+    private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline)
             throws Exception {
+        return playbackPostV5Once(url, gzipPayload, flavor, deadline,
+                HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS);
+    }
+
+    /**
+     * @param aplistProbeMs 空体后快速探测 AP 列表的上限（0 = 不探测直接继续）。
+     *                      空体重试层只在第 1 轮给预算：AP 列表一旦 false，再等也不会变 true，
+     *                      每轮都付 1.5s 会把 45s 预算吃空。
+     */
+    private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline,
+                                          long aplistProbeMs) throws Exception {
         // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
@@ -2831,7 +2934,7 @@ public final class NetClient {
         // ★ 空体自曝 + 一次「真实 ABI」受控重试（32 位诊断，见 docs/qa/32bit/fix32-empty.md）。
         // 「取不到流」现场分不清是签名被拒、身份被拒还是版本/ABI 被拒：本次调用的**第一次**
         // 空体先打一行可 grep 的 HgEmptyBody，随后按条件再做一次真实 ABI 重发。
-        if (first == null && firstBiz == null) {
+        if (EMPTY_BODY_DIAG_ENABLED && first == null && firstBiz == null) {
             String signSrc = msSigned ? "metasec" : com.houg.tv.sign.SignerChain.activeBackend();
             logEmptyBodyOnce(signSrc, profile);
             if (!msSigned) {
@@ -2853,15 +2956,21 @@ public final class NetClient {
                 && com.houg.tv.sign.metasec.MetasecSigner.supported()
                 && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
                 && !com.houg.tv.sign.metasec.MetasecIso.apListReady()) {
+            // 2026-12-29：25s 长等 → 1.5s 快速探测。线上 awaitApListReady 长期为 false
+            // （17 份日志里反复出现 -> false，单次白等 7.8s / 20.6s），长等等于把
+            // 空体重试的预算烧在一个基本不会变 true 的等待上。未就绪直接继续。
+            long probeCap = Math.max(0L, aplistProbeMs);
             long remain = deadline - System.currentTimeMillis()
-                    - (SINGLE_SEND_MIN_MS + 1_000L);
-            long waitMs = Math.max(0L, Math.min(METASEC_APLIST_MAX_WAIT_MS, remain));
+                    - (SINGLE_SEND_MIN_MS + 500L);
+            long waitMs = Math.max(0L, Math.min(probeCap, remain));
             if (waitMs > 0L) {
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，等 AP 列表再重签 waitMs=" + waitMs);
+                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，快速探测 AP 列表 waitMs=" + waitMs
+                        + "ms（上限 " + probeCap + "ms，长等=" + !HG_APLIST_FAST_PROBE + "）");
                 boolean ready = com.houg.tv.sign.metasec.MetasecIso.awaitApListReady(
                         com.houg.tv.App.INSTANCE.getInstance(), waitMs);
                 AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
-                        + (waitMs - Math.max(0L, budgetLeft(deadline) - 1500L)) + "ms waitMs=" + waitMs);
+                        + (waitMs - Math.max(0L, budgetLeft(deadline) - 500L)) + "ms waitMs=" + waitMs
+                        + (ready ? "" : " | 未就绪，跳过 AP 长等（省下的预算让给空体重试）"));
                 if (ready
                         && com.houg.tv.sign.metasec.MetasecSigner.supported()
                         && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
@@ -3050,6 +3159,148 @@ public final class NetClient {
     }
 
     /**
+     * 空体（HTTP 200 len=0）专用重试：默认 {@link #HG_EMPTY_RETRY_MAX} 轮 / 45s 自带预算 /
+     * 主机 a-b 交替 / 指数退避 + ±30% 抖动，<b>首个非空 body 立即返回</b>。
+     *
+     * <p><b>为什么必须独立成一层</b>：真机日志 {@code fr4k4bgqfr.txt:97-98}
+     * 记录同一集连续 24 次 {@code HTTP 200 len=0} 后第 25 次拿到 {@code len=18914} 成功。
+     * 服务端是概率性放行 —— 但旧实现的空体预算只有「每域名 1 次 + 25s 总预算」，
+     * 而 25s 里还要先付一次 AP 列表长等（真机实测 7.8s / 20.6s，17 份日志从未 true），
+     * 所以根本撞不到第 25 次。这一层用独立预算把「多打」做实。
+     *
+     * <p><b>换主机为何免费</b>：X-Gorgon/Medusa 只绑 path+query+body，不绑 host
+     * （见 {@code HostPool} 类注释），同一份签名可以换域名重放，等于换一条边缘链路。
+     * {@link #withHost} 只替换 scheme://host 部分，path+query 原样保留。
+     *
+     * <p>失败收敛策略：
+     * <ul>
+     *   <li>空体耗尽 → 返回 null（与旧行为一致：让上层继续 v1 / legacy preload / rescueMatrix）；</li>
+     *   <li>业务码或 412/429 这类风控信号 → 立刻停（再打只会更糟）；</li>
+     *   <li>一次空体都没见过、只有异常 → 抛最后一次异常（保持旧的失败语义与日志路标）。</li>
+     * </ul>
+     *
+     * @param parentDeadline 父级 App 通道 deadline，仅用于日志；本层用自带 45s 预算，
+     *                       否则父预算快耗尽时空体重试会被「预算耗尽」直接短路成空转。
+     */
+    private JSONObject playbackPostV5RetryEmpty(String url, byte[] gzipPayload, int flavor,
+                                                long parentDeadline) throws Exception {
+        int cap = Math.max(1, Math.min(HG_EMPTY_RETRY_MAX, HG_EMPTY_RETRY_HARD_CAP));
+        if (!HG_EMPTY_RETRY_ENABLED) {
+            AppLog.INSTANCE.d(TAG, "HgEmptyRetry 已关闭（HG_EMPTY_RETRY_ENABLED=false），单发直连");
+            return playbackPostV5Once(url, gzipPayload, flavor, parentDeadline);
+        }
+        // AP 列表探测只给第 1 轮：它一旦 false 就不会因「多等」变 true，每轮付 1.5s 会把 45s 吃空。
+        long aplistProbeMs = HG_APLIST_FAST_PROBE ? HG_APLIST_PROBE_MS : METASEC_APLIST_MAX_WAIT_MS;
+        long end = System.currentTimeMillis() + HG_EMPTY_RETRY_BUDGET_MS;
+        String firstError = null;
+        int rounds = 0;
+        int emptyRounds = 0;
+        AppLog.INSTANCE.d(TAG, "HgEmptyRetry start cap=" + cap + " budgetMs=" + HG_EMPTY_RETRY_BUDGET_MS
+                + " parentLeftMs=" + budgetLeft(parentDeadline) + " hosts=" + HG_EMPTY_HOSTS.length);
+        for (int round = 1; round <= cap; round++) {
+            rounds = round;
+            long now = System.currentTimeMillis();
+            long left = end - now;
+            if (left < HG_EMPTY_MIN_SEND_MS) {
+                AppLog.INSTANCE.d(TAG, "HgEmptyGiveUp 预算用尽 round=" + round + " empty="
+                        + emptyRounds + " leftMs=" + Math.max(0L, left) + " cap=" + cap);
+                break;
+            }
+            String host = HG_EMPTY_HOSTS[(round - 1) % HG_EMPTY_HOSTS.length];
+            String roundUrl = withHost(url, host);
+            long started = System.currentTimeMillis();
+            try {
+                JSONObject json = playbackPostV5Once(roundUrl, gzipPayload, flavor, end,
+                        round == 1 ? aplistProbeMs : 0L);
+                if (json != null) {
+                    HostPool.reportSuccess(host);
+                    AppLog.INSTANCE.d(TAG, "HgEmptyRetry 成功 round=" + round + " empty=" + emptyRounds
+                            + " host=" + hostOnly(host) + " costMs=" + (System.currentTimeMillis() - started));
+                    return json;
+                }
+                emptyRounds++;
+                AppLog.INSTANCE.d(TAG, "HgEmptyRetry round=" + round + " capMs=" + HG_EMPTY_RETRY_BUDGET_MS
+                        + " host=" + hostOnly(host) + " empty=" + emptyRounds + "/" + cap
+                        + " len=0 costMs=" + (System.currentTimeMillis() - started));
+            } catch (Exception e) {
+                long cost = System.currentTimeMillis() - started;
+                String msg = e.getClass().getSimpleName() + ":" + e.getMessage();
+                if (firstError == null) {
+                    firstError = msg;
+                }
+                boolean risk = e instanceof V5BizException || msg.contains("412") || msg.contains("429");
+                AppLog.INSTANCE.d(TAG, "HgEmptyRetry round=" + round + " host=" + hostOnly(host)
+                        + " 失败 costMs=" + cost + " risk=" + risk + " " + brief(msg, 160));
+                if (risk) {
+                    AppLog.INSTANCE.d(TAG, "HgEmptyRetry 风控/业务码信号，提前收敛 round=" + round);
+                    break;
+                }
+            }
+            long nextLeft = end - System.currentTimeMillis();
+            if (nextLeft < HG_EMPTY_MIN_SEND_MS) {
+                AppLog.INSTANCE.d(TAG, "HgEmptyGiveUp 预算用尽 round=" + round + " empty="
+                        + emptyRounds + " leftMs=" + Math.max(0L, nextLeft) + " cap=" + cap);
+                break;
+            }
+            long delay = round == 1 ? 0L : emptyRetryBackoffMs(round);
+            if (emptyRounds >= HG_EMPTY_FASTPATH_EMPTIES) {
+                delay = Math.max(HG_EMPTY_BACKOFF_BASE_MS, delay / 4);
+            }
+            if (delay > 0L) {
+                long bounded = Math.min(delay, Math.max(0L, nextLeft - HG_EMPTY_MIN_SEND_MS));
+                sleepQuiet(bounded);
+            }
+        }
+        if (emptyRounds == 0 && firstError != null) {
+            throw new Exception("空体重试无空体，最后一次失败 round=" + rounds + " " + firstError);
+        }
+        AppLog.INSTANCE.d(TAG, "HgEmptyRetry 结束 round=" + rounds + " empty=" + emptyRounds
+                + " 交给后续 v1/legacy/rescue 链路");
+        return null;
+    }
+
+    /** 空体重试第 round 轮的退避：200→400→800→1600→2000 封顶，±30% 抖动。 */
+    private static long emptyRetryBackoffMs(int round) {
+        int exp = Math.min(Math.max(round - 2, 0), 4);
+        long capped = Math.min(HG_EMPTY_BACKOFF_BASE_MS << exp, HG_EMPTY_BACKOFF_MAX_MS);
+        double jitter = java.util.concurrent.ThreadLocalRandom.current()
+                .nextDouble(-HG_EMPTY_JITTER_RATIO, HG_EMPTY_JITTER_RATIO);
+        return Math.max(0L, Math.round(capped * (1.0d + jitter)));
+    }
+
+    /** 把 url 的 scheme://host 换成 host，path+query+body 原样保留（签名不绑 host）。 */
+    private static String withHost(String url, String host) {
+        if (url == null || url.isEmpty() || host == null || host.isEmpty()) {
+            return url;
+        }
+        int schemeEnd = url.indexOf("://");
+        if (schemeEnd < 0) {
+            return url;
+        }
+        int pathStart = url.indexOf('/', schemeEnd + 3);
+        return pathStart < 0 ? host : host + url.substring(pathStart);
+    }
+
+    /** 日志用的短主机名（去掉 scheme 与 path）。 */
+    private static String hostOnly(String hostUrl) {
+        if (hostUrl == null) {
+            return "";
+        }
+        String h = hostUrl.replace("https://", "").replace("http://", "");
+        int slash = h.indexOf('/');
+        return slash > 0 ? h.substring(0, slash) : h;
+    }
+
+    /** 日志单行化：把异常信息截断，避免一条日志刷满整个 crashlog。 */
+    private static String brief(String s, int max) {
+        if (s == null) {
+            return "";
+        }
+        String one = s.replace('\n', ' ').replace('\r', ' ');
+        return one.length() <= max ? one : one.substring(0, max) + "…";
+    }
+
+    /**
      * v5 播放接口的业务码异常：把「签名/风控类」与「参数/内容类」区分开，回退判定要用。
      *
      * <p>刻意继承 RuntimeException 而不是 Exception：playbackV5Send 声明的是
@@ -3218,6 +3469,9 @@ public final class NetClient {
      * 跨日志能比对同一身份，又不可逆推原文。
      */
     private static void logEmptyBodyOnce(String signSrc, LinkedHashMap<String, String> profile) {
+        if (!EMPTY_BODY_DIAG_ENABLED) {
+            return;
+        }
         V5Resp probe = V5_LAST_RESP.get();
         String sentUrl = probe == null ? "" : probe.url;
         String hostAbi = queryParam(sentUrl, "host_abi");
