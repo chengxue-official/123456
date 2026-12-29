@@ -97,20 +97,23 @@ public final class DeviceRegister {
                     + "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
 
     /**
-     * 注册画像：一律取本机真实档案（{@link com.houg.tv.net.RealProfile}），
-     * 与 SignedRequest / 播放器档案指向同一台真实设备。
+     * 注册画像：型号/品牌/厂商/系统版本/系统 API/分辨率/dpi 不再在这里写死，
+     * 真机取值统一走 {@link RealDeviceFields}（唯一硬件取值口，见 registerHeader 处）；
+     * 旧值留在 {@code RealDeviceFields.LEGACY_*}，只供 {@code TRUE_DEVICE_FIELDS_ALWAYS=false}
+     * 回滚时返回。历史值 {@code 25053RT47C / Redmi / Xiaomi / 16 / 36 / 1280*2772 / 520}
+     * 是散落的假机型硬编码，已收进 RealDeviceFields 的 LEGACY_*。
      *
-     * <p>历史值（{@code 25053RT47C / Redmi / Xiaomi / arm64-v8a / Android 16 / os_api 36 /
-     * 1280*2772 / dpi 520}）是散落的假机型硬编码，已收进 {@code FakeProfile} 并默认关闭。
+     * <p>★ 2026-12-29（合并 fix/real-device-fields 到 32 位集成线）：这里只剩 cpu_abi 一项。
+     * 它刻意<b>不</b>跟随 {@link RealDeviceFields}（RealDeviceFields 不含 ABI），
+     * 取本机真实 ABI（{@code RealProfile.hostAbi()}）：32 位包连 {@code custom.host_bit}
+     * 都按真机报 32，cpu_abi 再写死 arm64-v8a 会让注册头内部自相矛盾——正是本线要消灭
+     * 的那一类问题（注册自称 64 位、实际跑在 armeabi-v7a 机顶盒上）。
+     * 0330ef2 原本主张此处写死 arm64-v8a（理由是纯 32 位电视上报真 ABI 会 200 空体），
+     * 但 fix32-abi 的实测结论（docs/qa/32bit/fix32-abi.md、abi32-truth.md）表明 host_abi
+     * 与 is_64_* 都不是空 body 的判别量，四个变体全部出流；故 32 位线保留真机 ABI。
+     * 若真机回归发现注册/取流空体，优先用 AbiExp 变体回滚，而不是改回假 ABI。
      */
-    private static final String PROFILE_MODEL = com.houg.tv.net.RealProfile.model();
-    private static final String PROFILE_BRAND = com.houg.tv.net.RealProfile.brand();
-    private static final String PROFILE_MANUFACTURER = com.houg.tv.net.RealProfile.manufacturer();
     private static final String PROFILE_CPU_ABI = com.houg.tv.net.RealProfile.hostAbi();
-    private static final String PROFILE_OS_VERSION = com.houg.tv.net.RealProfile.osVersion();
-    private static final int PROFILE_OS_API = com.houg.tv.net.RealProfile.osApi();
-    private static final String PROFILE_RESOLUTION = com.houg.tv.net.RealProfile.resolution();
-    private static final int PROFILE_DPI = com.houg.tv.net.RealProfile.dpi();
     /** 与播放画像（PlaybackSigner/SignedRequest）保持一致：注册时声明为手机端。 */
     private static final String PROFILE_DRAGON_DEVICE_TYPE = "phone";
 
@@ -354,15 +357,20 @@ public final class DeviceRegister {
         header.put("git_hash", "3a88f4e");
         header.put("release_build", "b5e187f");
         header.put("os", "Android");
-        header.put("os_version", dp != null ? dp.osVersion : PROFILE_OS_VERSION); // 字符串！
-        header.put("os_api", dp != null ? Integer.parseInt(dp.osApi) : PROFILE_OS_API);
-        header.put("device_model", dp != null ? dp.deviceType : PROFILE_MODEL);
-        header.put("device_brand", dp != null ? dp.deviceBrand : PROFILE_BRAND);
-        header.put("device_manufacturer", dp != null ? dp.deviceManufacturer : PROFILE_MANUFACTURER);
+        // 硬件字段：UNIFY_PROFILE 打开时与 DeviceProfile（注册/取流/内容同一画像）一致；
+        // 只有关掉统一画像时才落到 RealDeviceFields 的真机取值口。
+        // ★ 合并 fix/real-device-fields：兜底从 PROFILE_* 常量改为 RealDeviceFields.*
+        //   （唯一硬件取值口），display_density 也由写死的 "xxhdpi" 改为按密度桶实算。
+        //   两者读的是同一台真机，差异只在「Build 读不到时」的历史兜底值。
+        header.put("os_version", dp != null ? dp.osVersion : RealDeviceFields.osVersion()); // 字符串！
+        header.put("os_api", dp != null ? Integer.parseInt(dp.osApi) : RealDeviceFields.osApiInt());
+        header.put("device_model", dp != null ? dp.deviceType : RealDeviceFields.model());
+        header.put("device_brand", dp != null ? dp.deviceBrand : RealDeviceFields.brand());
+        header.put("device_manufacturer", dp != null ? dp.deviceManufacturer : RealDeviceFields.manufacturer());
         header.put("cpu_abi", PROFILE_CPU_ABI);
-        header.put("density_dpi", dp != null ? Integer.parseInt(dp.dpi) : PROFILE_DPI);
-        header.put("display_density", "xxhdpi");
-        header.put("resolution", dp != null ? dp.resolution : PROFILE_RESOLUTION);
+        header.put("density_dpi", dp != null ? Integer.parseInt(dp.dpi) : RealDeviceFields.dpiInt());
+        header.put("display_density", RealDeviceFields.densityClass());
+        header.put("resolution", dp != null ? dp.resolution : RealDeviceFields.resolution());
         header.put("language", "zh");
         header.put("timezone", 8);
         header.put("access", "wifi");
@@ -394,6 +402,11 @@ public final class DeviceRegister {
         header.put("is_system_app", 0);
         header.put("sdk_flavor", "china");
         header.put("guest_mode", 0);
+        // 身份日志（HgIdent）：注册是「这台设备是谁」的第一次声明，必须留一行，
+        // 线上才能比对「注册时的硬件值」与「取流 query 的硬件值」是不是同一台机器。
+        // 注册本身很便宜（缓存 + 60s 冷却），这里不做去重，每次注册都写。
+        RealDeviceFields.stamp(null,
+                RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS ? "real" : "fake");
 
         JSONObject root = new JSONObject();
         root.put("magic_tag", "ss_app_log");

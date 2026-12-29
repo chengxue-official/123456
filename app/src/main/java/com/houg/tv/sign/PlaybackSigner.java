@@ -86,6 +86,14 @@ public final class PlaybackSigner {
      * {@link com.houg.tv.net.DeviceProfile#putMap(java.util.Map)}（统一画像，见
      * {@link com.houg.tv.net.DeviceProfile#UNIFY_PROFILE}）或
      * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖设备字段</b>。
+     *
+     * <p>★ 2026-12-29（合并 fix/real-device-fields）：本模板里的硬件字段（device_type /
+     * device_brand / os_api / os_version / resolution / dpi）是**假档案占位值**，只用于
+     * 「字段集合与顺序」。任何发往服务端的身份都必须先过
+     * {@code com.houg.tv.sign.RealDeviceFields.stamp(profile, src)}，由真机值覆盖
+     * （只覆盖已存在的键，不动顺序、不新增字段）。本类刻意保持纯 JDK、不 import
+     * android.*，就是为了还能用 javac 直接跑 signing.json 对拍；读真机硬件的动作
+     * 集中在 RealDeviceFields 一处，不要在签名器里引 android.os.Build。
      */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
         // 骨架唯一来源：FakeProfile.signingBaseline()（签名对拍 27 字段固定向量，顺序即签名顺序）。

@@ -1890,7 +1890,10 @@ public final class MetasecSigner {
                 // 护栏三件套（HgIso/HgAbi/HgPairsGate）必须进 applog.txt：现场只拿得到
                 // 用户上传的日志文件，logcat 是拿不到的；这三行就是「崩在哪个分支」的答案。
                 || s.startsWith("HgIso") || s.startsWith("HgAbi") || s.startsWith("HgPairsGate")
-                || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto");
+                || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto")
+                // 身份拼装日志（com.houg.tv.sign.RealDeviceFields，前缀 HgIdent）：
+                // 取流身份是线上排查第一现场，从 metasec 侧经过同一个前缀时也要进 AppLog。
+                || s.startsWith("HgIdent");
     }
 
     /**
