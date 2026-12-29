@@ -155,6 +155,10 @@ class PlayerActivity : AppCompatActivity() {
      * AV1 有声黑屏（线上 au20esnxau，TCL MT5879 / OMX.MS.AV1.Decoder）。
      */
     private var firstFrameRendered = false
+    /* ---- 取流归因（HgPlaySummary）：本集起播时刻 / 首帧耗时 / 是否已打总账 ---- */
+    private var hgPlayStartedAt = 0L
+    private var hgFirstFrameMs = -1L
+    private var hgEpisodeActive = false
 
     /** AV1 集是否已经为「无首帧」自动切过一次软解（防无限重试）。 */
     private var av1SoftRetried = false
@@ -496,6 +500,10 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun onRenderedFirstFrame() {
             firstFrameRendered = true
+            // 取流归因：首帧耗时只记第一次（切档重建不会再算一次起播）
+            if (hgFirstFrameMs < 0L && hgPlayStartedAt > 0L) {
+                hgFirstFrameMs = System.currentTimeMillis() - hgPlayStartedAt
+            }
             lastVideoFrameAt = System.currentTimeMillis()
             AppLog.d("PlayerActivity", "首帧渲染 编码=" + currentVariantCodec + playbackTag())
             // 真正出画面的那一刻才收起转圈（无感切集的核心：有画面就不该有 loading）
@@ -1127,6 +1135,13 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         val vid = vidList[currentPos]
+
+        // 取流归因：上一集若还挂着未打的总账（比如切集没走 onDestroy），先补打一条
+        if (hgEpisodeActive) emitHgPlaySummary()
+        hgEpisodeActive = true
+        hgPlayStartedAt = System.currentTimeMillis()
+        hgFirstFrameMs = -1L
+        App.netClient.hgSessionReset()
 
         // 取消上一次未完成的取流/解密请求，避免旧响应晚到覆盖新集
         playJob?.cancel()
@@ -2019,6 +2034,40 @@ class PlayerActivity : AppCompatActivity() {
     private fun actualQualityHeight(): Int {
         if (videoWidth > 0 && videoHeight > 0) return minOf(videoWidth, videoHeight)
         return currentVariantHeight
+    }
+
+    /**
+     * 取流归因：一次播放结束打一条总账 HgPlaySummary（字段口径见 docs/qa/32bit/applog-enrich.md）。
+     * firstFrameMs 未出首帧写 -1；codec 归一成 h264/h265/av1；resolution 写 "<N>P" 或 "-"。
+     */
+    private fun emitHgPlaySummary() {
+        if (!hgEpisodeActive) return
+        hgEpisodeActive = false
+        val height = actualQualityHeight()
+        val line = App.netClient.hgPlaySummary(
+            hgFirstFrameMs,
+            hgCodecLabel(currentVariantCodec),
+            if (height > 0) "${height}P" else "-"
+        )
+        AppLog.d("HgPlaySummary", line)
+    }
+
+    private fun hgCodecLabel(codec: String?): String {
+        val c = codec?.lowercase(Locale.ROOT) ?: return "-"
+        return when {
+            c.contains("hevc") || c.contains("265") -> "h265"
+            c.contains("av01") || c.contains("av1") -> "av1"
+            c.contains("264") -> "h264"
+            else -> hgSafeCodec(c)
+        }
+    }
+
+    private fun hgSafeCodec(codec: String): String {
+        // 只留字母数字，避免任何奇怪字符进日志
+        val sb = StringBuilder()
+        for (ch in codec) if (ch.isLetterOrDigit()) sb.append(ch)
+        val s = sb.toString()
+        return if (s.isEmpty()) "-" else s.take(12)
     }
 
     private fun updateQualityLabel() {
@@ -4101,6 +4150,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // 一次播放结束：先落取流总账（HgPlaySummary），再关播放器
+        emitHgPlaySummary()
         scope.cancel()
         handler.removeCallbacksAndMessages(null)
         recordHistory(force = true)

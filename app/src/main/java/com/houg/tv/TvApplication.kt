@@ -54,6 +54,9 @@ object App {
         // [exp/abi-consistency] 32 位取流 ABI 四变体实验开关：启动即读
         // /sdcard/Android/data/com.houg.tv/files/exp.flag（0..3，缺省 0），进程内只读一次
         com.houg.tv.net.AbiExp.warm(app)
+        // 取流归因：进程启动打一条环境行（HgEnv），云端拿到 applog 即可确认版本/ABI/机型。
+        // 开关在 NetClient.HG_REQ_SUMMARY，关掉返回 null 即不写。
+        NetClient.hgEnvLine()?.let { AppLog.d("HgEnv", it) }
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)
