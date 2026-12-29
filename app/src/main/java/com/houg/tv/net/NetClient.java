@@ -450,6 +450,68 @@ public final class NetClient {
     /** 详情页「相关推荐」最多展示几条。 */
     private static final int DETAIL_RELATED_MAX = 12;
 
+    /* ==================== 详情端点参数形状修正（DETAIL_PARAM_FIX） ==================== */
+
+    /**
+     * 详情类端点参数形状修正开关。
+     *
+     * <p>背景（2026-12-29 桌面直连实测，证据见 {@code docs/qa/32bit/fix32-detail-param.md}）：
+     * {@code /novel/player/video_detail/v1/}、{@code /novel/player/multi_video_detail/v1/}、
+     * {@code /novel/player/multi_video_detail/preload/v1} 三个端点只认<b>单数</b> {@code series_id}
+     * （字符串），只返回剧集元数据（{@code data.video_data}，没有 video_model）：
+     * <pre>
+     *   {"video_id":"..."}       -> 100001 "series_id invalid, param:"   (video_detail)
+     *   {"video_id":"..."}       -> 100001 "series_ids invalid"          (multi_video_detail)
+     *   {"series_ids":["..."]}   -> 100001 "series_ids invalid"          (服务端只认单数)
+     *   {"series_id":"..."}      -> code 0 + 约 16KB 元数据               (正确形状)
+     * </pre>
+     *
+     * <p>而 endpoints.json 的 {@code v5_playback_video_detail} / {@code v5_playback_multi_detail} /
+     * {@code v5_playback_detail_preload} 把这三个端点列进了 v5 播放候选，播放链路只有 {@code video_id}，
+     * 于是每次起播都拿播放体去打详情端点，被服务端按 100001 拒掉（线上 6 机型累计 427 次）。
+     *
+     * <p>{@code true}：播放链路遇到详情端点，有 series_id 就按正形发一次（元数据里若带
+     * video_model 也能直接用），没有则跳过；{@code false}：保留修复前的旧路径（播放体直发），
+     * 便于 A/B 对照。
+     */
+    static final boolean DETAIL_PARAM_FIX = true;
+
+    /**
+     * 进程内只发一次「正形探测」：详情端点只回元数据、给不出流，没必要每次起播都多打一个
+     * 18KB 请求；但留一次在线上日志里，证明修复后的形状确实被服务端接受（不会再出现 100001）。
+     */
+    private static volatile boolean detailShapeProbed = false;
+
+    /** 诊断日志用：去掉 query 的 URL（不打印 device_id / iid / _rticket 等敏感值）。 */
+    private static String v5Path(String url) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        String base = q < 0 ? url : url.substring(0, q);
+        int p = base.indexOf("://");
+        if (p >= 0) {
+            int s = base.indexOf('/', p + 3);
+            base = s < 0 ? base : base.substring(s);
+        }
+        return base;
+    }
+
+    /** 详情类端点：video_detail / multi_video_detail（含 /preload/ 变体）。 */
+    private static boolean isDetailEndpointUrl(String url) {
+        return url != null && (url.contains("/video_detail/") || url.contains("/multi_video_detail/"));
+    }
+
+    /**
+     * 详情类端点的请求体：<b>单数</b> {@code series_id}（字符串）+ {@code content_type}。
+     * 实测 content_type 可省；带上与官方抓包一致（multi_video_detail 抓包体里有 1004）。
+     */
+    private static JSONObject detailRequestJson(String seriesId) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("series_id", seriesId);
+        body.put("content_type", 1004);
+        return body;
+    }
+
+
     /** 详情页「同系列剧集」逐季探测的并发度（一个季号一个请求，并行发出）。 */
     private static final int DETAIL_SEASON_PARALLEL = 6;
 
@@ -1992,7 +2054,7 @@ public final class NetClient {
      * @param blockedOut BUG-104：输出参数。true = 本次全部尝试都是「200 空 body」
      *                   且无任何网络级异常（身份被网关判废的强指纹）。
      */
-    private JSONObject fetchVideoModel(String vid, AtomicBoolean blockedOut) throws Exception {
+    private JSONObject fetchVideoModel(String vid, String seriesId, AtomicBoolean blockedOut) throws Exception {
         // 取地址前同步兜一次注册：未注册设备一律 200 空 body / 101000。
         // 注册失败不阻塞请求：播放对身份要求松（不在黑名单即可），可继续尝试。
         try {
@@ -2089,12 +2151,51 @@ public final class NetClient {
                     // 依次尝试：官方换路径时只改 endpoints.json，不用重新发版。
         crashTrace("v5 路由开始，候选数=" + EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl()).size());
                     boolean spoofTried = false;
+                    boolean detailProbed = false;
                     for (String v5Url : EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl())) {
                         // 预算检查：18 条路由 × 每次最多 28s 超时会吃掉几分钟，
                         // 用户看到的是「一直转圈」。超预算立刻收手走兜底。
                         if (System.currentTimeMillis() >= deadline) {
                             AppLog.INSTANCE.d(TAG, "v5 路由预算耗尽，剩余路由跳过");
                             break;
+                        }
+                        // 【DETAIL_PARAM_FIX】playback 候选里混进了详情端点（v5_playback_video_detail /
+                        // v5_playback_multi_detail / v5_playback_detail_preload）。它们只认单数 series_id，
+                        // 且只回剧集元数据（无 video_model）：有 series_id 就按正形发一次，没有就跳过，
+                        // 不再拿播放体去打（旧行为 100001 "series_ids invalid"）。
+                        if (isDetailEndpointUrl(v5Url)) {
+                            String sid = seriesId == null ? "" : seriesId.trim();
+                            AppLog.INSTANCE.d(TAG, "HgDetail req=" + v5Path(v5Url)
+                                    + " params=" + (!DETAIL_PARAM_FIX
+                                    ? "video_id,content_type,biz_param(legacy)"
+                                    : (sid.isEmpty() || detailProbed
+                                    ? "skip(series_id unavailable)" : "series_id,content_type")));
+                            if (!DETAIL_PARAM_FIX) {
+                                // 开关关闭：保留修复前的旧路径（播放体直发详情端点），供 A/B
+                            } else if (sid.isEmpty() || detailProbed || detailShapeProbed) {
+                                continue;
+                            } else {
+                                detailProbed = true;
+                                detailShapeProbed = true;
+                                try {
+                                    JSONObject meta = playbackPostV5(v5Url,
+                                            gzip(detailRequestJson(sid).toString().getBytes("UTF-8")),
+                                            0, deadline);
+                                    JSONObject dm = meta == null ? null : extractVideoModel(meta, vid);
+                                    if (dm != null) {
+                                        AppLog.INSTANCE.d(TAG, "取流成功(详情端点) 路由=" + v5Url + " vid=" + vid);
+                                        DeviceRegister.maybeRefillBackupsAsync(client);
+                                        return dm;
+                                    }
+                                    AppLog.INSTANCE.d(TAG, "HgDetail resp code="
+                                            + (meta == null ? "empty" : String.valueOf(meta.optInt("code", 0)))
+                                            + " 详情端点只回元数据，继续下一条路由");
+                                } catch (Exception de) {
+                                    AppLog.INSTANCE.d(TAG, "HgDetail 失败: "
+                                            + (de.getMessage() == null ? "" : de.getMessage()));
+                                }
+                                continue;
+                            }
                         }
                         JSONObject json = null;
                         try {
@@ -2321,7 +2422,7 @@ public final class NetClient {
      * @param fromCacheOut 可选输出：true = 本次用的是缓存里的模型（调用方据此判断
      *                     fallback_api 是否已过期）。可为 null。
      */
-    private JSONObject cachedVideoModel(String vid, AtomicBoolean blockedOut,
+    private JSONObject cachedVideoModel(String vid, String seriesId, AtomicBoolean blockedOut,
                                         boolean[] fromCacheOut) throws Exception {
         // 锁内只做 map 操作（accessOrder 的 get 会改链表），日志与判定放到锁外
         PlayModelEntry entry;
@@ -2352,7 +2453,7 @@ public final class NetClient {
                     @Override
                     public PlayModelResult call() throws Exception {
                         AtomicBoolean blocked = new AtomicBoolean(false);
-                        JSONObject model = fetchVideoModel(target, blocked);
+                        JSONObject model = fetchVideoModel(target, seriesId, blocked);
                         return new PlayModelResult(model, blocked.get());
                     }
                 });
@@ -2407,7 +2508,7 @@ public final class NetClient {
     public void prewarmVideoModel(String vid) {
         if (vid == null || vid.isEmpty()) return;
         try {
-            cachedVideoModel(vid, new AtomicBoolean(false), null);
+            cachedVideoModel(vid, "", new AtomicBoolean(false), null);
             AppLog.INSTANCE.d(TAG, "预热播放模型完成 vid=" + vid);
         } catch (Exception e) {
             AppLog.INSTANCE.d(TAG, "预热播放模型失败（忽略） vid=" + vid
@@ -4716,6 +4817,15 @@ public final class NetClient {
      *                         H.264；显式选档时应给用户重试的机会。
      */
     public VideoModel videoModel(String vid, int maxHeight, boolean allowUnsupported) throws Exception {
+        return videoModel(vid, maxHeight, allowUnsupported, "");
+    }
+
+    /**
+     * 带 series_id 的取流入口：v5 播放路由里的详情端点在 DETAIL_PARAM_FIX 下按正形发一次，
+     * 需要调用方把已知 series_id 传进来（拿不到时传空串，详情类候选直接跳过）。
+     */
+    public VideoModel videoModel(String vid, int maxHeight, boolean allowUnsupported,
+                                 String seriesId) throws Exception {
         AppLog.INSTANCE.d(TAG, "videoModel video_id=" + vid);
         // BUG-104：身份拦截判定必须是「本次取流局部」的——NetClient 是全局单例，
         // 起播与预取下一集并发时，实例字段会被另一路请求的结果覆盖。
@@ -4730,7 +4840,7 @@ public final class NetClient {
         //   网关抖动（日志里同时保留 App 通道的真实异常）。
         Exception appErr;
         try {
-            return appVideoModel(vid, maxHeight, allowUnsupported, appBlocked);
+            return appVideoModel(vid, seriesId, maxHeight, allowUnsupported, appBlocked);
         } catch (Exception first) {
             appErr = first;
         }
@@ -4757,7 +4867,7 @@ public final class NetClient {
                     invalidatePlayModel(vid);
                     AppLog.INSTANCE.d(TAG, "AV1 重取换身份 新 device_id=" + DeviceRegister.deviceId());
                     Thread.sleep(300L);
-                    return appVideoModel(vid, maxHeight, allowUnsupported, appBlocked);
+                    return appVideoModel(vid, seriesId, maxHeight, allowUnsupported, appBlocked);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
@@ -4788,10 +4898,11 @@ public final class NetClient {
         throw appErr;
     }
 
-    private VideoModel appVideoModel(String vid, int maxHeight, boolean allowUnsupported,
+    private VideoModel appVideoModel(String vid, String seriesId, int maxHeight,
+                                     boolean allowUnsupported,
                                      AtomicBoolean blockedOut) throws Exception {
         boolean[] fromCache = new boolean[1];
-        JSONObject model = cachedVideoModel(vid, blockedOut, fromCache);
+        JSONObject model = cachedVideoModel(vid, seriesId, blockedOut, fromCache);
         if (model == null) throw new Exception("HG播放信息为空");
 
         // 新路由的可用资源在 fallback_api：普通 GET（播放器 UA，免签名）拿
@@ -4807,7 +4918,7 @@ public final class NetClient {
                 // 重取后 fromCache 为 false，不会再递归下去。
                 AppLog.INSTANCE.d(TAG, "缓存的 fallback_api 已失效，重新取流 vid=" + vid);
                 invalidatePlayModel(vid);
-                return appVideoModel(vid, maxHeight, allowUnsupported, blockedOut);
+                return appVideoModel(vid, seriesId, maxHeight, allowUnsupported, blockedOut);
             }
         }
 
