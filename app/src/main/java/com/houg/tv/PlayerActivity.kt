@@ -81,6 +81,16 @@ class PlayerActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var seriesId: String
+
+    /**
+     * 取流时带给 net 层的 series_id（DETAIL_PARAM_FIX 用）。
+     *
+     * <p>v5 播放路由里混着详情端点（video_detail / multi_video_detail），它们只认单数
+     * series_id，且只回剧集元数据。这里把已知的 series_id 传下去，net 层才知道能不能
+     * 按正形发一次；懒加载未初始化时返回空串，net 层会跳过详情类候选。
+     */
+    private fun detailSeriesId(): String =
+        if (::seriesId.isInitialized) seriesId else ""
     private lateinit var title: String
     private lateinit var cover: String
     private var vidList: List<String> = emptyList()
@@ -1256,7 +1266,7 @@ class PlayerActivity : AppCompatActivity() {
                     // 显式选档（非「自动」）时允许试本机探测判为不可用的编码：
                     // 有些 ROM 谎报/查询失败会把 1080P 电视判成「无 HEVC」，
                     // 只留 H.264 的 360 档，用户看到「锁 360、手动切没用」。
-                    App.netClient.videoModel(vid, limit, qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(vid, limit, qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 if (gen != playGen) return@launch
                 // 记录服务端实际给出的档位（服务端可能没有所请求档，会回退到最接近的）
@@ -2534,7 +2544,7 @@ class PlayerActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val video = withContext(Dispatchers.IO) {
-                    App.netClient.videoModel(vid, target, qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(vid, target, qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 // ⚠️ 不能走 prepareClearFile：它按 vid+档位缓存，720P 起播时已经把
                 // clear_<vid>_auto720.mp4 写好了，这里会直接命中缓存返回 720P 文件，
@@ -2598,7 +2608,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // 预取窗口内也不做同剧下一集：feed 模式下一步必然是换剧
                 val video = withContext(Dispatchers.IO) {
-                    App.netClient.videoModel(first.vid, maxVariantHeight(), qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(first.vid, maxVariantHeight(), qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 withContext(Dispatchers.IO) {
                     for (v in video.variants) {
@@ -2682,7 +2692,7 @@ class PlayerActivity : AppCompatActivity() {
                         AppLog.d("PlayerActivity", "预加载 pos=$pos vid=$vid")
                         val video = withContext(Dispatchers.IO) {
                             App.netClient.videoModel(vid, maxVariantHeight(),
-                                    qualityIndex != QUALITY_AUTO)
+                                    qualityIndex != QUALITY_AUTO, detailSeriesId())
                         }
                         withContext(Dispatchers.IO) {
                             // ⚠️ 与 prepareClearFile 保持一致：明文变体（encrypted=false）
