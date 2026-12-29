@@ -25,11 +25,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ul>
  *   <li>调用走 binder，子进程崩了主进程只收到 onServiceDisconnected，回 null 后走自研链；</li>
  *   <li>只有拿到原生崩溃证据（G4：标记残留 / ApplicationExitInfo / SIGSEGV 等）才累加死亡数，
- *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；
- *       bind-fail / 纯超时 / 无证据的断连一律只做本会话否决（重启自动恢复）；</li>
+ *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；</li>
  *   <li>主进程进 native 前先同步落盘 risky_pending（G8），主进程真崩了下次启动才有据可依；</li>
- *   <li>超时同样按「本会话否决」处理（子进程卡在 native 里和崩了没区别，不能拖住首播预算），
- *       但不记死亡、不落盘停用。</li>
+ *   <li>纯超时既不记死亡也不立刻熔断：超时可能只是慢机冷启动一次没等到，一票否决会让整段
+ *       播放期都掉到自研链（Medusa 652B → 200 空体）。但同一进程连续 {@link #TIMEOUT_VETO_STREAK}
+ *       次超时说明原生段确实卡死，此时才熔断，免得每轮都白等 2.5s；</li>
+ *   <li>bind-fail 同样不立刻熔断（新装/覆盖安装会瞬时失败），由连续原生证据兜住。</li>
  * </ul>
  */
 public final class MetasecIso {
@@ -45,7 +46,8 @@ public final class MetasecIso {
     private static final long BIND_TIMEOUT_MS = 2000L;
 
     /**
-     * 本轮会话熔断：任一次 binder 超时 / 子进程消失就置位，此后取流直接跳过原生。
+     * 本轮会话熔断：任一次子进程真的消失（binder-dead）就置位，此后取流直接跳过原生。
+     * 纯超时不置位——超时只进死亡台账，连续发生同样会走到停用（见 {@link #noteDeath}）。
      *
      * <p>为什么一次就够：单次死亡已经证明这台机器的 native 段不可靠；再拉一次子进程
      * 不会得到不同结果，只会把首播预算再烧 2.5s，并在 tombstone 里多留一具尸体。
@@ -55,6 +57,12 @@ public final class MetasecIso {
     private static volatile int vetoCount = 0;
     /** 死亡升级：达到 MetasecSigner.SIGN_DEATH_LIMIT 后本会话永久跳过原生。 */
     private static volatile boolean escalatedToBuiltin = false;
+    /**
+     * 连续超时计数：单次 2.5s 超时可能只是慢机冷启动，不熔断；连续
+     * {@link #TIMEOUT_VETO_STREAK} 次说明原生段真卡住，才熔断避免每轮白等。
+     */
+    private static volatile int timeoutStreak = 0;
+    private static final int TIMEOUT_VETO_STREAK = 2;
 
     /** 主进程侧打点的节流窗口：aplist-poll（150ms 一次）不能每次都落一行。 */
     private static final long HG_GAP_MS = 30_000L;
@@ -194,6 +202,7 @@ public final class MetasecIso {
         hg("HG_ISO sign ok stage=" + stage + " pairs=" + m.size());
         // 能签出结果说明上次死亡是偶发：清计数，别让历史崩溃累积成永久停用。
         resetDeaths(ctx);
+        timeoutStreak = 0;
         return new Res(m, lastApListReady, true);
     }
 
@@ -405,13 +414,18 @@ public final class MetasecIso {
         }
         boolean nativeDeath = !MetasecSigner.SIGN_DEATH_NATIVE_ONLY || evidence != null;
         lastReady = false;
-
-        // 会话级熔断：本轮后续取流不再拉子进程（=「不足也不许崩」）。
-        // 原生证据模式下连 bind-fail 也熔断：它同样是「这次别再用原生」的信号，而否决只作用
-        // 于本进程、重启即恢复；退一步说，不熔断就会拿 2 次落盘机会去赌瞬时故障。
-        boolean subprocessTouched = "binder-dead".equals(why) || "timeout".equals(why);
-        boolean veto = MetasecSigner.SIGN_DEATH_NATIVE_ONLY || subprocessTouched;
-        if (veto) {
+        // 会话级熔断：只有「这次真的撞到原生」才熔断（=「不足也不许崩」）。
+        // 纯超时不熔断：一次 2.5s 等待不该把整段播放期压到 builtin 链（Medusa 652B → 200 空体）；
+        // 但同一进程连续 TIMEOUT_VETO_STREAK 次超时说明原生段确实卡住了，这时才熔断，
+        // 避免每轮都白等 2.5s 还不干活。bind-fail 同理不熔断，由原生证据兜住。
+        boolean subprocessTouched = "binder-dead".equals(why);
+        if ("timeout".equals(why)) {
+            timeoutStreak++;
+            if (timeoutStreak >= TIMEOUT_VETO_STREAK) subprocessTouched = true;
+        } else {
+            timeoutStreak = 0;
+        }
+        if (subprocessTouched) {
             nativeVeto = true;
             vetoCount++;
         }
