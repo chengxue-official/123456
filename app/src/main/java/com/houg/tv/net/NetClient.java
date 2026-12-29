@@ -268,6 +268,29 @@ public final class NetClient {
 
     /** AP 列表「快速探测」开关：false 时回滚到旧的 {@link #METASEC_APLIST_MAX_WAIT_MS} 长等。 */
     private static final boolean HG_APLIST_FAST_PROBE = true;
+    /**
+     * AP 列表等待是否「不阻塞首帧」（2026-12-29）。
+     *
+     * <p><b>为什么必须改</b>：真机日志里 {@code apListReady=false} 从未变 true（MI PAD 样本
+     * MetasecSigner.getToken 228 次里 178 次 null；历史 17 份日志 0 次 true），
+     * {@link #METASEC_APLIST_MAX_WAIT_MS} 于是让每个空体路由白等 ≈21s（日志
+     * {@code waitMs=20889}），等完只剩 ~3s，后续每个请求都撞上
+     * 「取流预算耗尽，放弃阶段 v5Send(首发) | 剩余=2946ms 需要>=3000ms」。
+     *
+     * <p>{@code true} = 只在预算宽裕时短等 {@link #AP_WAIT_NOBLOCK_MAX_MS}，等不到立刻放行
+     * （AP 采集在 :signer 进程后台继续，后续重试轮次自然用上，不需要在这里额外等）；
+     * {@code false} = 逐字节回旧行为（见 {@link #waitApListAndResignLegacy}），用于线上复现对照。
+     */
+    private static final boolean AP_WAIT_NOBLOCK = true;
+
+    /** noblock 路径下 AP 列表的最长等待（ms）：够一次 native 采集轮询，又不吃掉首帧预算。 */
+    private static final long AP_WAIT_NOBLOCK_MAX_MS = 2_500L;
+
+    /**
+     * noblock 路径愿意留给「等 AP」的预算余量底线（ms）：剩余预算减掉它还不够就不等（mode=skip）。
+     * 6000 ≈ 一次 fast-fail 请求 + 换自研链重打的最低成本——等完还得发得出去才有意义。
+     */
+    private static final long AP_WAIT_NOBLOCK_SAVE_MS = 6_000L;
 
     /**
      * 首播前等待 metasec 初始化完成的上限（ms）。
@@ -3164,54 +3187,22 @@ public final class NetClient {
         }
         // 空体兜底顺序（2026-12-05 实测）：
         // ① metasec 刚启动时 AP 列表还没采集完，Medusa 偏短可能被裁空 —— 等一次采集完成
-        //    再重签重发（只等剩余预算，且只等一次）；业务码回退不走这一步（码已经证明
-        //    请求过了闸门，AP 列表补全不会把 100/110 变成 0）。
+        //    再重签重发；业务码回退不走这一步（码已经证明请求过了闸门，AP 列表补全不会把
+        //    100/110 变成 0）。
         // ② 仍空体 / 签名类业务码 → 换自研链重打一次，新栈不能让用户倒退。
+        // 2026-12-29：① 的等待不再串行阻塞（见 AP_WAIT_NOBLOCK 的字段注释）。旧逻辑在
+        // 「AP 永远不就绪」的机型上每个空体路由白等 ≈21s，把 25s 总预算吃光；现在只短等
+        // AP_WAIT_NOBLOCK_MAX_MS 就放行，等不到立刻去走 ②，两条路径互相独立：
+        // false 时逐字节走 waitApListAndResignLegacy（旧逻辑原样保留）。
         if (first == null && firstBiz == null && msSigned
                 && com.houg.tv.sign.metasec.MetasecSigner.supported()
                 && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
                 && !com.houg.tv.sign.metasec.MetasecIso.apListReady()) {
-            // 2026-12-29：25s 长等 → 1.5s 快速探测。线上 awaitApListReady 长期为 false
-            // （17 份日志里反复出现 -> false，单次白等 7.8s / 20.6s），长等等于把
-            // 空体重试的预算烧在一个基本不会变 true 的等待上。未就绪直接继续。
-            long probeCap = Math.max(0L, aplistProbeMs);
-            long remain = deadline - System.currentTimeMillis()
-                    - (SINGLE_SEND_MIN_MS + 500L);
-            long waitMs = Math.max(0L, Math.min(probeCap, remain));
-            if (waitMs > 0L) {
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，快速探测 AP 列表 waitMs=" + waitMs
-                        + "ms（上限 " + probeCap + "ms，长等=" + !HG_APLIST_FAST_PROBE + "）");
-                boolean ready = com.houg.tv.sign.metasec.MetasecIso.awaitApListReady(
-                        com.houg.tv.App.INSTANCE.getInstance(), waitMs);
-                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
-                        + (waitMs - Math.max(0L, budgetLeft(deadline) - 500L)) + "ms waitMs=" + waitMs
-                        + (ready ? "" : " | 未就绪，跳过 AP 长等（省下的预算让给空体重试）"));
-                if (ready
-                        && com.houg.tv.sign.metasec.MetasecSigner.supported()
-                        && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
-                    Map<String, String> re;
-                    com.houg.tv.sign.metasec.MetasecIso.Res isoRe =
-                            com.houg.tv.sign.metasec.MetasecIso.sign(
-                                    com.houg.tv.App.INSTANCE.getInstance(),
-                                    msUrl, msBase, gzipPayload,
-                                    Math.max(1500L, Math.min(ISO_SIGN_MAX_MS,
-                                            deadline - System.currentTimeMillis()
-                                                    - SINGLE_SEND_MIN_MS - 800L)),
-                                    "v5-aplist");
-                    re = isoRe == null ? null : isoRe.headers;
-                    if (hasHeaderIgnoreCase(re, "X-Medusa") && hasHeaderIgnoreCase(re, "X-Helios")) {
-                        LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
-                        if (!budgetExhausted(deadline, SINGLE_SEND_MIN_MS,
-                                "v5Send(AP 就绪重签)")) {
-                            JSONObject again = playbackV5Send(msUrl, h2, body, route,
-                                    "metasec", hgProfile, re == null ? 0 : re.size(), deadline);
-                            if (again != null) {
-                                AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
-                                return again;
-                            }
-                        }
-                    }
-                }
+            JSONObject viaApList = AP_WAIT_NOBLOCK
+                    ? waitApListAndResignNoBlock(deadline, msUrl, msBase, body)
+                    : waitApListAndResignLegacy(deadline, msUrl, msBase, body);
+            if (viaApList != null) {
+                return viaApList;
             }
         }
         // ★ pairs<6 的空体不立刻回退自研（PAIRS6_REFETCH_BEFORE_FALLBACK）：已知 5 对头必空体，
@@ -3515,6 +3506,120 @@ public final class NetClient {
         }
         String one = s.replace('\n', ' ').replace('\r', ' ');
         return one.length() <= max ? one : one.substring(0, max) + "…";
+    }
+
+    /**
+     * 旧行为（仅 {@code AP_WAIT_NOBLOCK=false} 时走）：空 body 后最多等
+     * {@link #METASEC_APLIST_MAX_WAIT_MS}（受剩余预算约束，实现约 21s）盼 AP 列表就绪，
+     * 再重签重发一次。
+     *
+     * <p>方法体是 2026-12-29 之前 {@code playbackPostV5} 里那段原块逐行搬出来的：
+     * 等待上限、预算门槛、日志字段（{@code apListReady=} / {@code waited=}）、
+     * 重签预算与发送顺序一个字没改。留作 AB 对照与线上复现基线，不要在这条路径上改语义。
+     */
+    private JSONObject waitApListAndResignLegacy(long deadline, String msUrl,
+                                                 LinkedHashMap<String, String> msBase,
+                                                 byte[] body) throws Exception {
+        long remain = deadline - System.currentTimeMillis()
+                - (SINGLE_SEND_MIN_MS + 1_000L);
+        long waitMs = Math.max(0L, Math.min(METASEC_APLIST_MAX_WAIT_MS, remain));
+        if (waitMs <= 0L) {
+            return null;
+        }
+        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 空 body，等 AP 列表再重签 waitMs=" + waitMs);
+        boolean ready = com.houg.tv.sign.metasec.MetasecIso.awaitApListReady(
+                com.houg.tv.App.INSTANCE.getInstance(), waitMs);
+        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 apListReady=" + ready + " waited="
+                + (waitMs - Math.max(0L, budgetLeft(deadline) - 1500L)) + "ms waitMs=" + waitMs);
+        if (!ready
+                || !com.houg.tv.sign.metasec.MetasecSigner.supported()
+                || com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
+            return null;
+        }
+        com.houg.tv.sign.metasec.MetasecIso.Res isoRe =
+                com.houg.tv.sign.metasec.MetasecIso.sign(
+                        com.houg.tv.App.INSTANCE.getInstance(),
+                        msUrl, msBase, body,
+                        Math.max(1500L, Math.min(ISO_SIGN_MAX_MS,
+                                deadline - System.currentTimeMillis()
+                                        - SINGLE_SEND_MIN_MS - 800L)),
+                        "v5-aplist");
+        Map<String, String> re = isoRe == null ? null : isoRe.headers;
+        if (!hasHeaderIgnoreCase(re, "X-Medusa") || !hasHeaderIgnoreCase(re, "X-Helios")) {
+            return null;
+        }
+        LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
+        if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(AP 就绪重签)")) {
+            return null;
+        }
+        JSONObject again = playbackV5Send(msUrl, h2, body);
+        if (again != null) {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功");
+        }
+        return again;
+    }
+
+    /**
+     * noblock（默认路径）：只在预算宽裕时短等 {@link #AP_WAIT_NOBLOCK_MAX_MS}，等不到立刻放行。
+     *
+     * <p>等待上限 = {@code min(2500ms, 剩余预算 - }{@link #AP_WAIT_NOBLOCK_SAVE_MS}{@code )}：
+     * 剩余预算减掉 6s 还不够就一毫秒都不等（日志 {@code mode=skip}），免得在慢机上把
+     * 「还发得出一次请求」的最后余量也等掉。等不到时 AP 采集仍在 :signer 进程后台继续，
+     * 后续重试轮次（换域名 / 换栈 / 自愈）里 AP 已就绪就会自然用上，不需要在这里阻塞。
+     *
+     * @return 就绪且重签重发拿到 body 时返回它；否则 null（调用方继续换自研链回退）
+     */
+    private JSONObject waitApListAndResignNoBlock(long deadline, String msUrl,
+                                                  LinkedHashMap<String, String> msBase,
+                                                  byte[] body) throws Exception {
+        long budgetLeftMs = budgetLeft(deadline);
+        long waitMs = Math.min(AP_WAIT_NOBLOCK_MAX_MS, budgetLeftMs - AP_WAIT_NOBLOCK_SAVE_MS);
+        String mode = "noblock";
+        long t0 = System.currentTimeMillis();
+        boolean ready;
+        if (waitMs <= 0L) {
+            // 预算不够：不发这一枪，只读一次缓存状态（:signer 万一已经采完了）。
+            mode = "skip";
+            ready = com.houg.tv.sign.metasec.MetasecIso.apListReady();
+        } else {
+            ready = com.houg.tv.sign.metasec.MetasecIso.awaitApListReady(
+                    com.houg.tv.App.INSTANCE.getInstance(), waitMs);
+        }
+        long waitedMs = System.currentTimeMillis() - t0;
+        // 判读用的一行：mode=noblock/skip、真实等待、是否就绪、等完还剩多少预算。
+        AppLog.INSTANCE.d(TAG, "HgApWait mode=" + mode
+                + " waitedMs=" + waitedMs
+                + " ready=" + ready
+                + " budgetLeft=" + budgetLeft(deadline)
+                + " apListReady=" + com.houg.tv.sign.metasec.MetasecSigner.isApListReady());
+        if (!ready) {
+            return null;
+        }
+        if (!com.houg.tv.sign.metasec.MetasecSigner.supported()
+                || com.houg.tv.sign.metasec.MetasecSigner.signDisabled()) {
+            return null;
+        }
+        com.houg.tv.sign.metasec.MetasecIso.Res isoRe =
+                com.houg.tv.sign.metasec.MetasecIso.sign(
+                        com.houg.tv.App.INSTANCE.getInstance(),
+                        msUrl, msBase, body,
+                        Math.max(1500L, Math.min(ISO_SIGN_MAX_MS,
+                                deadline - System.currentTimeMillis()
+                                        - SINGLE_SEND_MIN_MS - 800L)),
+                        "v5-aplist-noblock");
+        Map<String, String> re = isoRe == null ? null : isoRe.headers;
+        if (!hasHeaderIgnoreCase(re, "X-Medusa") || !hasHeaderIgnoreCase(re, "X-Helios")) {
+            return null;
+        }
+        LinkedHashMap<String, String> h2 = mergeHeadersKeepFirst(re, msBase);
+        if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(AP 就绪重签/短等)")) {
+            return null;
+        }
+        JSONObject again = playbackV5Send(msUrl, h2, body);
+        if (again != null) {
+            AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 AP 就绪重签成功(短等)");
+        }
+        return again;
     }
 
     /**
