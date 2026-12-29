@@ -51,6 +51,9 @@ object App {
         searchHistory = SearchHistory(app)
         // 开启日志文件持久化（全量、跨启动保留），必须在第一笔日志之前
         AppLog.attach(app)
+        // [exp/abi-consistency] 32 位取流 ABI 四变体实验开关：启动即读
+        // /sdcard/Android/data/com.houg.tv/files/exp.flag（0..3，缺省 0），进程内只读一次
+        com.houg.tv.net.AbiExp.warm(app)
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)

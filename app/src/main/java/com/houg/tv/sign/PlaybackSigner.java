@@ -72,6 +72,9 @@ public final class PlaybackSigner {
         m.put("resolution", "1280*2772");
         m.put("dpi", "520");
         m.put("update_version_code", MS_VERSION_CODE);
+        // 这里的 host_abi 只是内置缺省档案值：两条取流路径（playbackPostV5 / playbackPost）
+        // 都会在送签前用 AbiExp.hostAbi() 覆盖它（本类必须保持纯 JDK，不能引 android 依赖）。
+        // 集成分支：默认 EXP_ABI_* 全关 → AbiExp.hostAbi() 原样返回 arm64-v8a，与旧行为一致。
         m.put("host_abi", "arm64-v8a");
         m.put("dragon_device_type", "phone");
         m.put("pv_player", MS_VERSION_CODE);
