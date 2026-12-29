@@ -117,7 +117,8 @@ object UpdateDialog {
     }
 
     private fun downloadAndInstall(activity: Activity, scope: CoroutineScope, remote: UpdateChecker.Remote) {
-        val needsPermission = Build.VERSION.SDK_INT >= 26 && !canInstallUnknown(activity)
+        // 仅用于日志判定（部分 ROM 该 API 不可靠，不作为拦截条件）
+        val unknownSourcesBlocked = Build.VERSION.SDK_INT >= 26 && !canInstallUnknown(activity)
 
         val progress = AlertDialog.Builder(activity)
             .setTitle("正在下载更新")
@@ -143,8 +144,20 @@ object UpdateDialog {
             // 旧逻辑会直接弹「需要授权」并 return，用户被卡死、永远更新不了。
             // 现在直接唤起安装器——系统安装器自己会在需要时弹授权页；
             // 安装器起不来（无 install 权限 / 被 ROM 拦截）时再给分厂商引导。
-            val ok = UpdateChecker.install(activity, apk)
-            if (!ok && needsPermission) showInstallGuide(activity)
+            //
+            // 2026-12（P1-2）：失败时**一律**给引导，不再只在「未知来源未开」时弹——
+            // 64 位进程回落 32 位包在 64 位专属设备上会静默「应用未安装」，旧逻辑
+            // 因为 needsPermission=false 什么都不显示。abiFallbackReason 透传给
+            // install()，让它先识别必失败的 ABI 不匹配并写日志。
+            val ok = UpdateChecker.install(activity, apk, remote.abiFallbackReason)
+            if (!ok) {
+                com.houg.tv.util.AppLog.d(
+                    "UpdateChecker",
+                    "安装失败：未知来源疑似未授权=" + unknownSourcesBlocked +
+                            " ABI回落=" + remote.abiFallbackReason.ifEmpty { "否" }
+                )
+                showInstallGuide(activity)
+            }
         }
     }
 
@@ -160,12 +173,16 @@ object UpdateDialog {
      *
      * 覆盖常见电视 ROM 的开启路径（小米/红米电视为「账号与安全 → 安装未知来源应用」，
      * 且部分系统还有「纯净模式」会二次拦截），并提供直接跳系统的入口。
+     *
+     * 2026-12（P1-2）：失败路径现在一律走到这里，文案补一句总起，明确这是「被系统拦截」
+     * 而不是包坏了——旧实现只在「未知来源未开」时弹，ROM 拦截/ABI 不匹配时用户零反馈。
      */
     private fun showInstallGuide(activity: Activity) {
         AlertDialog.Builder(activity)
             .setTitle("需要开启安装权限")
             .setMessage(
-                "请在系统设置中允许「红果TV」安装应用后重试：\n\n" +
+                "安装被系统拦截，请允许安装「未知来源」后重试。\n\n" +
+                        "请在系统设置中允许「红果TV」安装应用后重试：\n\n" +
                         "· 小米/红米电视：设置 → 账号与安全 → 安装未知来源应用 → 允许\n" +
                         "· 若提示「纯净模式」拦截，请一并关闭纯净模式\n" +
                         "· 其他品牌：设置 → 安全 → 未知来源 / 应用安装权限\n\n" +
