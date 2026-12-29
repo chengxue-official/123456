@@ -37,6 +37,36 @@ public final class MetasecIso {
     private static final int MAX_DEATHS = 2;
     private static final long BIND_TIMEOUT_MS = 2000L;
 
+    /** 主进程侧打点的节流窗口：aplist-poll（150ms 一次）不能每次都落一行。 */
+    private static final long HG_GAP_MS = 30_000L;
+    private static final java.util.HashMap<String, Long> hgLast = new java.util.HashMap<>();
+
+    /**
+     * 主进程侧关键打点：AppLog + logcat 双写，正文行首统一 "HgSigner " 前缀
+     * （与 :signer 子进程里的打点同一套检索键）。
+     *
+     * <p>为什么要在主进程也记：子进程崩了以后，主进程这边「绑上了没 / 等多久 / binder 死还是超时 /
+     * 连续几次后停用」是唯一能解释「为什么这次取流走了自研链」的证据。
+     */
+    private static void hg(String s) {
+        Log.i(TAG, "HgSigner " + s);
+        try {
+            com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSigner " + s);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 同一 key 在 [HG_GAP_MS] 内只落一行（用于 150ms 一次的轮询路径）。 */
+    private static void hgThrottled(String key, String s) {
+        synchronized (hgLast) {
+            long now = System.currentTimeMillis();
+            Long last = hgLast.get(key);
+            if (last != null && now - last.longValue() < HG_GAP_MS) return;
+            hgLast.put(key, Long.valueOf(now));
+        }
+        hg(s);
+    }
+
     /** 上次子进程回报的状态（供空体兜底判断要不要等 AP 列表重签）。 */
     private static volatile boolean lastApListReady = false;
     private static volatile boolean lastReady = false;
@@ -110,7 +140,10 @@ public final class MetasecIso {
                            long timeoutMs, String stage) {
         if (ctx == null || url == null) return new Res(null, lastApListReady, true);
         // 本机已判死（连续崩过 2 次）：连子进程都不拉起来——拉起来也要再碰一遍会崩的 native。
-        if (MetasecSigner.signDisabled()) return new Res(null, false, true);
+        if (MetasecSigner.signDisabled()) {
+            hg("HG_ISO skip signDisabled stage=" + stage);
+            return new Res(null, false, true);
+        }
         Bundle data = call(ctx, url, headers, body, timeoutMs, stage);
         if (data == null) return new Res(null, lastApListReady, false);
 
@@ -121,10 +154,14 @@ public final class MetasecIso {
             // init 失败 / 签名回 null：子进程还活着，属于结构性不可用，不算崩溃。
             Log.i(TAG, "SIGNER sign 不可用 stage=" + stage
                     + " err=" + data.getString(SignerService.K_ERR));
+            // 轮询路径（150ms 一次）节流，别把真现场刷掉
+            hgThrottled("unavail-" + stage, "HG_ISO sign unavailable stage=" + stage
+                    + " err=" + data.getString(SignerService.K_ERR));
             return new Res(null, lastApListReady, true);
         }
         Map<String, String> m = new HashMap<>();
         for (String k : pairs.keySet()) m.put(k, pairs.getString(k));
+        hg("HG_ISO sign ok stage=" + stage + " pairs=" + m.size());
         // 能签出结果说明上次死亡是偶发：清计数，别让历史崩溃累积成永久停用。
         resetDeaths(ctx);
         return new Res(m, lastApListReady, true);
@@ -138,8 +175,12 @@ public final class MetasecIso {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                hg("HG_ISO warmup start");
                 Bundle d = call(app, null, null, null, 20000L, "warmup");
                 Log.i(TAG, "SIGNER warmup 完成 ready=" + (d != null && d.getBoolean(SignerService.K_READY)));
+                hg("HG_ISO warmup done alive=" + (d != null)
+                        + " ready=" + (d != null && d.getBoolean(SignerService.K_READY))
+                        + " aplist=" + (d != null && d.getBoolean(SignerService.K_APLIST)));
             }
         }, "iso-warmup").start();
     }
@@ -171,6 +212,7 @@ public final class MetasecIso {
         final AtomicReference<Bundle> reply = new AtomicReference<>();
         final AtomicBoolean dead = new AtomicBoolean(false);
         final CountDownLatch latch = new CountDownLatch(1);
+        final long callT0 = System.currentTimeMillis();
         final Messenger replyTo = new Messenger(
                 new ReplyHandler(replyHandler().getLooper(), reply));
 
@@ -227,9 +269,12 @@ public final class MetasecIso {
             Log.w(TAG, "SIGNER bind 失败 " + t);
         }
         if (!bound) {
+            hg("HG_ISO bind FAIL stage=" + stage);
             noteDeath(ctx, stage, "bind-fail");
             return null;
         }
+        hgThrottled("bindok-" + stage, "HG_ISO bind ok stage=" + stage
+                + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
 
         Bundle data = null;
         try {
@@ -252,6 +297,9 @@ public final class MetasecIso {
         }
         if (data == null) {
             noteDeath(ctx, stage, dead.get() ? "binder-dead" : "timeout");
+        } else {
+            hgThrottled("reply-" + stage, "HG_ISO reply stage=" + stage
+                    + " cost=" + (System.currentTimeMillis() - callT0) + "ms");
         }
         return data;
     }
@@ -267,7 +315,9 @@ public final class MetasecIso {
         Log.i(TAG, "SIGNER-DIED stage=" + stage + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
         com.houg.tv.util.AppLog.INSTANCE.d(TAG, "SIGNER-DIED stage=" + stage
                 + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
+        hg("HG_ISO " + why + " stage=" + stage + " deaths=" + n + "/" + MAX_DEATHS);
         if (n >= MAX_DEATHS) {
+            hg("HG_ISO disableOnThisDevice stage=" + stage + " deaths=" + n + " reason=子进程连续死亡");
             MetasecSigner.disableOnThisDevice(
                     "signer 连续 " + n + " 次死亡（最后 stage=" + stage + "）");
         }

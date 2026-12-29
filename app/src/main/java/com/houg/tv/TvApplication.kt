@@ -89,7 +89,16 @@ class TvApplication : Application() {
         super.onCreate()
         // :signer 子进程只跑 metasec 签名（SignerService），不要在这里重复整套 App 初始化：
         // 否则子进程也会建 NetClient、跑注册、开看门狗，既浪费又可能把主进程状态搅乱。
-        if (isSignerProcess()) return
+        if (isSignerProcess()) {
+            // 但日志必须落盘：原先这里直接 return，AppLog.attach 从未执行，子进程里的
+            // MetasecSigner.log() 只写 android.util.Log（线上抓不到 logcat），于是
+            // 2.1.6.4(220) 真机日志里一行 metasec 初始化都没有，崩在哪一步完全无痕。
+            // attachSecondary 只做单行 O_APPEND 追加：不建内存缓冲、不轮转、不 rename。
+            AppLog.attachSecondary(this)
+            AppLog.signer("HgSigner attach proc=:signer pid=" + android.os.Process.myPid()
+                    + " bits=" + AppLog.abiBits())
+            return
+        }
         App.init(this)
         // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，这里会把 metasec 永久停用，
         // 之后取流直接走自研签名链 —— 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。

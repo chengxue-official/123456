@@ -61,6 +61,13 @@ public final class MetasecSigner {
     /** 就绪之前发生过多少次签名尝试（线上评估"被时序坑到"的比例）。 */
     private static final java.util.concurrent.atomic.AtomicInteger signBeforeReady =
             new java.util.concurrent.atomic.AtomicInteger();
+    /** 单次 init 最多落多少行 HgSigner 打点（约 20 行，防刷屏撑爆日志文件）。 */
+    private static final int MAX_INIT_HLOG = 20;
+    private static final java.util.concurrent.atomic.AtomicInteger initHlogLines =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** 签名流水号：崩溃哨兵里的 id，和日志里的 attempt 对得上「断在第几次」。 */
+    private static final java.util.concurrent.atomic.AtomicInteger signSeq =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     /** Official package version for PackageManager / ms.bd.c.q identity spoofing. */
     public static volatile int officialVersionCode = 74732;
@@ -156,6 +163,7 @@ public final class MetasecSigner {
         } catch (Throwable ignore) {
         }
         log("SIGN-DISABLED " + why + "，本机永久停用 metasec");
+        hlog("hardUnsupported=true reason=disableOnThisDevice why=" + why);
     }
 
     /** 启动时调用：上个进程若死在 native 签名段，就地停用 metasec 并在日志里留证。 */
@@ -170,6 +178,7 @@ public final class MetasecSigner {
             signDisabledCache = Boolean.TRUE;
             hardUnsupported = true;
             log("SIGN-DISABLED 上次进程消失在 native 签名段（" + pending + "），本机永久停用 metasec");
+            hlog("hardUnsupported=true reason=recoverFromCrash pending=" + pending);
         } catch (Throwable ignore) {
         }
     }
@@ -319,8 +328,14 @@ public final class MetasecSigner {
     /** 逐步初始化，每步落日志。返回 true = 全链成功。 */
     public static synchronized boolean init(Context ctx) {
         // 本机已判定 metasec 会杀进程：连 init 都不再碰，直接走自研链。
+        initHlogLines.set(0);
+        hlogCapped("init begin pid=" + android.os.Process.myPid()
+                + " bits=" + abiBits()
+                + " iso=" + ISO_MODE + " pkg=" + safePkg(ctx));
         if (signDisabled()) {
             hardUnsupported = true;
+            hlog("hardUnsupported=true reason=signDisabled(本机已永久停用 metasec)");
+            hlog("init false reason=signDisabled");
             return false;
         }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
@@ -367,9 +382,12 @@ public final class MetasecSigner {
             } catch (Throwable t) {
                 initError = "dex:" + t;
                 log("dex FAIL " + Log.getStackTraceString(t));
+                hlog("dex FAIL type=" + t.getClass().getName() + " msg=" + t.getMessage());
                 // 缺注入的官方 dex 是**结构性缺失**（32 位包、或发版脚本没注入），
                 // 重试一万次也一样，直接判本进程不支持 metasec。
                 hardUnsupported = true;
+                hlog("hardUnsupported=true reason=dexMissing");
+                hlog("init false reason=dex type=" + t.getClass().getSimpleName());
                 return false;
             }
             try {
@@ -386,10 +404,13 @@ public final class MetasecSigner {
             } catch (Throwable t) {
                 initError = "k3rt:" + t;
                 log("k3 lookup FAIL " + Log.getStackTraceString(t));
+                hlog("init false reason=k3Lookup type=" + t.getClass().getSimpleName());
                 return false;
             }
             try {
+                hlogCapped("loadLibrary metasec_ml begin bits=" + abiBits());
                 System.loadLibrary("metasec_ml");
+                hlogCapped("loadLibrary metasec_ml ok");
                 // 给 libmetasec_ml 的 RegisterNatives 留准备时间（官方 JNI_OnLoad 是
                 // 异步起线程做初始化的，立刻调用会 UnsatisfiedLinkError；超 2s 即判失败）
                 long dl0 = System.currentTimeMillis();
@@ -412,41 +433,57 @@ public final class MetasecSigner {
                 stages.append("probe:").append(regOk).append(":").append(System.currentTimeMillis() - dl0).append("ms;");
                 log("register-natives probe=" + regOk);
                 log("k3LoadedNative=" + regOk + " collectMode=" + collectMode());
+                hlog("register-natives probe=" + regOk
+                        + " cost=" + (System.currentTimeMillis() - dl0) + "ms");
                 if (!regOk) {
                     initError = "RegisterNatives probe timeout(2s)";
                     log("k3.a still Unresolved after 2s -> native never registered");
+                    hlog("init false reason=registerNativesTimeout");
                     return false;
                 }
             } catch (Throwable t) {
                 initError = "loadLibrary:" + t;
                 log("loadLibrary FAIL " + Log.getStackTraceString(t));
+                hlog("loadLibrary FAIL type=" + t.getClass().getName() + " msg=" + t.getMessage());
                 // 32 位包没有 libmetasec_ml.so：同样是结构性缺失。
                 hardUnsupported = true;
+                hlog("hardUnsupported=true reason=loadLibrary");
+                hlog("init false reason=loadLibrary");
                 return false;
             }
             pinV2Context(cl, app, "preNativeInit");
             try {
+                hsent("init begin stage=k3.a(16777219) bits=" + abiBits());
                 Object r = k3a.invoke(null, 16777219, 0, 0L, null, app);
                 stages.append("ninit:").append(r).append(";");
                 log("k3.a(16777219)=" + r);
+                hlog("k3.a(16777219)=" + r);
             } catch (Throwable t) {
                 initError = "nativeinit:" + t;
                 log("k3.a(16777219) FAIL " + Log.getStackTraceString(t));
+                hlog("k3.a(16777219) FAIL type=" + t.getClass().getName() + " msg=" + t.getMessage());
+                hlog("init false reason=nativeInit");
                 return false;
             }
             boolean ok;
             try {
+                hsent("init begin stage=MSManagerUtils.init bits=" + abiBits());
                 ok = initMs(app, cl, stages);
             } catch (Throwable t) {
                 initError = "msInit:" + Log.getStackTraceString(t);
                 log("MSManagerUtils.init FAIL " + Log.getStackTraceString(t));
+                hlog("MSManagerUtils.init FAIL type=" + t.getClass().getName()
+                        + " msg=" + t.getMessage());
+                hlog("init false reason=msInitThrow");
                 return false;
             }
             stages.append("msinit:").append(ok).append(";");
             log("MSManagerUtils.init=" + ok);
+            hlog("MSManagerUtils.init=" + ok + " collectMode=" + collectMode());
             pinV2Context(cl, app, "postMsInit");
             if (!ok) {
                 initError = "MSManagerUtils.init=false";
+                hlog("init false reason=msInitFalse");
                 return false;
             }
             try {
@@ -469,6 +506,7 @@ public final class MetasecSigner {
             initError = null;
             stageLog = stages.toString();
             log("INIT DONE " + stageLog + " sdk=" + sdkVersion);
+            hlog("INIT DONE " + stageLog + " sdk=" + sdkVersion);
         final ClassLoader clF = cl;
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override public void run() { armProbe(clF, "A12s"); }
@@ -480,6 +518,7 @@ public final class MetasecSigner {
         } catch (Throwable t) {
             initError = t.getClass().getSimpleName() + ":" + t.getMessage();
             log("init FAIL " + Log.getStackTraceString(t));
+            hlog("init false reason=throw " + t.getClass().getName() + ":" + t.getMessage());
             return false;
         }
     }
@@ -517,12 +556,25 @@ public final class MetasecSigner {
         arrWithUrl[arrStrict.length] = "URL";
         arrWithUrl[arrStrict.length + 1] = url;
         log("sign url=" + url + " strictPairs=" + (arrStrict.length / 2) + " h=" + hh);
+        // 每次签名一行（线上要能数出「签了几次、每次几对头、体多大」）
+        final int seq = signSeq.incrementAndGet();
+        hlog("sign attempt=" + seq + " pairs=" + (arrStrict.length / 2)
+                + " len=" + (body == null ? 0 : body.length)
+                + " bits=" + abiBits());
 
         // Official branch (a): http/https branch k3.a(50331649, 0, h5Handle, url, arrStrict)
         Map<String, String> mA = null;
         try {
+            // 崩溃哨兵：进 native 之前同步落盘（write+flush+fsync）。native 段把进程带走后，
+            // 日志里这一行就是最后现场：能看出断在第几次签名、哪个 branch。
+            hsent("sign begin id=" + seq
+                    + " ts=" + System.currentTimeMillis()
+                    + " bits=" + abiBits()
+                    + " stage=50331649");
             Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
             mA = pairsToMap(r, "official_50331649", System.currentTimeMillis());
+            hlog("sign branch=50331649 security=" + isSecurity(mA)
+                    + " pairs=" + (mA == null ? 0 : mA.size()));
             if (isSecurity(mA)) {
                 mA = applyMedusaFix(mA, url);
                 dumpHeaders("official_50331649", mA);
@@ -535,8 +587,15 @@ public final class MetasecSigner {
         // Official branch (b): k3.a(100663297, 0, h5Handle, null, [...arrStrict, "URL", url])
         // Tried when (a) lacks X-Medusa or lacks any of the 6 official security headers.
         try {
+            // branch (b) 的哨兵单独打：线上要能确认 0x6000001(k3.a(100663297)) 到底有没有被调用过
+            hsent("sign begin id=" + seq
+                    + " ts=" + System.currentTimeMillis()
+                    + " bits=" + abiBits()
+                    + " stage=100663297");
             Object r = a.invoke(null, 100663297, 0, hh, null, arrWithUrl);
             Map<String, String> mB = pairsToMap(r, "official_100663297", System.currentTimeMillis());
+            hlog("sign branch=100663297 security=" + isSecurity(mB)
+                    + " pairs=" + (mB == null ? 0 : mB.size()));
             if (isSecurity(mB)) {
                 mB = applyMedusaFix(mB, url);
                 dumpHeaders("official_100663297", mB);
@@ -549,6 +608,8 @@ public final class MetasecSigner {
         // Never fall back to frameSign(33554442), monitor http_sign_gen_all(131074) or featureHash(0x2000006).
         initError = "sign: no complete 6 security headers (official 50331649/100663297 only)";
         log("sign FAILED official branches only: hasMedusaA=" + (mA != null && getHeaderIgnoreCase(mA, "X-Medusa") != null));
+        hlog("sign FAIL id=" + seq + " both branches no 6 security headers bits="
+                + abiBits());
         return null;
     }
 
@@ -962,11 +1023,11 @@ public final class MetasecSigner {
         ClassLoader mine = MetasecSigner.class.getClassLoader();
         try {
             Class.forName("ms.bd.c.k3", false, mine);
-            log("dexL=1 (k3 in app dexPathList; InMemoryDexClassLoader 不使用)");
+            hlogCapped("dexL=1 (k3 in app dexPathList; InMemoryDexClassLoader 不使用)");
             return mine;
         } catch (ClassNotFoundException ignore) {
         }
-        log("dexL=2 (k3 NOT in dexPathList: 安装包缺 classes4.dex)");
+        hlogCapped("dexL=2 (k3 NOT in dexPathList: 安装包缺 classes4.dex)");
         if (!ALLOW_INMEMORY_DEX) {
             throw new IllegalStateException(
                     "k3 不在 dexPathList 且 InMemoryDexClassLoader 回退已被禁用(F1)；请用 build_install.ps1 注入 classes4.dex");
@@ -996,6 +1057,53 @@ public final class MetasecSigner {
                 com.houg.tv.util.AppLog.INSTANCE.d(TAG, s);
             } catch (Throwable ignore) {
             }
+        }
+    }
+
+    /**
+     * HgSigner 关键打点：logcat + AppLog 双写，正文行首统一 "HgSigner " 前缀。
+     *
+     * <p>为什么必须进 AppLog：init/sign 现在跑在 :signer 子进程里，线上只能拿到用户主动上传
+     * 的 applog.txt，没有 logcat。此前只有 {@link #critical} 白名单里那几行进 AppLog，
+     * dexL / loadLibrary / register-natives / 各 return false 分支在线上全是空白
+     * ——2.1.6.4(220) 的真机日志就是「一行 metasec 都没有」。
+     */
+    private static void hlog(String s) {
+        Log.i(TAG, "HgSigner " + s);
+        try {
+            com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSigner " + s);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 普通步骤打点：单次 init 限 [MAX_INIT_HLOG] 行，超了只落一条截断标记。 */
+    private static void hlogCapped(String s) {
+        int n = initHlogLines.incrementAndGet();
+        if (n <= MAX_INIT_HLOG) {
+            hlog(s);
+        } else if (n == MAX_INIT_HLOG + 1) {
+            hlog("init 打点已到 " + MAX_INIT_HLOG + " 行上限，后续明细仅 logcat");
+        }
+    }
+
+    /**
+     * 崩溃哨兵：进 native 之前同步落盘（fsync），进程被 native 段带走后这行就是最后现场。
+     *
+     * <p>与 {@link #hlog} 的区别：哨兵不过 20 行上限、不经过内存缓冲，主进程里退化成普通 append。
+     */
+    private static void hsent(String s) {
+        try {
+            com.houg.tv.util.AppLog.INSTANCE.signerSentinel("HgSigner " + s);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 当前进程位数（32/64）。metasec 两套 so 是分开的，32 位缺 dex 只有这一条线索。 */
+    private static int abiBits() {
+        try {
+            return com.houg.tv.util.AppLog.INSTANCE.abiBits();
+        } catch (Throwable t) {
+            return 0;
         }
     }
 
