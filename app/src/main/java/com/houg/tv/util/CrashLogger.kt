@@ -1,4 +1,4 @@
-package com.houg.tv.util
+﻿package com.houg.tv.util
 
 import android.content.Context
 import android.os.Build

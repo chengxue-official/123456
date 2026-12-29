@@ -1816,6 +1816,11 @@ public final class NetClient {
         } catch (Exception e) {
             AppLog.INSTANCE.e(TAG, "注册兜底失败（继续请求）", e);
         }
+        // 崩溃取证：真机上「取流前身份」这一行之后进程直接消失（无 Java 崩溃记录），
+        // 只有文件日志能看到这个断点，崩溃现场根本没有文件日志可看。这里把每一步
+        // 同步写进 logcat（Android 的 crash buffer 在进程被信号杀死后仍可读），
+        // 用户下次连 adb / 抓错误报告时就能看到取流死在哪一步。
+        crashTrace("取流开始 vid=" + vid);
         // 日志增强（C10）：把身份年龄带进每次取流，便于区分「新身份也不放行」与「老身份被判废」。
         long identityAge = DeviceRegister.identityAgeMs();
         AppLog.INSTANCE.d(TAG, "取流前身份 registered=" + DeviceRegister.registered()
@@ -1871,8 +1876,10 @@ public final class NetClient {
         // 不再「每次取流前都注册新身份」：那会白扔服务端已认识的好身份、每集多付
         // 一次注册耗时，并把请求频率推高（自我放大风控）。取流整体串行
         // （HGTV 的取流信号量同款），避免预取与起播并发放大风控。
+        crashTrace("等取流锁，当前线程数=" + Thread.activeCount());
         try {
             MODEL_FETCH_LOCK.acquire();
+            crashTrace("拿到取流锁");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw ie;
@@ -1885,15 +1892,18 @@ public final class NetClient {
             // 也全空时做最后一搏（上游回切时的快速恢复路径，代价是几秒）。
             if (System.currentTimeMillis() >= deadline) break outer; // BUG-107
             {
+                crashTrace("构建 v5 body round=" + round);
                 byte[] v5Body = null;
                 try {
                     v5Body = gzip(buildV5Body(vid));
+                    crashTrace("v5 body 就绪 len=" + v5Body.length);
                 } catch (Exception e) {
                     AppLog.INSTANCE.e(TAG, "v5 body 构建失败（继续 v1 路径）", e);
                 }
                 if (v5Body != null) {
                     // 配置里可以同时声明多条播放路由（v5_playback / v5_playback_*），
                     // 依次尝试：官方换路径时只改 endpoints.json，不用重新发版。
+        crashTrace("v5 路由开始，候选数=" + EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl()).size());
                     boolean spoofTried = false;
                     for (String v5Url : EndpointConfig.INSTANCE.playbackUrls(v5PlayerUrl())) {
                         // 预算检查：18 条路由 × 每次最多 28s 超时会吃掉几分钟，
@@ -2213,6 +2223,24 @@ public final class NetClient {
             AppLog.INSTANCE.d(TAG, "预热播放模型失败（忽略） vid=" + vid
                     + " reason=" + e.getMessage());
         }
+    }
+
+    /**
+     * 取流链路的路标：同时写文件日志和 logcat。
+     *
+     * <p>线上 32 位设备（MI PAD / q201）日志每次都停在「取流前身份」这一行之后，
+     * 进程直接消失且没有任何 Java 崩溃记录——原生层崩或被系统 ANR 杀都不会走进
+     * UncaughtExceptionHandler，用户看到的就是「播放时闪退」。
+     * 文件日志只有在进程正常杀死时才可靠落盘，所以这里额外打 logcat（crash buffer
+     * 在信号杀死后仍保留），保证下一次崩溃现场至少有路标可查。
+     */
+    private static void crashTrace(String step) {
+        String line = "[TRACE] " + step + " @ " + Thread.currentThread().getName();
+        try {
+            android.util.Log.i("HgTrace", line);
+        } catch (Throwable ignore) {
+        }
+        AppLog.INSTANCE.d(TAG, line);
     }
 
     /** 取流重试间的小退避：绝不抛中断（吞掉并恢复中断标记），失败不影响主流程。 */
@@ -2657,6 +2685,9 @@ public final class NetClient {
         Map<String, String> msHeaders = null;
         // 32 位包 / 未注入 dex 的包里 metasec 结构性不可用：直接跳过，别去 init 再等
         // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
+        crashTrace("metasec sign 前 supported=" + com.houg.tv.sign.metasec.MetasecSigner.supported()
+                + " ready=" + com.houg.tv.sign.metasec.MetasecSigner.ready()
+                + " apListReady=" + com.houg.tv.sign.metasec.MetasecSigner.isApListReady());
         if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
             try {
                 // 有界等待后台预热线程完成 init（通常 <1s），再赶在首播前主动调一次
@@ -2666,14 +2697,18 @@ public final class NetClient {
                         && System.currentTimeMillis() - iw0 < METASEC_INIT_WAIT_MS) {
                     Thread.sleep(50L);
                 }
+                crashTrace("metasec init 调用（可能触发身份重绑）");
                 com.houg.tv.sign.metasec.MetasecSigner.init(com.houg.tv.App.INSTANCE.getInstance());
+                crashTrace("metasec init 返回 ready=" + com.houg.tv.sign.metasec.MetasecSigner.ready());
                 // ★ 2026-12-05 实测：AP 列表还没采集完（apListReady=false）时签出的
                 // Medusa 确实短约 20B，但网关照样放行 —— 实测 200 + gunzip 25269B 真体。
                 // 原来这里无条件 awaitApListReady(25s)，日志坐实每次白等 23508ms
                 // （readyAt=+-1ms，永远等不到），等于每集起播先黑屏半分钟。
                 // 改成「先签先发」：真空体时再回来等 AP 列表重签（见 first == null 分支）。
                 if (com.houg.tv.sign.metasec.MetasecSigner.supported()) {
+                    crashTrace("metasec sign 开始");
                     msHeaders = com.houg.tv.sign.metasec.MetasecSigner.sign(msUrl, msBase, gzipPayload);
+                    crashTrace("metasec sign 返回");
                 }
             } catch (Throwable t) {
                 AppLog.INSTANCE.e(TAG, "PLAYBACK-V5 metasec sign 异常", t);
@@ -2684,6 +2719,7 @@ public final class NetClient {
         boolean msSigned = hasHeaderIgnoreCase(msHeaders, "X-Medusa")
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
                 && hasHeaderIgnoreCase(msHeaders, "X-Gorgon");
+        crashTrace("签名完成 msSigned=" + msSigned);
         if (msSigned) {
             finalUrl = msUrl;
             headers = mergeHeadersKeepFirst(msHeaders, msBase);
@@ -2705,7 +2741,9 @@ public final class NetClient {
         JSONObject first = null;
         V5BizException firstBiz = null;
         try {
+            crashTrace("v5 首发请求发出");
             first = playbackV5Send(finalUrl, headers, body);
+            crashTrace("v5 首发返回 body=" + (first == null ? "null" : first.length()));
         } catch (V5BizException e) {
             // 业务码不再直接穿透：先判它是不是「签名/风控类」。
             // 参数类（100001 ParamInvalid 等）说明网关已放行、业务层已执行过，

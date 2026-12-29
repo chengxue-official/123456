@@ -1,4 +1,4 @@
-package com.houg.tv
+﻿package com.houg.tv
 
 import android.app.Application
 import com.houg.tv.data.SearchHistory
@@ -54,6 +54,9 @@ object App {
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)
+        // ANR 类「闪退」取证：进程被系统 ANR 杀掉时不会有任何异常记录，用户只会说
+        // 「闪退」。看门狗在主线程停滞 8s 时把主线程栈写进日志文件，用户一次上传即可定位。
+        com.houg.tv.util.MainThreadWatchdog.watch()
         // 启动即记录设备配置信息，日志页可直接查看
         AppLog.d("DeviceInfo", "启动完成。\n" + DeviceInfo.describe(app))
         // 启动即异步补注册（已注册过则直接用落盘身份）。搜索必须用注册过的
