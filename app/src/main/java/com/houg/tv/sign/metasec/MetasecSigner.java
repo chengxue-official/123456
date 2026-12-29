@@ -1012,7 +1012,9 @@ public final class MetasecSigner {
                 || s.startsWith("SETTINGCONFIG ->") || s.startsWith("report(")
                 // 身份拼装日志（com.houg.tv.sign.RealDeviceFields，前缀 HgIdent）：
                 // 取流身份是线上排查第一现场，从 metasec 侧经过同一个前缀时也要进 AppLog。
-                || s.startsWith("HgIdent");
+                || s.startsWith("HgIdent")
+                // UA 对拍日志（同 RealDeviceFields，前缀 HgUa）：UA 与 query 是否同源一眼可见。
+                || s.startsWith("HgUa");
     }
 
     /**

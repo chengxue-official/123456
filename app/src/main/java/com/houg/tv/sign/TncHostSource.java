@@ -98,7 +98,7 @@ public final class TncHostSource {
             OkHttpClient client = HttpClientProvider.INSTANCE.get();
             Request req = new Request.Builder()
                     .url(SETTINGS_URL + buildQuery())
-                    .header("User-Agent", PlaybackSigner.APP_UA)
+                    .header("User-Agent", RealDeviceFields.appUa())
                     .header("Accept", "application/json")
                     .build();
             String text;

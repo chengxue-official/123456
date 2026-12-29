@@ -85,9 +85,12 @@ public final class DeviceRegister {
             "https://is.snssdk.com",
     };
 
-    private static final String REGISTER_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
-                    + "Build/BP2A.250605.031.A3)";
+    /**
+     * 注册请求头 UA：与注册 body / query 的硬件字段同源（{@link RealDeviceFields#appUa()}）。
+     * 原来写死 "Android 16; zh_CN; 25053RT47C; Build/BP2A…"，与同一请求 body 里已换成真机的
+     * os_version/os_api/device_model/device_brand 自相矛盾（同一请求自称两块设备）。
+     */
+    private static final String REGISTER_UA = RealDeviceFields.appUa();
 
     /** ttEncrypt 魔数（6 字节）。 */
     private static final byte[] MAGIC = {0x74, 0x63, 0x05, 0x10, 0x00, 0x00};

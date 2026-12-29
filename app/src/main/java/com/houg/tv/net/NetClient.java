@@ -11,6 +11,7 @@ import com.houg.tv.sign.HostPool;
 import com.houg.tv.sign.MediaCrypto;
 import com.houg.tv.sign.PlaybackSigner;
 import com.houg.tv.sign.PlaybackSignerV5;
+import com.houg.tv.sign.RealDeviceFields;
 import com.houg.tv.sign.SignConfig;
 import com.houg.tv.sign.SignedRequest;
 import com.houg.tv.util.AppLog;
@@ -3043,12 +3044,7 @@ public final class NetClient {
         h.put("lc", "101");
         h.put("passport-sdk-version", "5051452");
         h.put("sdk-version", "2");
-        h.put("user-agent",
-                "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
-                        + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16")
-                        + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
-                        + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")
-                        + ";tt-ok/3.12.13.20)");
+        h.put("user-agent", RealDeviceFields.metasecUa());
         h.put("x-tt-store-region", "cn-hb");
         h.put("x-tt-store-region-src", "did");
         h.put("x-vc-bdturing-sdk-version", "4.0.3.cn");
@@ -3189,6 +3185,10 @@ public final class NetClient {
         if (khronos != null) {
             req.headers.put("x-medusa", playbackSigner.medusa(req.url, payload, Integer.parseInt(khronos)));
         }
+        // UA 与 query 必须同源：PlaybackSigner 内部常量保持零改动（它是纯 JDK 回归件，
+        // 不能引 android.os.Build），这里在发出前把同一条头覆盖成真机 UA——
+        // 只换取值来源，头的名字、份数、签名输入（gorgon/argus/medusa 都不含 UA）都不变。
+        req.headers.put("User-Agent", RealDeviceFields.videoUa());
         Request.Builder rb = new Request.Builder().url(req.url);
         for (Map.Entry<String, String> e : req.headers.entrySet()) {
             rb.header(e.getKey(), e.getValue());
@@ -3291,7 +3291,7 @@ public final class NetClient {
                 + "&version_code=74332&version_name=7.4.3.32"
                 + "&count=" + count + "&offset=0";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -3331,7 +3331,7 @@ public final class NetClient {
         String url = "https://api5-normal-lq.fqnovel.com/passport/account/info/v2/"
                 + "?aid=8662&app_name=novelread&device_platform=android&language=zh";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -3388,7 +3388,7 @@ public final class NetClient {
                 + "&book_type=2"
                 + "&count=" + count + "&offset=" + offset;
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", RealDeviceFields.uaV5())
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -4031,7 +4031,7 @@ public final class NetClient {
             }
             try {
                 Request req = new Request.Builder().url(url)
-                        .header("User-Agent", PlaybackSigner.VIDEO_UA)
+                        .header("User-Agent", RealDeviceFields.videoUa())
                         .header("Accept-Language", "zh-CN,zh;q=0.9")
                         .get()
                         .build();
