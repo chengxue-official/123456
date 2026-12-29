@@ -240,6 +240,35 @@ public final class MetasecSigner {
      */
     public static final boolean SIGN_ALLOW_32BIT_BRANCH_B = false;
 
+    /**
+     * 32 位在 {@code :signer} 子进程内允许尝试 branch B（k3.a(100663297)）—— 默认 true。
+     *
+     * <p>为什么单开一个开关：branch B 在纯 32 位 native 上是 SIGSEGV 死点（
+     * docs/qa/32bit/native-crash-surface.md G5，MI PAD 21/21 次启动全灭），但它也是 6 对
+     * 签名头唯一可能来源（branch A 在 32 位只产 5 对）。「主进程内绝不试」与「子进程内敢试」
+     * 必须能分开表达：本开关只在 {@link #inSignerProcess()} 成立时生效，主进程里恒为
+     * false —— native 段把进程带走时，主进程里试等于拿播放器陪葬，子进程里试只是丢一次
+     * 签名。{@link #SIGN_ALLOW_32BIT_BRANCH_B} 仍是总闸，两者做或运算：要整体关掉就把
+     * 总闸与本开关一起置 false。
+     */
+    public static final boolean SIGN_ALLOW_32BIT_BRANCH_B_IN_SUBPROCESS = true;
+
+    /**
+     * branch B（k3.a(100663297)）这次到底允不允许调用。
+     *
+     * <p>64 位：一直允许（原有行为不变）。32 位：{@code 总闸 || (子进程内试 && 本进程是
+     * :signer)}，判定式即「is32bit && inSignerProcess()」，主进程内恒 false。
+     */
+    public static boolean allowBranchB() {
+        if (!is32bitAbi()) return true;
+        boolean total = SIGN_ALLOW_32BIT_BRANCH_B;
+        boolean inSigner = SIGN_ALLOW_32BIT_BRANCH_B_IN_SUBPROCESS && inSignerProcess();
+        boolean ok = total || inSigner;
+        log("HgBranchB gate allow=" + (ok ? 1 : 0) + " bits=32"
+                + " total=" + (total ? 1 : 0) + " inSignerProcess=" + (inSigner ? 1 : 0));
+        return ok;
+    }
+
     /** ABI 判定缓存：0=未判 1=纯 32 位 2=有 64 位能力。 */
     private static volatile int abi32Cache = 0;
     /** :signer 进程判定缓存：-1=未判 0=否 1=是。 */
@@ -855,13 +884,20 @@ public final class MetasecSigner {
         // Official branch (b): k3.a(100663297, 0, h5Handle, null, [...arrStrict, "URL", url])
         // Tried when (a) lacks X-Medusa or lacks any of the 6 official security headers.
         // 纯 32 位 native 上这条分支是 SIGSEGV 死点（MI PAD 21/21 次启动全灭，且 2.1.2
-        // 从未调用过它）。默认 32 位一律不碰：拿不到三头就回 null，让上层落到自研链 ——
-        // 宁可空体，也不许整进程消失。要恢复旧行为见 SIGN_ALLOW_32BIT_BRANCH_B。
-        if (!SIGN_ALLOW_32BIT_BRANCH_B && is32bitAbi()) {
+        // 从未调用过它）。放行条件收敛到 allowBranchB()：32 位只有「:signer 子进程内 +
+        // SIGN_ALLOW_32BIT_BRANCH_B_IN_SUBPROCESS」才试，主进程恒不试。崩在子进程里只丢
+        // 一次签名（MetasecIso 按 binder 死亡记一次账），崩在主进程里是播放器陪葬。
+        if (!allowBranchB()) {
             initError = "sign: 32bit skips k3.a(100663297)";
-            log("HgPairsGate branch=100663297 skipped reason=32bit-abi");
+            log("HgPairsGate branch=100663297 skipped reason=32bit-abi inSignerProcess="
+                    + inSignerProcess());
             return null;
         }
+        // 崩溃隔离：mB/bErr 提到 try 外，Throwable 与 null 都只落在这一层，catch 里不再改变
+        // 整次签名的结论（不置死、不记账）—— 落到下面统一收口，仍由 6 对硬门槛决定发不发。
+        Map<String, String> mB = null;
+        String bErr = null;
+        long tB = System.currentTimeMillis();
         try {
             log("sign official try=100663297");
             // branch (b) 的哨兵单独打：线上要能确认 0x6000001(k3.a(100663297)) 到底有没有被调用过
@@ -870,17 +906,30 @@ public final class MetasecSigner {
                     + " bits=" + abiBits()
                     + " stage=100663297");
             Object r = a.invoke(null, 100663297, 0, hh, null, arrWithUrl);
-            Map<String, String> mB = pairsToMap(r, "official_100663297", System.currentTimeMillis());
+            mB = pairsToMap(r, "official_100663297", tB);
             hlog("sign branch=100663297 security=" + isSecurity(mB)
                     + " pairs=" + (mB == null ? 0 : mB.size()));
             if (isSecurity(mB)) {
                 mB = applyMedusaFix(mB, url);
                 dumpHeaders("official_100663297", mB);
+                log("HgBranchB ok=1 pairs=" + mB.size()
+                        + " cost=" + (System.currentTimeMillis() - tB) + "ms next=send");
                 return cleanSecurityHeaders(mB);
             }
         } catch (Throwable t) {
+            bErr = t.getClass().getName() + ": " + t.getMessage();
             log("sign[100663297] FAIL " + Log.getStackTraceString(t));
         }
+        // 单行足迹（线上只拿得到 applog.txt）：ok= native 是否正常返回了非空头块，
+        // pairs= 实际拿到几对，cost= 这条分支烧了多少毫秒（2.5s binder 预算的现场依据），
+        // next=6 表示还差 6 对门槛 —— 由上层 gate / 自研链决定发不发，这里不判死。
+        int costB = (int) (System.currentTimeMillis() - tB);
+        int pairsB = mB == null ? 0 : mB.size();
+        log("HgBranchB ok=" + (bErr == null && pairsB > 0 ? 1 : 0)
+                + " pairs=" + pairsB
+                + " cost=" + costB + "ms"
+                + " next=6 fallback=A"
+                + (bErr == null ? "" : " err=" + bErr));
 
         // Never fall back to frameSign(33554442), monitor http_sign_gen_all(131074) or featureHash(0x2000006).
         initError = "sign: no complete security headers (need="
@@ -1429,6 +1478,7 @@ public final class MetasecSigner {
                 // 护栏三件套（HgIso/HgAbi/HgPairsGate）必须进 applog.txt：现场只拿得到
                 // 用户上传的日志文件，logcat 是拿不到的；这三行就是「崩在哪个分支」的答案。
                 || s.startsWith("HgIso") || s.startsWith("HgAbi") || s.startsWith("HgPairsGate")
+                || s.startsWith("HgBranchB")
                 || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto");
     }
 
