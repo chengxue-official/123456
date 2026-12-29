@@ -45,15 +45,10 @@ public final class XGorgon {
         }
     }
 
-    /**
-     * 签名链 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile#gorgonUa()}）。
-     *
-     * <p>历史值写死假机型 {@code 25053RT47C / BP2A.250605.031.A3 / Android 16}，
-     * 与注册头、播放器 UA 的设备身份互相矛盾，已收进 {@code FakeProfile} 并默认关闭。
-     * 版本串（com.phoenix.read/{@code %VC%}）由 {@link PlaybackSigner#versionCodeStr()} 派生，
-     * 32 位包自动跟随 74932（UA_VERSION_UNIFY）。
-     */
-    public static final String USER_AGENT = com.houg.tv.net.RealProfile.gorgonUa();
+    /** 内容接口/下载 UA：统一画像打开时与取流、注册同一份（真实 Build + 本包版本）。 */
+    public static final String USER_AGENT = DeviceProfile.UNIFY_PROFILE
+            ? DeviceProfile.get().userAgentCronet()
+            : com.houg.tv.net.RealProfile.gorgonUa();
 
     private XGorgon() {}
 

@@ -26,7 +26,8 @@ import java.util.Map;
 public final class PlaybackSigner {
 
     /**
-     * 播放器 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），不再写死假机型。
+     * 播放器 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），并在统一画像打开时由
+     * {@link DeviceProfile} 在首次构造时通过 {@link #bindUa} 注入同一份 UA。
      *
      * <p>历史值 {@code 25053RT47C / BP2A.250605.031.A3 / Android 16} 已收进
      * {@code FakeProfile}，真实请求路径一律取本机 Build（机型/系统/Build 段全来自 Build 真值）。
@@ -63,8 +64,18 @@ public final class PlaybackSigner {
         return MS_VERSION_NAME;
     }
 
-    public static final String VIDEO_UA = com.houg.tv.net.RealProfile.videoUa();
-    public static final String APP_UA = com.houg.tv.net.RealProfile.appUa();
+    /**
+     * 播放器/注册 UA：初始值取本机真实档案，统一画像打开时由 {@link DeviceProfile} 构造时
+     * 通过 {@link #bindUa} 覆盖，避免自研回退路径的 UA 与 query 的版本、机型不一致。
+     */
+    public static volatile String VIDEO_UA = com.houg.tv.net.RealProfile.videoUa();
+    public static volatile String APP_UA = com.houg.tv.net.RealProfile.appUa();
+
+    /** 由 {@link DeviceProfile} 注入统一后的 UA；传 null/空串则忽略。 */
+    public static void bindUa(String videoUa, String appUa) {
+        if (videoUa != null && !videoUa.trim().isEmpty()) VIDEO_UA = videoUa.trim();
+        if (appUa != null && !appUa.trim().isEmpty()) APP_UA = appUa.trim();
+    }
 
     /**
      * 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。
@@ -72,8 +83,9 @@ public final class PlaybackSigner {
      * <p>取值是 {@link com.houg.tv.net.FakeProfile#signingBaseline()}：签名对拍的固定
      * 向量基线（{@code app/src/test/resources/signing.json} 那 12 条），所以不能改值。
      * <b>真实请求路径拿到这份 map 后必须立刻用
-     * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖 8 个设备字段</b>，
-     * 推荐直接用 {@link com.houg.tv.net.RealProfile#playbackProfile()}。
+     * {@link com.houg.tv.net.DeviceProfile#putMap(java.util.Map)}（统一画像，见
+     * {@link com.houg.tv.net.DeviceProfile#UNIFY_PROFILE}）或
+     * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖设备字段</b>。
      */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
         // 骨架唯一来源：FakeProfile.signingBaseline()（签名对拍 27 字段固定向量，顺序即签名顺序）。

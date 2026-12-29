@@ -46,21 +46,27 @@ public final class SignedRequest {
         HttpUrl.Builder b = HttpUrl.parse(base + path).newBuilder();
         b.addQueryParameter("aid", "8662");
         b.addQueryParameter("app_name", "novelread");
-        b.addQueryParameter("version_code", PlaybackSigner.versionCodeStr());
-        b.addQueryParameter("version_name", PlaybackSigner.msVersionName());
-        b.addQueryParameter("manifest_version_code", PlaybackSigner.versionCodeStr());
-        b.addQueryParameter("update_version_code", PlaybackSigner.versionCodeStr());
-        b.addQueryParameter("channel", "update_64");
-        b.addQueryParameter("device_platform", "android");
-        b.addQueryParameter("os", "android");
-        b.addQueryParameter("ssmix", "a");
-        b.addQueryParameter("device_type", com.houg.tv.net.RealProfile.model());
-        b.addQueryParameter("device_brand", com.houg.tv.net.RealProfile.brand());
-        b.addQueryParameter("language", "zh");
-        b.addQueryParameter("os_api", String.valueOf(com.houg.tv.net.RealProfile.osApi()));
-        b.addQueryParameter("os_version", com.houg.tv.net.RealProfile.osVersion());
-        b.addQueryParameter("resolution", com.houg.tv.net.RealProfile.resolution());
-        b.addQueryParameter("dpi", String.valueOf(com.houg.tv.net.RealProfile.dpi()));
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 统一画像：与取流/注册同一个 DeviceProfile（真实 Build + BuildConfig.METASEC_VC + 69310258a）。
+            DeviceProfile.get().putQuery(b);
+            DeviceProfile.get().logOnce("business");
+        } else {
+            b.addQueryParameter("version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("version_name", PlaybackSigner.msVersionName());
+            b.addQueryParameter("manifest_version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("update_version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("channel", "update_64");
+            b.addQueryParameter("device_platform", "android");
+            b.addQueryParameter("os", "android");
+            b.addQueryParameter("ssmix", "a");
+            b.addQueryParameter("device_type", com.houg.tv.net.RealProfile.model());
+            b.addQueryParameter("device_brand", com.houg.tv.net.RealProfile.brand());
+            b.addQueryParameter("language", "zh");
+            b.addQueryParameter("os_api", String.valueOf(com.houg.tv.net.RealProfile.osApi()));
+            b.addQueryParameter("os_version", com.houg.tv.net.RealProfile.osVersion());
+            b.addQueryParameter("resolution", com.houg.tv.net.RealProfile.resolution());
+            b.addQueryParameter("dpi", String.valueOf(com.houg.tv.net.RealProfile.dpi()));
+        }
         b.addQueryParameter("ac", "wifi");
         String dmDev = comment ? danmakuDeviceId() : null;
         b.addQueryParameter("device_id", dmDev != null ? dmDev : deviceId());
@@ -71,7 +77,9 @@ public final class SignedRequest {
         String rawQuery = built.encodedQuery();
 
         Map<String, String> h = new HashMap<>();
-        h.put("User-Agent", XGorgon.USER_AGENT);
+        h.put("User-Agent", DeviceProfile.UNIFY_PROFILE
+                ? DeviceProfile.get().userAgentCronet()
+                : XGorgon.USER_AGENT);
         h.put("Accept", "application/json");
         h.put("X-XS-From-Web", "0");
         h.put("Sdk-Version", "2");
@@ -108,6 +116,10 @@ public final class SignedRequest {
 
         this.url = built;
         this.headers = h;
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 每个 endpoint 只打一行（Debug 包），用于对拍「同进程只有一套画像」。
+            DeviceProfile.get().logOnce(comment ? "comment" : "content");
+        }
     }
 
     /** 弹幕质量高的已注册身份（2026-12-22 实测：普通随机身份只回 5~11 条，这批稳定 127~180 条）。
