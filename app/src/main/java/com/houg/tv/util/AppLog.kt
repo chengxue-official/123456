@@ -4,8 +4,11 @@ import android.content.Context
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
 import java.io.FileReader
 import java.io.FileWriter
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -47,6 +50,22 @@ object AppLog {
     private var writer: BufferedWriter? = null
     private var fileChars = 0
 
+    /** 跨进程互斥用的锁文件（主进程轮转/清空、子进程追加，都抢这一把）。 */
+    private const val LOCK_NAME = ".applog.lock"
+
+    /** 统一给「签名子进程 / metasec」相关打点用的 tag（线上按 `MetasecPort: HgSigner` 检索）。 */
+    private const val SIGNER_TAG = "MetasecPort"
+
+    /** 第二个进程（:signer）追加模式；为 true 时本进程不持有 writer、不轮转。 */
+    @Volatile
+    private var secondary = false
+
+    /** 子进程追加目录（与主进程同一个 filesDir/logs）。 */
+    private var secDir: File? = null
+
+    /** 子进程进程内串行锁（跨进程靠 [withLogFileLock]）。 */
+    private val secLock = Any()
+
     /**
      * 在 Application.onCreate 里调用，开启文件持久化，并写一行启动分隔标记。
      * 必须在第一笔日志之前调用；失败（磁盘异常）时自动降级为纯内存模式。
@@ -67,6 +86,71 @@ object AppLog {
             } catch (e: Exception) {
                 writer = null
             }
+        }
+    }
+
+    /**
+     * 第二个进程（当前只有 `:signer`）的安全追加模式。
+     *
+     * <p>为什么需要：`:signer` 里 TvApplication.onCreate 直接 return，[attach] 从未执行，
+     * 于是 MetasecSigner.log() 只写 android.util.Log，而线上只能拿到上传的 applog.txt、
+     * 没有 logcat —— 2.1.6.4(220) 真机日志里连一行 metasec 初始化都没有，子进程崩在哪一步
+     * 完全无痕。
+     *
+     * <p>为什么不复用 [attach]：那套是「进程内内存缓冲 + BufferedWriter + 100k 字符轮转」，
+     * 轮转要 rename/delete applog.txt。两个进程同时动同一个文件会互相把对方正在写的 inode
+     * 抽走。所以子进程只做最笨的事：**每行一次 O_APPEND 追加，写完就关**，不缓冲、不轮转、
+     * 不 rename/delete/截断；写之前与主进程的轮转抢同一把文件锁（[withLogFileLock]）。
+     *
+     * <p>文件结构保持不变（还是 `filesDir/logs/applog.txt`），所以 LogUploader 与上传链路
+     * 一行都不用改。
+     */
+    fun attachSecondary(context: Context) {
+        synchronized(lock) {
+            try {
+                val dir = File(context.filesDir, "logs").apply { mkdirs() }
+                logDir = dir
+                secDir = dir
+                // 明确：子进程不持有主进程那套 BufferedWriter / 轮转计数
+                writer = null
+                fileChars = 0
+                secondary = true
+                writeSecondaryRaw("\n===== 子进程启动 " + dayFmt.format(Date()) + " =====\n", false)
+            } catch (e: Exception) {
+                secondary = false
+            }
+        }
+    }
+
+    /** 当前进程位数（32/64）。metasec 的原生库按 ABI 分发，线上排障必须先看这个。 */
+    fun abiBits(): Int {
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= 23 && android.os.Process.is64Bit()) 64 else 32
+        } catch (t: Throwable) {
+            32
+        }
+    }
+
+    /**
+     * metasec / 签名子进程的关键打点入口。
+     *
+     * <p>正文由调用方以 `HgSigner ` 开头（保持 `时间 [D] tag: msg` 的行文法不变，
+     * 其它 agent 按前缀匹配的解析脚本不受影响）。
+     */
+    fun signer(msg: String) = append("D", SIGNER_TAG, msg)
+
+    /**
+     * 「崩溃前最后一行」哨兵：同步落盘（write + flush + fsync）。
+     *
+     * <p>进 native 签名前先写这一行，native 段 SIGSEGV 把进程带走后，这行仍在文件里，
+     * 下一次上传就能看出断在第几次签名的哪一步。只有这种少数位置用 fsync，避免拖慢签名。
+     */
+    fun signerSentinel(msg: String) {
+        if (secondary) {
+            writeSecondaryRaw("${fmt.format(Date())} [D] $SIGNER_TAG: $msg\n", true)
+        } else {
+            // 主进程内签名（bench / 旧路径）：退化成普通追加，writeLine 本身也 flush
+            append("D", SIGNER_TAG, msg)
         }
     }
 
@@ -136,8 +220,11 @@ object AppLog {
             closeWriterQuietly()
             val dir = logDir
             if (dir != null) {
-                File(dir, "applog-old.txt").delete()
-                File(dir, "applog.txt").delete()
+                // 删文件同样要与子进程的追加互斥
+                withLogFileLock {
+                    File(dir, "applog-old.txt").delete()
+                    File(dir, "applog.txt").delete()
+                }
             }
             fileChars = 0
             reopenWriter(dir)
@@ -146,6 +233,11 @@ object AppLog {
 
     private fun append(level: String, tag: String, msg: String) {
         val line = "${fmt.format(Date())} [$level] $tag: $msg"
+        // 子进程：没有主进程那套缓冲/轮转，只做单行 O_APPEND（见 attachSecondary）
+        if (secondary) {
+            writeSecondaryRaw(line + "\n", false)
+            return
+        }
         synchronized(lock) {
             buffer.add(line)
             while (buffer.size > MAX) buffer.pollFirst()
@@ -178,10 +270,14 @@ object AppLog {
         }
         val cur = File(dir, "applog.txt")
         val old = File(dir, "applog-old.txt")
-        old.delete()
-        if (!cur.renameTo(old)) {
-            // 轮转失败（被占用等）：截断当前文件重写，丢历史保可用
-            cur.delete()
+        // 与 :signer 子进程的追加互斥：子进程每行写之前都要先拿这把锁，
+        // 所以改名/删除时不会有人正往里写，子进程的行也不会写进被抽走的 inode。
+        withLogFileLock {
+            old.delete()
+            if (!cur.renameTo(old)) {
+                // 轮转失败（被占用等）：截断当前文件重写，丢历史保可用
+                cur.delete()
+            }
         }
         fileChars = 0
         reopenWriter(dir)
@@ -203,6 +299,80 @@ object AppLog {
         } catch (e: Exception) {
         }
         writer = null
+    }
+
+    /**
+     * 子进程单行追加：**每行重开一次文件**，所以永远落在「当前的」applog.txt 上，
+     * 不会粘在已被主进程轮转改名/删除的 inode 上（那种情况下写进去等于丢日志）。
+     *
+     * @param sync 是否 fsync（只有崩溃哨兵需要，进程崩溃本身只需内核收下数据）
+     */
+    private fun writeSecondaryRaw(raw: String, sync: Boolean): Boolean {
+        val dir = secDir ?: return false
+        return try {
+            synchronized(secLock) {
+                withLogFileLock {
+                    var fos: FileOutputStream? = null
+                    try {
+                        fos = FileOutputStream(File(dir, "applog.txt"), true)
+                        fos.write(raw.toByteArray(Charsets.UTF_8))
+                        fos.flush()
+                        if (sync) {
+                            try {
+                                fos.fd.sync()
+                            } catch (ignored: Exception) {
+                            }
+                        }
+                    } finally {
+                        try {
+                            fos?.close()
+                        } catch (ignored: Exception) {
+                        }
+                    }
+                }
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 跨进程互斥：主进程轮转/清空、子进程追加，都先抢 `logs/.applog.lock` 的排他锁。
+     *
+     * <p>拿不到锁（个别存储不支持 fcntl 锁、或锁文件建不出来）就退化为无锁执行：
+     * O_APPEND 保证单次 write 原子追加，退化的代价只是极窄的「写入时正好被轮转」窗口。
+     */
+    private inline fun withLogFileLock(crossinline block: () -> Unit) {
+        val dir = logDir
+        if (dir == null) {
+            block()
+            return
+        }
+        var ch: FileChannel? = null
+        var lk: FileLock? = null
+        try {
+            ch = FileOutputStream(File(dir, LOCK_NAME), true).channel
+            lk = try {
+                ch.lock()
+            } catch (t: Throwable) {
+                null
+            }
+        } catch (t: Throwable) {
+            lk = null
+        }
+        try {
+            block()
+        } finally {
+            try {
+                lk?.release()
+            } catch (ignored: Throwable) {
+            }
+            try {
+                ch?.close()
+            } catch (ignored: Throwable) {
+            }
+        }
     }
 
     private fun readFile(f: File): String = BufferedReader(FileReader(f)).use { it.readText() }
