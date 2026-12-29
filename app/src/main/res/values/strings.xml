@@ -157,6 +157,8 @@
     <string name="decoder_auto_soft">硬解失败，已自动切换为软解重试</string>
     <string name="decoder_retry_avc">硬解失败，已改用 H.264 片源重试</string>
     <string name="decoder_hevc_soft_oom">本机无法解码该清晰度的片源（H.265/HEVC 高清档），已尝试其他方式仍失败；建议稍后再试或反馈给开发者</string>
+    <string name="decoder_auto_soft_capped">硬解失败，内存有限，已切换为 %1$dP 软解重试</string>
+    <string name="decoder_quality_unsupported">设备不支持该清晰度</string>
     <string name="play_error_no_video_track">该集没有可解码的视频轨（只有声音），可在菜单里切软解或换一集试试</string>
     <string name="menu_exit">退出播放</string>
     <!-- 播放页菜单：收藏 / 详情（刷短剧换剧后的配套入口） -->

@@ -27,6 +27,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.C
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
@@ -228,6 +229,25 @@ class PlayerActivity : AppCompatActivity() {
      * 若仍失败 → 运行期否决 HEVC 重取 H.264；再失败 → 切软解重试一次；再失败 → 报错终态。
      */
     private var autoHevcSkipVid: String? = null
+
+    // ===== 软解分级策略（按 RAM 决定「能不能软解 / 软解到多少 P」） =====
+
+    /**
+     * 「H.264 变体也救不回」之后的整体降档上限（像素高），替代路径②。
+     * >0 时 [maxVariantHeight] 会把它并进取流上限（之后每集都压到该档）；
+     * 切集时清空（见 [switchEpisode]），不跨集污染。
+     */
+    private var lowMemAltCapHeight = 0
+
+    /**
+     * 软解分级决策缓存：每次进 Activity 只读一次 /proc/meminfo。
+     * 详见 [computeSoftDecodeTier]。
+     */
+    private val softDecodeTier: SoftDecodeDecision by lazy { computeSoftDecodeTier() }
+
+    /** 上一次已经打过日志的分级决策（同一决策不重复刷，见 [logSoftDecodeDecision]）。 */
+    private var softDecisionLogged: SoftDecodeDecision? = null
+
     /**
      * 切集抑制的安全兜底：STATE_READY / onPlayerError 理论上都会解除抑制，
      * 但为了防任何未知的卡死路径（如某些 ROM 回调丢失），切集时同时挂一个
@@ -616,20 +636,43 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // 三级：切软解重试一次
                 if (vid != null && autoSoftFailoverVid != vid && !decoderSoft) {
-                    // 守卫（B9）：低内存设备软解高分辨率 HEVC 预期
-                    // OutOfMemoryError（线上 1994MB 的 VIDAA 电视实测），不再白切一次，
-                    // 直接给可读错误终态。
-                    // 线上 6560MB 的 DWIN-380P 软解 1924p 能 READY（日志 18:58:31）——
-                    // 守卫按内存放宽：总内存 ≥3GB 允许高分辨率软解自救，播着卡也比报错强；
-                    // 读不到内存（-1）仍按低内存保守拒绝。低档位（≤480p）始终允许自救。
+                    // 守卫（B9）：低内存设备软解高分辨率 HEVC 预期 OutOfMemoryError
+                    // （线上 1994MB 的 VIDAA 电视软解 1080p 实测），不再白切一次。
+                    // 分级后：≥3GB 不限高；2~3GB 允许但强制 ≤720P + 低缓冲；
+                    // <2GB 仍拒绝自动软解，但先走 H.264 变体 / 整体降档，全部失败才报错。
                     val hevcCodec = currentVariantCodec.contains("bytevc1")
                             || currentVariantCodec.contains("h265")
                             || currentVariantCodec.contains("hevc")
-                    if (hevcCodec && currentVariantHeight > 480 && !softDecodeViable()) {
-                        AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
-                                + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
-                        showError(getString(R.string.decoder_hevc_soft_oom))
-                        return
+                    if (hevcCodec && currentVariantHeight > 480) {
+                        val decision = softDecodeTier
+                        logSoftDecodeDecision("soft-failover vid=" + vid
+                                + " variant=" + currentVariantHeight + "p codec=" + currentVariantCodec)
+                        if (!decision.allow) {
+                            if (!SOFT_DECODE_TIERED_ENABLED) {
+                                // 总开关关闭：严格回到旧行为（直接给可读错误终态）
+                                AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                        + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
+                                showError(getString(R.string.decoder_hevc_soft_oom))
+                                return
+                            }
+                            AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                    + "p 软解被分级策略拒绝（RAM<2GB 预期 OOM），走替代路径 vid=" + vid, null)
+                            tryLowMemoryAlternatives(vid, decision)
+                            return
+                        }
+                        // 中档：当前 HEVC 档高于软解限高 → 先降档再软解（硬解已证明不行）
+                        if (decision.maxHeight > 0 && currentVariantHeight > decision.maxHeight) {
+                            AppLog.d("PlayerActivity", "HEVC " + currentVariantHeight
+                                    + "p 超软解限高 " + decision.maxHeight + "p，改为 ≤"
+                                    + decision.maxHeight + "p 软解 vid=" + vid)
+                            autoSoftFailoverVid = vid
+                            decoderSoft = true
+                            updateDecoderLabel()
+                            toast(getString(R.string.decoder_auto_soft_capped, decision.maxHeight))
+                            currentEpisodeFailed = false
+                            rebuildPlayer()
+                            return
+                        }
                     }
                     autoSoftFailoverVid = vid
                     AppLog.d("PlayerActivity", "解码失败(" + error.errorCodeName
@@ -788,13 +831,131 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    /** 软解分级决策结果。[maxHeight] = 0 表示不额外限制。 */
+    private class SoftDecodeDecision(
+        val allow: Boolean,
+        val tier: String,
+        val ramMb: Long,
+        val maxHeight: Int,
+        val reason: String
+    )
+
     /**
-     * 高分辨率软解自救是否值得尝试：总内存 ≥3GB（线上 6560MB 的 DWIN-380P
-     * 软解 1924p HEVC 能 READY，日志 18:58:31）；读不到内存（-1）时保守拒绝。
-     * 阈值依据：1994MB 的 VIDAA 电视软解 1080p 实测 OOM，3769MB 的小米电视余量充足。
+     * 软解分级决策（32 位低内存机型「只有 HEVC 片源」死路修复）。
+     *
+     * 旧策略「RAM < 3GB 一律禁止软解」把这类机器直接判死：硬解失败 →
+     * 二级自愈排除 HEVC 重取流 → 服务端仍只下发 HEVC → 三级软解被守卫拦下 →
+     * 只剩报错，连降级都没有。改为分级：
+     *  - RAM ≥ 3GB：允许软解、不限高（原行为；线上 6560MB 的 DWIN-380P
+     *    软解 1924p HEVC 能 READY）；
+     *  - 2GB ≤ RAM < 3GB：允许软解，但强制 ≤720P（见 [softDecodeMaxHeight]）
+     *    且软解时用低缓冲 LoadControl（见 [buildPlayer]）——32 位进程里整集缓冲
+     *    与解码帧、下载/解密缓冲叠加，是低内存 OOM 的主要推手之一；
+     *  - RAM < 2GB（含读不到内存 -1）：禁止自动软解（1994MB 的 VIDAA 电视
+     *    软解 1080p 实测 OOM），但不再直接报错，改走
+     *    [tryLowMemoryAlternatives]：先选 H.264 变体，再整体降到 ≤480P。
+     *
+     * 高分辨率软解自救是否值得尝试，只由这里判定；[SOFT_DECODE_TIERED_ENABLED]
+     * 置 false 即整段回退到旧的「≥3GB」单阈值行为。
      */
-    private fun softDecodeViable(): Boolean {
-        return DeviceInfo.totalMemoryMb() >= 3 * 1024
+    private fun computeSoftDecodeTier(): SoftDecodeDecision {
+        val ram = try {
+            DeviceInfo.totalMemoryMb()
+        } catch (_: Throwable) {
+            -1L
+        }
+        if (!SOFT_DECODE_TIERED_ENABLED) {
+            val ok = ram >= SOFT_DECODE_RAM_HIGH_MB
+            return SoftDecodeDecision(
+                ok,
+                if (ok) SOFT_DECODE_TIER_HIGH else SOFT_DECODE_TIER_LOW,
+                ram, 0,
+                if (ok) "tiered=off 内存充足" else "tiered=off 旧策略<3GB 一律拒绝"
+            )
+        }
+        // 读不到总内存（-1）时保持旧策略的保守结论：不当作高内存机
+        return when {
+            ram >= SOFT_DECODE_RAM_HIGH_MB -> SoftDecodeDecision(
+                true, SOFT_DECODE_TIER_HIGH, ram, 0, "内存充足，软解不限高"
+            )
+            ram >= SOFT_DECODE_RAM_MID_MB -> SoftDecodeDecision(
+                true, SOFT_DECODE_TIER_MID, ram, SOFT_DECODE_MID_MAX_HEIGHT,
+                "2~3GB 仅允许≤" + SOFT_DECODE_MID_MAX_HEIGHT + "p 软解 + 低缓冲"
+            )
+            ram > 0 -> SoftDecodeDecision(
+                false, SOFT_DECODE_TIER_LOW, ram, 0,
+                "<2GB 软解高清档会 OOM，改走 H.264 变体/降档"
+            )
+            else -> SoftDecodeDecision(
+                false, SOFT_DECODE_TIER_LOW, ram, 0, "读不到总内存，按旧策略保守拒绝"
+            )
+        }
+    }
+
+    /**
+     * 打印分级决策，真机取证用（[AppLog] 固定格式，便于 grep 统计）：
+     * `HgSoftDecode decision=allow tier=mid ram=1928MB maxHeight=720 reason=...`
+     * 同一决策只打一次；[event] 非空表示关键分支，强制打。
+     */
+    private fun logSoftDecodeDecision(event: String = "") {
+        val d = softDecodeTier
+        if (event.isEmpty() && d === softDecisionLogged) return
+        softDecisionLogged = d
+        AppLog.d("PlayerActivity", "HgSoftDecode decision=" + (if (d.allow) "allow" else "deny")
+                + " tier=" + d.tier
+                + " ram=" + (if (d.ramMb > 0) d.ramMb else "unknown") + "MB"
+                + " maxHeight=" + d.maxHeight
+                + " reason=" + d.reason
+                + (if (event.isEmpty()) "" else " event=" + event))
+    }
+
+    /** 是否允许软解（分级决策 allow；旧调用点语义不变）。 */
+    private fun softDecodeViable(): Boolean = softDecodeTier.allow
+
+    /**
+     * 当前软解状态下的像素高上限（0 = 不额外限制），并进 [maxVariantHeight]。
+     * 中档强制 720；低档只对「用户手动开软解」生效，压到 480（自动软解已被拒绝）。
+     */
+    private fun softDecodeMaxHeight(): Int {
+        if (!SOFT_DECODE_TIERED_ENABLED) return 0
+        if (!decoderSoft && !softDecoding) return 0
+        val d = softDecodeTier
+        return if (d.allow) d.maxHeight else SOFT_DECODE_LOW_FALLBACK_HEIGHT
+    }
+
+    /**
+     * 低内存档（RAM < 2GB）拒绝 HEVC 高清软解后的**可执行替代**（代价从低到高）：
+     *  ① H.264 变体：否决 HEVC 后重取流（与二级自愈共用 NetClient.disableHevc
+     *     运行期否决位，服务端变体排序会把 HEVC 排到最后）；
+     *  ② 整体降到 ≤480P 再试（连 H.264 高清也放弃）；
+     *  ③ 都没有才报「设备不支持该清晰度」。
+     */
+    private fun tryLowMemoryAlternatives(vid: String, decision: SoftDecodeDecision) {
+        if (autoHevcSkipVid != vid) {
+            autoHevcSkipVid = vid
+            try {
+                NetClient.disableHevc()
+            } catch (e: Throwable) {
+                AppLog.d("PlayerActivity", "disableHevc 失败: " + (e.message ?: ""))
+            }
+            AppLog.d("PlayerActivity", "HgSoftDecode fallback=avc vid=" + vid + "（已否决 HEVC，重取流）")
+            currentEpisodeFailed = false
+            replayCurrentEpisode()
+            toast(getString(R.string.decoder_retry_avc))
+            return
+        }
+        if (lowMemAltCapHeight == 0) {
+            lowMemAltCapHeight = SOFT_DECODE_LOW_FALLBACK_HEIGHT
+            AppLog.d("PlayerActivity", "HgSoftDecode fallback=p" + SOFT_DECODE_LOW_FALLBACK_HEIGHT
+                    + " vid=" + vid + "（无可用 H.264，整体降档重试）")
+            currentEpisodeFailed = false
+            deleteAllCachedClearFiles(vid)
+            replayCurrentEpisode()
+            return
+        }
+        AppLog.e("PlayerActivity", "HgSoftDecode fallback=exhausted vid=" + vid
+                + " ram=" + (if (decision.ramMb > 0) decision.ramMb else "unknown") + "MB", null)
+        showError(getString(R.string.decoder_quality_unsupported))
     }
 
     /**
@@ -1252,6 +1413,15 @@ class PlayerActivity : AppCompatActivity() {
                             + " 依据=" + (if (decoderSoft) "手动软解" else "本集解码器为软解")
                             + " vid=" + vid)
                 }
+                // 分级决策取证：内存档位直接决定「能不能软解 / 软解到多少 P」，
+                // 每集起播打一条（同一决策只打一次，见 logSoftDecodeDecision）。
+                logSoftDecodeDecision()
+                if (softDecodeMaxHeight() > 0 || lowMemAltCapHeight > 0) {
+                    AppLog.d("PlayerActivity", "HgSoftDecode 取流上限="
+                            + (if (limit > 0) limit.toString() + "P" else "不限")
+                            + " tier=" + softDecodeTier.tier
+                            + " vid=" + vid)
+                }
                 val video = withContext(Dispatchers.IO) {
                     // 显式选档（非「自动」）时允许试本机探测判为不可用的编码：
                     // 有些 ROM 谎报/查询失败会把 1080P 电视判成「无 HEVC」，
@@ -1356,7 +1526,13 @@ class PlayerActivity : AppCompatActivity() {
             softTierDown(from)
         }
         // 画面停滞自适应降档优先于其它上限（取更小者）
-        val capped = if (stallCapHeight > 0 && (soft <= 0 || stallCapHeight < soft)) stallCapHeight else soft
+        var capped = if (stallCapHeight > 0 && (soft <= 0 || stallCapHeight < soft)) stallCapHeight else soft
+        // 软解分级限高：RAM 2~3GB 强制 ≤720P，低内存档手动软解压到 480P（见 computeSoftDecodeTier）。
+        // 只约束软解状态；硬解的显式清晰度不受影响。
+        val tierCap = softDecodeMaxHeight()
+        if (tierCap > 0 && (capped <= 0 || tierCap < capped)) capped = tierCap
+        // 低内存替代②：H.264 高清也放不出来时整体降到 ≤480P 再试（见 tryLowMemoryAlternatives）
+        if (lowMemAltCapHeight > 0 && (capped <= 0 || lowMemAltCapHeight < capped)) capped = lowMemAltCapHeight
         // 首播降档：临时压到 720P，等后台备好高档再切回（见 maybeStartStartupBoost）
         if (startupCapHeight > 0 && (capped <= 0 || startupCapHeight < capped)) return startupCapHeight
         return capped
@@ -1414,7 +1590,18 @@ class PlayerActivity : AppCompatActivity() {
             QualityMode.P1080 -> "1080"
             QualityMode.ORIGIN -> "full"
         }
-        if (!softCapActive()) return base
+        if (!softCapActive()) {
+            // 软解分级限高 / 低内存替代降档同样改变实际码率：档位标记必须跟着变，
+            // 否则同一「自动/显式档」会误命中更高码率的旧缓存（与软解降档同一原因）。
+            val tierCap = softDecodeMaxHeight()
+            val altCap = lowMemAltCapHeight
+            val mark = when {
+                altCap > 0 -> "a" + altCap
+                tierCap > 0 -> "t" + tierCap
+                else -> null
+            }
+            return if (mark != null) base + "_" + mark else base
+        }
         // 软解降档后的文件与实际内容不一致时不能复用旧档缓存（否则降档形同虚设），
         // 标记里带上实际请求上限；AUTO 的基准随本集高度浮动，同样必须带数值。
         val cap = maxVariantHeight()
@@ -2055,6 +2242,22 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
+     * 低内存软解用的 LoadControl：小缓冲 + 不回看缓冲（见 [SOFT_DECODE_LOW_BUFFER_MS]）。
+     * 注意 ExoPlayer 没有「解码线程数」公开 API，线程数由系统解码器自己决定；
+     * 这里能压的是「缓冲里的码流体积」，配合软解限高 720 一起降低峰值内存。
+     */
+    private fun lowMemoryLoadControl(): DefaultLoadControl =
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                SOFT_DECODE_LOW_BUFFER_MS,
+                SOFT_DECODE_LOW_BUFFER_MAX_MS,
+                SOFT_DECODE_LOW_BUFFER_FOR_PLAYBACK_MS,
+                SOFT_DECODE_LOW_BUFFER_FOR_REBUFFER_MS
+            )
+            .setBackBuffer(0, false)
+            .build()
+
+    /**
      * 创建播放器。软解时用自定义 RenderersFactory 只保留 Audio/Video 软解码器；
      * 硬解时用系统默认（MediaCodec 优先，软解兜底）。
      */
@@ -2072,6 +2275,13 @@ class PlayerActivity : AppCompatActivity() {
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
         if (decoderSoft) {
             builder.setRenderersFactory(SoftwareRenderersFactory(this))
+            // 分级策略：<3GB 软解必须收小缓冲——默认整集缓冲 50s，与解码帧、
+            // 下载/解密缓冲在 32 位进程地址空间里叠加，是低内存 OOM 的主要推手之一。
+            // 总开关关闭时不改缓冲，严格保持旧行为。
+            if (SOFT_DECODE_TIERED_ENABLED && softDecodeTier.tier != SOFT_DECODE_TIER_HIGH) {
+                builder.setLoadControl(lowMemoryLoadControl())
+                logSoftDecodeDecision("soft-buffer tier=" + softDecodeTier.tier)
+            }
         } else {
             // 硬解：默认解码器优先 + 剔除已知会 SIGABRT 的厂商解码器
             // （MITV4 的 OMX.amlogic.hevc.decoder.awesome 初始化成功、约 1s 后
@@ -2919,6 +3129,8 @@ class PlayerActivity : AppCompatActivity() {
         autoHevcSkipVid = null
         autoSoftFailoverVid = null
         ioRetriedVid = null
+        // 低内存替代降档只对「本次播放」有效，切集即清（见 tryLowMemoryAlternatives）
+        lowMemAltCapHeight = 0
         // 清理「新预取窗口之外」的明文临时文件。
         // 关键：不能整目录删——新窗口（当前集起 PREFETCH_AHEAD 集）里若已有
         // 预加载文件，删掉会让缓存永远命中不了（预加载失效、切集又变卡）。
@@ -4121,6 +4333,31 @@ class PlayerActivity : AppCompatActivity() {
 
         /** 允许做高清升级的最低总内存（MB）：低端盒子升级只会更卡 */
         private const val BOOST_MIN_MEMORY_MB = 2048L
+
+        // ===== 软解分级策略常量（改策略只动这一块，见 computeSoftDecodeTier） =====
+
+        /**
+         * 总开关。false = 完全恢复旧行为（RAM ≥3GB 才允许自动软解，否则直接报
+         * decoder_hevc_soft_oom）。回滚方式：把这里改成 false 重新编译即可。
+         */
+        private const val SOFT_DECODE_TIERED_ENABLED = true
+        /** 高档阈值（MB）：≥3GB 允许软解且不限高（现行为）。 */
+        private const val SOFT_DECODE_RAM_HIGH_MB = 3L * 1024
+        /** 中档阈值（MB）：2GB ≤ RAM < 3GB 允许软解，但强制 ≤[SOFT_DECODE_MID_MAX_HEIGHT]。 */
+        private const val SOFT_DECODE_RAM_MID_MB = 2L * 1024
+        /** 中档软解限高（像素高）：32 位 2GB 机只允许 720P 及以下。 */
+        private const val SOFT_DECODE_MID_MAX_HEIGHT = 720
+        /** 低档替代②（像素高）：H.264 变体也没有/仍失败时整体降到该档再试。 */
+        private const val SOFT_DECODE_LOW_FALLBACK_HEIGHT = 480
+        /** 低内存软解 LoadControl：最小缓冲 / 最大缓冲 / 起播缓冲 / 重缓冲（ms）。 */
+        private const val SOFT_DECODE_LOW_BUFFER_MS = 5_000
+        private const val SOFT_DECODE_LOW_BUFFER_MAX_MS = 15_000
+        private const val SOFT_DECODE_LOW_BUFFER_FOR_PLAYBACK_MS = 1_000
+        private const val SOFT_DECODE_LOW_BUFFER_FOR_REBUFFER_MS = 2_000
+        /** 分级档位名（只用于日志取证，grep 稳定字符串）。 */
+        private const val SOFT_DECODE_TIER_HIGH = "high"
+        private const val SOFT_DECODE_TIER_MID = "mid"
+        private const val SOFT_DECODE_TIER_LOW = "low"
 
         /**
          * 播放停滞判定阈值（见 [checkVideoStall]）：播放中超过这么久没有新帧渲染、
