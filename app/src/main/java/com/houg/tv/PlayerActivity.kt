@@ -1,5 +1,6 @@
 package com.houg.tv
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -616,20 +617,37 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // 三级：切软解重试一次
                 if (vid != null && autoSoftFailoverVid != vid && !decoderSoft) {
-                    // 守卫（B9）：低内存设备软解高分辨率 HEVC 预期
-                    // OutOfMemoryError（线上 1994MB 的 VIDAA 电视实测），不再白切一次，
-                    // 直接给可读错误终态。
-                    // 线上 6560MB 的 DWIN-380P 软解 1924p 能 READY（日志 18:58:31）——
-                    // 守卫按内存放宽：总内存 ≥3GB 允许高分辨率软解自救，播着卡也比报错强；
-                    // 读不到内存（-1）仍按低内存保守拒绝。低档位（≤480p）始终允许自救。
+                    // 守卫（B9 分级版，2026-12-29）：低内存设备不再一刀切拒绝软解。
+                    // 旧实现只按「总内存 ≥3GB」放行（[softDecodeViable]），于是
+                    // MI PAD（Tegra K1 / 2GB / 32 位包）这类「硬解没起来、CPU 软解 720p
+                    // 其实够用」的老机器被拦死在黑屏——线上 4 份日志解码器 0 次初始化。
+                    // 现在的分级顺序（阈值依据见 [HEVC_LOWMEM_SOFT_ENABLED] 注释）：
+                    //   ① 有 HEVC 硬解解码器 → 放行（硬解优先，软解只是兜底）；
+                    //   ② 硬解不可用，但开关开、height ≤720p、可用内存 >400MB → 放行软解；
+                    //   ③ 其余按旧逻辑：≤480p 或总内存 ≥3GB 放行，否则拒绝并打结构化日志。
+                    // 结构化日志（线上按此 grep）：
+                    //   HgHevcLowmem decision=allow-soft|deny height= availMb= hw= reason=
                     val hevcCodec = currentVariantCodec.contains("bytevc1")
                             || currentVariantCodec.contains("h265")
                             || currentVariantCodec.contains("hevc")
-                    if (hevcCodec && currentVariantHeight > 480 && !softDecodeViable()) {
-                        AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
-                                + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
-                        showError(getString(R.string.decoder_hevc_soft_oom))
-                        return
+                    if (hevcCodec) {
+                        val decision = decideHevcSoftFailover(currentVariantHeight)
+                        if (!decision.allow) {
+                            AppLog.e("PlayerActivity", "HgHevcLowmem decision=deny height="
+                                    + currentVariantHeight + " availMb=" + decision.availMb
+                                    + " hw=" + decision.hw + " reason=" + decision.reason
+                                    + " HEVC " + currentVariantHeight
+                                    + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），"
+                                    + "跳过软解自救 vid=" + vid, null)
+                            showError(getString(R.string.decoder_hevc_soft_oom))
+                            return
+                        }
+                        if (decision.soft) {
+                            AppLog.d("PlayerActivity", "HgHevcLowmem decision=allow-soft height="
+                                    + currentVariantHeight + " availMb=" + decision.availMb
+                                    + " hw=" + decision.hw + " reason=" + decision.reason
+                                    + " vid=" + vid)
+                        }
                     }
                     autoSoftFailoverVid = vid
                     AppLog.d("PlayerActivity", "解码失败(" + error.errorCodeName
@@ -789,12 +807,129 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * 高分辨率软解自救是否值得尝试：总内存 ≥3GB（线上 6560MB 的 DWIN-380P
-     * 软解 1924p HEVC 能 READY，日志 18:58:31）；读不到内存（-1）时保守拒绝。
+     * 旧逻辑（保留）：高分辨率软解自救是否值得尝试——总内存 ≥3GB
+     * （线上 6560MB 的 DWIN-380P 软解 1924p HEVC 能 READY，日志 18:58:31）；
+     * 读不到内存（-1）时保守拒绝。
      * 阈值依据：1994MB 的 VIDAA 电视软解 1080p 实测 OOM，3769MB 的小米电视余量充足。
+     * 低内存分级放行见 [decideHevcSoftFailover]。
      */
     private fun softDecodeViable(): Boolean {
         return DeviceInfo.totalMemoryMb() >= 3 * 1024
+    }
+
+    /**
+     * HEVC 软解自救的分级放行结论（供三级自愈与结构化日志使用）。
+     *
+     * @param allow 是否放行（允许切软解再试一次）
+     * @param soft true=仅因「低内存机分级放行」而放行（日志 decision=allow-soft）
+     * @param hw 本机是否有可用的 HEVC 硬解解码器
+     * @param availMb 当前可用内存（MB，读不到为 -1）
+     * @param reason 结构化日志原因码：hw-hevc / lowmem-soft / height<=480 /
+     *               totalmem-3g / flag-off / height>720 / avail<=400mb / avail-unknown
+     */
+    private class HevcSoftDecision(
+        val allow: Boolean,
+        val soft: Boolean,
+        val hw: Boolean,
+        val availMb: Long,
+        val reason: String
+    )
+
+    /**
+     * HEVC「切软解自救」分级判定（2026-12-29 低内存机修复）。
+     *
+     * 旧逻辑（本文件原 628 行）：HEVC 且 >480p 时只认 [softDecodeViable]（总内存 ≥3GB），
+     * 2GB 机器一律拒绝——硬解初始化失败 + 软解被拦 = 黑屏，且日志里解码器 0 次初始化
+     * （MI PAD / Tegra K1 / 32 位包，线上 4 份日志）。
+     *
+     * 新顺序（严格按此顺序短路）：
+     *  ① 本机有 HEVC 硬解解码器 → 放行（硬解优先；软解只是「硬解这条路失败后」的兜底）；
+     *  ② 硬解不可用，但 [HEVC_LOWMEM_SOFT_ENABLED]、height ≤ [HEVC_LOWMEM_MAX_HEIGHT]、
+     *     可用内存 > [HEVC_LOWMEM_MIN_FREE_MB] → 放行（软解，老机器也能播到 720p）；
+     *  ③ 否则按旧逻辑：≤480p 或总内存 ≥3GB 放行，其余拒绝。
+     *
+     * 说明：height ≤0（元数据缺失）按「未知」处理，仍走 ②/③——原实现只在 >480p 时才
+     * 进这道门，故 ≤480p 分支与旧行为等价，不会因本函数多拦一档。
+     */
+    private fun decideHevcSoftFailover(height: Int): HevcSoftDecision {
+        val hw = hasHevcHardwareDecoder()
+        val availMb = availableMemoryMb()
+        // ① 硬解可用：放行（与旧逻辑一致，旧逻辑对硬解集也从不拦）
+        if (hw) return HevcSoftDecision(true, false, hw, availMb, "hw-hevc")
+        // ② 低内存分级：开关 + 高度封顶 + 可用内存余量（严格大于，留出页缓存/解码器上下文）
+        if (HEVC_LOWMEM_SOFT_ENABLED
+            && height <= HEVC_LOWMEM_MAX_HEIGHT
+            && availMb > HEVC_LOWMEM_MIN_FREE_MB
+        ) {
+            return HevcSoftDecision(true, true, hw, availMb, "lowmem-soft")
+        }
+        // ③ 旧逻辑：低档位（≤480p）始终允许；总内存 ≥3GB 允许高分辨率软解
+        if (height <= 480) return HevcSoftDecision(true, false, hw, availMb, "height<=480")
+        if (softDecodeViable()) return HevcSoftDecision(true, false, hw, availMb, "totalmem-3g")
+        val reason = when {
+            !HEVC_LOWMEM_SOFT_ENABLED -> "flag-off"
+            height > HEVC_LOWMEM_MAX_HEIGHT -> "height>" + HEVC_LOWMEM_MAX_HEIGHT
+            availMb < 0 -> "avail-unknown"
+            else -> "avail<=" + HEVC_LOWMEM_MIN_FREE_MB + "mb"
+        }
+        return HevcSoftDecision(false, false, hw, availMb, reason)
+    }
+
+    /**
+     * 本机是否有可用的 HEVC 硬解解码器。
+     *
+     * 口径与 [NetClient.deviceSupportsHevc] 保持一致：MediaCodecList 里存在
+     * `video/hevc`、非编码器、名字不含 google/software/sw./ffmpeg（即系统软解不算）的
+     * 解码器；另外剔除 [HardwareRenderersFactory] 黑名单里「初始化后 native abort」的
+     * 厂商解码器（选了它必崩，等于没有硬解）。
+     * 结果缓存到 [hevcHwSupportCache]（MediaCodecList 查询实测 ~11ms，一次会话只查一次）。
+     */
+    private fun hasHevcHardwareDecoder(): Boolean {
+        hevcHwSupportCache?.let { return it }
+        var ok = false
+        try {
+            val infos = android.media.MediaCodecList(
+                android.media.MediaCodecList.REGULAR_CODECS
+            ).codecInfos
+            for (info in infos) {
+                if (info.isEncoder) continue
+                val name = info.name.lowercase()
+                if (name.contains("google") || name.contains("software")
+                    || name.contains("sw.") || name.contains("ffmpeg")
+                ) {
+                    continue // 软解，不计入硬解能力
+                }
+                if (HardwareRenderersFactory.isKnownCrashing(name)) continue // 硬解工厂同样不选它
+                if (info.supportedTypes.any { "video/hevc".equals(it, ignoreCase = true) }) {
+                    ok = true
+                    break
+                }
+            }
+        } catch (e: Throwable) {
+            ok = false
+        }
+        AppLog.d("PlayerActivity", "HEVC 硬解探测=" + ok)
+        hevcHwSupportCache = ok
+        return ok
+    }
+
+    /**
+     * 当前可用内存（MB）。
+     *
+     * 用 ActivityManager.MemoryInfo.availMem（系统估算的「可分配 + 可回收」内存），
+     * 比 /proc/meminfo 的 MemFree 更贴近解码器实际能拿到的量；读不到返回 -1，
+     * 调用方按保守处理（不因「读不到」而放行）。
+     * 之所以不扩 [DeviceInfo]：本次改动范围限定在 PlayerActivity.kt，且该口径只服务本判定。
+     */
+    private fun availableMemoryMb(): Long {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return -1L
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            if (mi.availMem > 0) mi.availMem / (1024L * 1024L) else -1L
+        } catch (e: Throwable) {
+            -1L
+        }
     }
 
     /**
@@ -4118,6 +4253,38 @@ class PlayerActivity : AppCompatActivity() {
         private const val STARTUP_CAP_HEIGHT = 720
         /** HEVC 解码器枚举缓存（MediaCodecList 查询实测 11ms，重建播放器不必重查） */
         private var hevcCandidatesCache: List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>? = null
+
+        /**
+         * 低内存机 HEVC 分级软解放行（2026-12-29）。
+         *
+         * 【问题】线上老设备（MI PAD / 小米平板1，Tegra K1，2GB RAM，32 位包）播 HEVC
+         * 失败，4 份日志里解码器 0 次初始化——硬解没起来，而三级自愈的软解兜底被
+         * 「总内存 <3GB 一律拒绝」的门槛拦死，用户只看到黑屏/报错。
+         *
+         * 【取值依据】
+         *  - 720p：[HEVC_LOWMEM_MAX_HEIGHT]。线上 Konka T963（Android 9）1080p HEVC 软解
+         *    每 2~3 秒丢 50~80 帧（音画严重不同步），而低端 SoC（A15/A53 级 4 核）软解
+         *    720p HEVC（约 1.5~2.5 Mbps）24~30fps 够用；且 1080p 的 hvcC 上下文 + 帧池
+         *    在 2GB 机上直接触发 OOM（1994MB VIDAA 电视实测）。所以封顶 720p，
+         *    1080p 及以上仍走旧逻辑（只有总内存 ≥3GB 才放行）。
+         *  - 400MB：[HEVC_LOWMEM_MIN_FREE_MB]。软解一路要额外吃 hvcC 上下文、
+         *    10 帧左右的 YUV420 帧池（720p 约 1.4MB/帧）与 media 缓冲；availMem 低于
+         *    400MB 时低内存机的 lowmemorykiller 会先杀本进程，放行只会变成「放行后立刻
+         *    被杀」的假成功。400MB 是「够撑起 720p 软解且留一档回收余量」的保守线。
+         *  - 默认开：[HEVC_LOWMEM_SOFT_ENABLED]。这就是本次修复本身；置 false 只关掉
+         *    「② 低内存分级放行」这一条（③ 仍与旧门槛等价），要完整回到旧行为请
+         *    git revert 本次提交（回滚方式见 docs/qa/32bit/hevc-lowmem-soft.md）。
+         */
+        private const val HEVC_LOWMEM_SOFT_ENABLED = true
+
+        /** 低内存分级放行的最大视频高度（像素）：720p，超出仍按旧逻辑判定。 */
+        private const val HEVC_LOWMEM_MAX_HEIGHT = 720
+
+        /** 低内存分级放行要求的最小可用内存（MB，ActivityManager.MemoryInfo.availMem，严格大于）。 */
+        private const val HEVC_LOWMEM_MIN_FREE_MB = 400L
+
+        /** HEVC 硬解能力探测缓存（null=未探测；与 [hevcCandidatesCache] 同源，省一次 ~11ms 查询）。 */
+        private var hevcHwSupportCache: Boolean? = null
 
         /** 允许做高清升级的最低总内存（MB）：低端盒子升级只会更卡 */
         private const val BOOST_MIN_MEMORY_MB = 2048L
