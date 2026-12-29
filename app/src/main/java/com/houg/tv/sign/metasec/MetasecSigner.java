@@ -1890,7 +1890,10 @@ public final class MetasecSigner {
                 // 护栏三件套（HgIso/HgAbi/HgPairsGate）必须进 applog.txt：现场只拿得到
                 // 用户上传的日志文件，logcat 是拿不到的；这三行就是「崩在哪个分支」的答案。
                 || s.startsWith("HgIso") || s.startsWith("HgAbi") || s.startsWith("HgPairsGate")
-                || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto");
+                || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto")
+                // 32 位取流 is_64_* 三参数（fix/is64-params）：这一行是「到底发了什么」的唯一
+                // 现场证据，必须进 applog.txt。
+                || s.startsWith("HgIs64");
     }
 
     /**
