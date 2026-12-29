@@ -204,6 +204,40 @@ public final class NetClient {
      */
     private static final long ISO_SIGN_MAX_MS = 8_000L;
 
+    // ─────────────────── 签名头对数闸门（pairs/headers，2026-12-29） ───────────────────
+    /**
+     * 签名头对数闸门总开关。
+     *
+     * <p>起点事实（17 份真机日志全量统计，不是抽样）：`PLAYBACK-V5 signer=metasec
+     * headers=20 pairs=5` 的请求 <b>181/181 全部 HTTP 200 但 len=0（空体）</b>；
+     * 只有 `headers=21 pairs=6` 的请求才可能拿到正常 body，成功样本（`_wd.txt`、
+     * `lz20k1m7lz.txt`）无一例外全是 pairs=6。也就是说 5 对头在发出去之前就注定白打。
+     *
+     * <p>这个开关把「不足 6 对就别直接发」做成发送前的不变量：先按 400ms 间隔重取签名
+     * （最多 3 次、总窗口不超过 3s），仍不足才降级发送，并只留一行
+     * `HgPairs insufficient pairs=N reason=…` 的计数足迹（不含任何签名值）。
+     */
+    private static final boolean PAIRS6_GUARD_ENABLED = true;
+
+    /**
+     * 空体后「先重取 metasec 6 对头、自研链只作最后一步」开关（与上面同一份证据）。
+     *
+     * <p>当前顺序是「空体 → 回退自研 → 再不行才别的」，但 5 对头必空体，直接换栈等于
+     * 再白打一次，还把「签名源没修好」的事实掩盖成「自研链也不行」。
+     */
+    private static final boolean PAIRS6_REFETCH_BEFORE_FALLBACK = true;
+
+    /** 官方 metasec 安全头个数：X-Argus/X-Gorgon/X-Helios/X-Khronos/X-Ladon/X-Medusa。 */
+    private static final int PAIRS6_MIN_PAIRS = 6;
+
+    /** 不足 6 对时的重取次数 / 每次间隔 / 总时间窗：故意做短，不许复现「转圈 20s 才失败」。 */
+    private static final int PAIRS6_RESIGN_TRIES = 3;
+    private static final long PAIRS6_RESIGN_GAP_MS = 400L;
+    private static final long PAIRS6_RESIGN_WINDOW_MS = 3_000L;
+
+    /** 单次重取签名交给 native 的上限：超过 3s 窗口的一半就不该再试，宁可直接降级发送。 */
+    private static final long PAIRS6_RESIGN_SIGN_MAX_MS = 2_500L;
+
     /**
      * 空体后「真实 ABI」受控重试的硬上限（ms）。
      *
@@ -2734,6 +2768,33 @@ public final class NetClient {
                 && hasHeaderIgnoreCase(msHeaders, "X-Helios")
                 && hasHeaderIgnoreCase(msHeaders, "X-Gorgon");
         crashTrace("签名完成 msSigned=" + msSigned);
+        // ★ 发送前的签名头对数闸门（PAIRS6_GUARD_ENABLED）：pairs=5（20 头）的请求在 17 份
+        // 真机日志里 181/181 全是 HTTP 200 + len=0，发出去等于白打一次，还会把后续
+        // 「等 AP 列表 → 重签 → 回退自研」的预算一起烧掉（用户侧就是转圈 20s+ 然后失败）。
+        // 这里先按 400ms 间隔重取最多 3 次（总窗口 ≤3s），仍不足才降级发送。
+        if (PAIRS6_GUARD_ENABLED && msSigned) {
+            String deficient = pairs6Deficiency(msHeaders);
+            if (!deficient.isEmpty()) {
+                AppLog.INSTANCE.d(TAG, "HgPairs insufficient pairs=" + msHeaders.size()
+                        + " reason=" + deficient + " stage=presend action=resign");
+                Map<String, String> refill = metasecResign6(msUrl, msBase, gzipPayload, deadline,
+                        "v5-pairs6", PAIRS6_RESIGN_TRIES);
+                if (isMetasecSigned(refill)) {
+                    msHeaders = refill;
+                    msSigned = true;
+                }
+                String after = pairs6Deficiency(msHeaders);
+                if (after.isEmpty()) {
+                    AppLog.INSTANCE.d(TAG, "HgPairs refilled pairs=" + msHeaders.size()
+                            + " stage=presend action=send");
+                } else {
+                    AppLog.INSTANCE.d(TAG, "HgPairs insufficient pairs=" + msHeaders.size()
+                            + " reason=" + after + " stage=presend action=degraded-send");
+                }
+            }
+        }
+        // 记下「实际发出去的那份安全头」：空体后要用它判断这次是不是 pairs<6 的 metasec 结果。
+        final Map<String, String> sentSecHeaders = msSigned ? msHeaders : null;
         if (msSigned) {
             finalUrl = msUrl;
             headers = mergeHeadersKeepFirst(msHeaders, msBase);
@@ -2825,6 +2886,40 @@ public final class NetClient {
                             }
                         }
                     }
+                }
+            }
+        }
+        // ★ pairs<6 的空体不立刻回退自研（PAIRS6_REFETCH_BEFORE_FALLBACK）：已知 5 对头必空体，
+        // 直接换栈等于再白打一次，还把「签名源没修好」掩盖成「自研链也不行」。先重取 metasec
+        // 6 对头重发同一 msUrl/同一 body（不改 URL、不改身份），自研链只作最后一步。
+        if (PAIRS6_REFETCH_BEFORE_FALLBACK && first == null && firstBiz == null
+                && sentSecHeaders != null && !pairs6Deficiency(sentSecHeaders).isEmpty()) {
+            AppLog.INSTANCE.d(TAG, "HgPairs 空体且 pairs<6，先重取 metasec 6 对头再发 pairs="
+                    + sentSecHeaders.size());
+            Map<String, String> refill = metasecResign6(msUrl, msBase, gzipPayload, deadline,
+                    "v5-pairs6-retry", PAIRS6_RESIGN_TRIES);
+            if (!isMetasecSigned(refill)) {
+                AppLog.INSTANCE.d(TAG, "HgPairs 重取未拿到 metasec 三件套，转自研链兜底");
+            } else if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(pairs6 重签重发)")) {
+                AppLog.INSTANCE.d(TAG, "HgPairs 重取到 pairs=" + refill.size()
+                        + " 但预算不足，转自研链兜底");
+            } else {
+                LinkedHashMap<String, String> h6 = mergeHeadersKeepFirst(refill, msBase);
+                try {
+                    JSONObject again = playbackV5Send(msUrl, h6, body);
+                    if (again != null) {
+                        AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 pairs6 重签重发成功 pairs="
+                                + refill.size());
+                        return again;
+                    }
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 pairs6 重签重发仍空 body pairs="
+                            + refill.size());
+                } catch (V5BizException be) {
+                    // 业务码同样交给下面的自研链兜底：不在这里再做第二次换栈判定。
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 pairs6 重签重发业务码 " + be.bizCode
+                            + "（签名类），转自研链兜底");
+                } catch (Exception e) {
+                    AppLog.INSTANCE.d(TAG, "PLAYBACK-V5 pairs6 重签重发异常 " + e.getMessage());
                 }
             }
         }
@@ -3003,6 +3098,76 @@ public final class NetClient {
             }
         }
         return false;
+    }
+
+    /** metasec 三件套是否齐（与 msSigned 判定同源，大小写不敏感）。 */
+    private static boolean isMetasecSigned(Map<String, String> secHeaders) {
+        return hasHeaderIgnoreCase(secHeaders, "X-Medusa")
+                && hasHeaderIgnoreCase(secHeaders, "X-Helios")
+                && hasHeaderIgnoreCase(secHeaders, "X-Gorgon");
+    }
+
+    /**
+     * 「不足 6 对 / 缺 X-Medusa」判定：返回空串表示齐全，否则返回原因。
+     *
+     * <p>原因串只含计数与头名，绝不含签名值——日志会随用户上传，签名值不外泄。
+     * 依据：`headers=20 pairs=5` 的请求在 17 份真机日志里 181/181 全是 200 空体。
+     */
+    private static String pairs6Deficiency(Map<String, String> secHeaders) {
+        if (secHeaders == null || secHeaders.isEmpty()) return "no-headers";
+        if (!hasHeaderIgnoreCase(secHeaders, "X-Medusa")) return "no-medusa";
+        if (secHeaders.size() < PAIRS6_MIN_PAIRS) {
+            return "pairs=" + secHeaders.size() + "/" + PAIRS6_MIN_PAIRS;
+        }
+        return "";
+    }
+
+    /**
+     * 重取 metasec 签名头：按 {@link #PAIRS6_RESIGN_GAP_MS} 间隔最多 {@code tries} 次，
+     * 总耗时（含每次签名）不超过 {@link #PAIRS6_RESIGN_WINDOW_MS}。
+     *
+     * <p>拿到 6 对立刻收手；一次都没拿到时返回历史最优（调用方按「仍不足」降级处理）。
+     * 全程不发业务请求、不打签名值，异常/崩溃一律吞掉——重取不许把首播拖死。
+     */
+    private static Map<String, String> metasecResign6(String msUrl, Map<String, String> msBase,
+                                                      byte[] gzipPayload, long deadline,
+                                                      String stage, int tries) {
+        Map<String, String> best = null;
+        long windowEnd = System.currentTimeMillis() + PAIRS6_RESIGN_WINDOW_MS;
+        for (int i = 1; i <= tries; i++) {
+            long now = System.currentTimeMillis();
+            // 先短睡（让 native 的 AP 采集/降级标记有机会刷新），再算这次能给 native 多少预算，
+            // 两次加起来不许越出 3s 窗口——预算是首播的，不是签名重试的。
+            long slot = Math.min(windowEnd, now + PAIRS6_RESIGN_GAP_MS) - now;
+            if (slot > 0L) {
+                try {
+                    Thread.sleep(slot);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            long left = windowEnd - System.currentTimeMillis();
+            if (left < 300L) break;
+            if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "metasec 重签(" + stage + ")")) break;
+            long budget = Math.min(PAIRS6_RESIGN_SIGN_MAX_MS, left);
+            if (budget < 300L) break;
+            try {
+                com.houg.tv.sign.metasec.MetasecIso.Res r =
+                        com.houg.tv.sign.metasec.MetasecIso.sign(
+                                com.houg.tv.App.INSTANCE.getInstance(),
+                                msUrl, msBase, gzipPayload, budget, stage);
+                Map<String, String> h = r == null ? null : r.headers;
+                if (!isMetasecSigned(h)) continue;
+                if (best == null || h.size() > best.size()) best = h;
+                if (pairs6Deficiency(h).isEmpty()) return h;
+            } catch (Throwable t) {
+                // 子进程崩/超时都按「这次没拿到」处理，绝不让闸门自己变成新的崩溃面。
+                AppLog.INSTANCE.d(TAG, "HgPairs resign 异常 stage=" + stage
+                        + " try=" + i + " " + t.getClass().getSimpleName());
+            }
+        }
+        return best;
     }
 
     /** 合并送签头：base 优先（大小写不敏感去重），绝不覆盖签名器返回的安全头。 */
