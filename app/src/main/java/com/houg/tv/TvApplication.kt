@@ -118,6 +118,10 @@ class TvApplication : Application() {
         // （不动落盘标记），第 2 次才带版本戳落盘停用 —— 之后取流走自研签名链，
         // 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
         com.houg.tv.sign.metasec.MetasecSigner.recoverFromCrash(this)
+        // 把哨兵状态压成一行 HgSignSentinel state=… 写进 applog：现场只有用户上传的
+        // applog（logcat 拿不到），要能一眼看出这台机器是「落盘停用 / 本会话否决 /
+        // 原生崩溃计数到阈值 / init 超时」中的哪一种，否则只能靠猜。
+        com.houg.tv.sign.metasec.MetasecSigner.logStartupState()
         // [metasec] 官方签名器预热：init 在 :signer 子进程里做（主进程不碰 native，崩了无感）。
         // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。
         Thread {
