@@ -1893,7 +1893,10 @@ public final class MetasecSigner {
                 || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto")
                 // 身份拼装日志（com.houg.tv.sign.RealDeviceFields，前缀 HgIdent）：
                 // 取流身份是线上排查第一现场，从 metasec 侧经过同一个前缀时也要进 AppLog。
-                || s.startsWith("HgIdent");
+                || s.startsWith("HgIdent")
+                // 32 位取流 is_64_* 三参数（fix/is64-params）：这一行是「到底发了什么」的唯一
+                // 现场证据，必须进 applog.txt。
+                || s.startsWith("HgIs64");
     }
 
     /**

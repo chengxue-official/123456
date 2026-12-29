@@ -2996,6 +2996,13 @@ public final class NetClient {
         // [exp/abi-consistency] 由 AbiExp 统一：变体 0（默认）→ arm64-v8a 且不发 is_64_*。
         profile.put("host_abi", AbiExp.hostAbi());
         AbiExp.applyIs64(profile);
+        // [fix/is64-params] 32 位取流恢复 is_64_runtime/is_64_device/is_x86_device 三参数
+        // （开关 Is64Params.HG_IS64_PARAMS，默认开）。当初删它们的依据「线上 0 成功」
+        // 已被 46 份云日志推翻：带这三参数的 22 份里 5 份出流、46 次成功（VRD-AL10 23/23、
+        // V2302A 7/7）；不带参数的 2.1.6.4(220) 六份 631 次请求 0 成功。
+        // 必须写进 profile 而不是只拼 URL：V5 用 encodeQuery(profile)、自研回退用
+        // PlaybackSigner 从 profile 自拼 query，两处都从同一份档案取才「签什么发什么」。
+        Is64Params.apply(profile);
         if (flavor == 1) {
             // 自愈档案（原 12-02 对拍 spoof_redmi 变体）：默认关闭。
             // 只有 FakeProfile.FAKE_PROFILE_ENABLED && FAKE_PROFILE_RETRY_ONCE 同时为 true
@@ -3005,6 +3012,8 @@ public final class NetClient {
                 // 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
                 profile.put("host_abi", AbiExp.hostAbi());
                 AbiExp.applyIs64(profile);
+                // [fix/is64-params] 自愈档案也必须带同一组 is_64_*（开关同上）。
+                Is64Params.apply(profile);
                 // spoof_redmi 变体（12-02 对拍里唯一稳定拿到 body 的档案）
                 //
                 // ★ 2026-12-29（合并 fix/real-device-fields）：整组硬件字段覆写只在回滚态
@@ -4249,10 +4258,14 @@ public final class NetClient {
         if (klink == null) klink = "";
         klink = klink.trim();
 
-        // 白名单基线：is_64_runtime / is_64_device / is_x86_device 曾因「纯 32 位设备带
-        // is_64_device=false 在网关侧判设备能力受限，线上 0 成功」被整条删掉；该理由已被
-        // 成功机日志（Skyworth 7T863_W55D，三个 false 全带、13/13 出流）推翻。
-        // [exp/abi-consistency] 现在由 AbiExp 在 profile 里按变体 2/3 决定是否发，这里不再塞。
+        // 白名单基线：rom_version / klink_egdi 仍在这里补。
+        // is_64_runtime / is_64_device / is_x86_device 刻意不在这里拼：V5 用
+        // encodeQuery(profile)、自研回退用 PlaybackSigner 从 profile 自拼 query，只补 URL
+        // 会造成「签的集合 ≠ 发的集合」。三参数的写入点是 Is64Params.apply()（调用点在
+        // playbackPostV5Once / playbackPost 的 host_abi 行之后），见 fix/is64-params。
+        // 旧注释「纯 32 位设备带 is_64_device=false 线上 0 成功」已被 46 份云日志推翻：
+        // 带这三参数的 22 份里 5 份出流、46 次成功（VRD-AL10 23/23、V2302A 7/7）；
+        // 不带参数的 2.1.6.4(220) 六份日志 631 次请求 0 成功。
         String[][] add = {
                 {"rom_version", rom == null || rom.isEmpty() ? null : rom},
                 {"klink_egdi", klink.isEmpty() ? null : klink},
@@ -4288,6 +4301,11 @@ public final class NetClient {
         // [exp/abi-consistency] 与 V5 路径同一开关（变体 0 仍是原来的 arm64-v8a + 无 is_64_*）。
         profile.put("host_abi", AbiExp.hostAbi());
         AbiExp.applyIs64(profile);
+        // [fix/is64-params] 自研回退路径同样带三个 is_64_*（PlaybackSigner 从 profile 自拼 query，
+        // 所以这里写档案就够；开关 Is64Params.HG_IS64_PARAMS，默认开）。
+        // ★ 合并裁决：与上面的 [exp/abi-consistency] 不打架——Is64Params 用 putIfAbsent，
+        //   变体已写过的键不覆盖，所以「实验开关全关」时这里就是原 is_64_* 三参数。
+        Is64Params.apply(profile);
         // v1 通道原来整份用假档案（分辨率/dpi/型号/系统版本全是 25053RT47C 那套），
         // 与 v5 通道报的真机值互相打脸；这里用真机值盖章后再交给 signer
         // （签名与实发参数始终同源，签名链本身不动）。
