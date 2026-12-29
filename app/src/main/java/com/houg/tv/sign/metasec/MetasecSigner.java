@@ -100,6 +100,61 @@ public final class MetasecSigner {
     private static final String K_LAST_VC = "last_run_vc";
     private static volatile Boolean signDisabledCache = null;
 
+    // ------------------------------------------------------------ G4/G7/G8 加固开关（可回滚）
+    /**
+     * G4 开关：死亡计数只认「原生崩溃证据」。
+     *
+     * <p>现象（2.1.6.3(219) 起）：bind-fail / binder-dead / 纯超时三者同罪，累计 2 次
+     * 就 {@link #disableOnThisDevice} → 落盘 sign_disabled=true → 之后所有请求走 builtin
+     * 链（只有 5 对签名头）→ 网关静默返回 200 空体。而全新安装、覆盖安装、ROM 拦一次
+     * bindService 都会出现 bind-fail，那两次一次 native 都没碰。
+     *
+     * <p>决策：只有拿到原生崩溃证据才累加死亡数：① 子进程进 native 前 fsync 落盘的
+     * 标记文件残留（进程死在 native 段里）；② API 30+ 的 ApplicationExitInfo
+     * REASON_CRASH_NATIVE；③ 退出描述/回溯里出现 SIGSEGV、SIGABRT、signal 11、signal 6
+     * 这类致命信号关键字。其余（bind-fail / 纯超时 / 无证据的 binder-dead）只做
+     * 「本会话否决」，进程重启自动恢复。置 false 回到 2.1.6.3 行为（来者皆计数）。
+     */
+    public static final boolean SIGN_DEATH_NATIVE_ONLY = true;
+
+    /**
+     * G7 开关与限时：:signer 的 init 段整体限时，默认 2500ms。
+     *
+     * <p>现象：init 与 sign 在 {@code SignerService} 的同一个 HandlerThread 上串行，native
+     * init 卡住（不是崩）时没人回收，后续每条 MSG_SIGN 都排在队尾 → 全部 binder 超时 →
+     * 2 次后永久停用，日志里只有一串 SIGNER-DIED why=timeout，分不清崩了还是卡了。
+     *
+     * <p>决策：init 交给独立守护线程，调用线程最多等 {@link #SIGN_INIT_TIMEOUT_MS}；超时
+     * 按本会话否决处理（不记死亡、不停用），并置 initTimedOut 防止二次 init 把 native
+     * 再撞一遍。开关关掉（或毫秒数 &lt;= 0）恢复旧行为：init 卡多久就等多久。
+     */
+    public static final boolean SIGN_INIT_TIMEOUT_ENABLED = true;
+    public static final long SIGN_INIT_TIMEOUT_MS = 2500L;
+
+    /**
+     * G8 开关：主进程在进 native（binder 往返）前同步 commit 写 risky_pending。
+     *
+     * <p>现象：{@link #beginRisky} 在 ISO_MODE 下直接 return，而主进程 init 又被
+     * SIGN_IN_SUBPROCESS_ONLY 闸门挡住，全仓没有第二个调用方 → risky_pending 永不写入，
+     * {@link #recoverFromCrash} 只能处理 2.1.6.x 的历史残留，崩溃哨兵形同作废。
+     *
+     * <p>决策：由 {@code MetasecIso.call()} 在真正取流的 binder 往返前后成对写入/清除
+     * （带 vid / 时间戳 / 版本戳），主进程死在 native 段里，下次启动 recoverFromCrash 才有据
+     * 可依。置 false 回到「谁都不写」。
+     */
+    public static final boolean SIGN_RISKY_PENDING = true;
+
+    /** init 是否已在本进程超时过一次：超时后不再二次 init（那条原生线程可能还卡着）。 */
+    private static volatile boolean initTimedOut = false;
+    /** init 守护线程是否在跑：并发调用时只允许一个 init 进 native。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean initInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    /**
+     * 子进程进 native 前落盘的文件标记（不写 prefs：主/子进程同时读写同一个 SharedPreferences
+     * 不安全；单文件覆写在 Linux 上是原子的）。进程被 native 段带走后残留 = 死在 native 里的证据。
+     */
+    private static final String F_NATIVE_PENDING = "metasec_native_pending";
+
 
     private MetasecSigner() {
     }
@@ -169,25 +224,294 @@ public final class MetasecSigner {
 
     /** 进入会调 native 的高危段：先同步落盘待办标记，进程当场死也留得住。 */
     public static void beginRisky(String what) {
-        if (ISO_MODE) return;
+        beginRisky(what, "-");
+    }
+
+    /**
+     * G8：主进程进 native（binder 往返）前的待办标记。
+     *
+     * <p>为什么不再短路 {@link #ISO_MODE}：原来那套「子进程不写 prefs，主进程 init 会自己
+     * beginRisky」的假设，被 {@link #SIGN_IN_SUBPROCESS_ONLY} 打穿了 —— 主进程 init 被闸门
+     * 挡住，全仓也没有第二个调用方，于是 risky_pending 永远没人写，recoverFromCrash 只能
+     * 读到 2.1.6.x 的历史残留，崩溃哨兵实际上作废。
+     *
+     * <p>为什么必须 commit 不能 apply：主进程如果死在 native 段里，apply 的内存队列随进程
+     * 一起消失，标记等于没写；commit 同步落到磁盘再返回。代价是一次 fsync，只在真正取流的
+     * 往返前后各一次（aplist 轮询不做，避免每 800ms 一次 fsync）。
+     *
+     * <p>写失败不能影响正常流程：整段 try/catch 吞掉，最坏结果只是这一次崩溃没记账。
+     *
+     * @param vid 取流接口的 vid，纯诊断字段（现场只能拿到 applog，要在日志里看出是谁崩的）
+     */
+    public static void beginRisky(String what, String vid) {
+        if (!SIGN_RISKY_PENDING) return;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp == null) return;
-            sp.edit().putString(K_PENDING, what + "@" + System.currentTimeMillis()).commit();
+            // 带版本戳与 pid：升级后残留的待办若确认来自旧包，recoverFromCrash 直接丢弃；
+            // scenarios/pid 用于在日志里区分「主进程死」还是「子进程死」。
+            String tag = what + "@" + System.currentTimeMillis()
+                    + " vc=" + appVersionCode()
+                    + " pid=" + android.os.Process.myPid()
+                    + " vid=" + (vid == null || vid.isEmpty() ? "-" : vid);
+            sp.edit().putString(K_PENDING, tag).commit();
+            log("HgSignSentinel action=risky-begin " + tag);
         } catch (Throwable ignore) {
         }
     }
 
     /** 高危段正常走完：清标记。native 段崩掉时这一步不会执行，标记留到下次启动。 */
     public static void endRisky() {
-        if (ISO_MODE) return;
+        endRisky(true);
+    }
+
+    /**
+     * 高危段结束。
+     *
+     * @param completed true  = native 段完整返回，说明这条路径本身是通的（上次死亡属偶发），
+     *                  崩溃计数一并清零；
+     *                  false = 主进程活着但 native 段没走通（子进程死/超时），只清待办标记，
+     *                  不动崩溃计数 —— 否则每失败一次就把一次真实的原生死亡洗掉，
+     *                  哨兵永远数不到 {@link #CRASH_LIMIT}。
+     */
+    public static void endRisky(boolean completed) {
+        if (!SIGN_RISKY_PENDING) return;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp == null) return;
-            // 走完说明这条路径本身是能用的（上次死亡属偶发），崩溃计数一并清零。
-            sp.edit().remove(K_PENDING).remove(K_CRASH_COUNT).commit();
+            android.content.SharedPreferences.Editor e = sp.edit().remove(K_PENDING);
+            if (completed) e.remove(K_CRASH_COUNT);
+            e.commit();
         } catch (Throwable ignore) {
         }
+    }
+
+    // ------------------------------------------------------------ G4：原生死亡证据
+    // 判据只有一个：「这个进程是死在 native 里的」。bind 失败、binder 断连、纯超时都不算 ——
+    // 那些一次 native 都没碰，却能把整台机器永久打死（2.1.6.3 起 200 空体的主因）。
+
+    /** 子进程进 native 前写的标记文件；主进程只读、子进程只写。 */
+    private static java.io.File markerFile() {
+        try {
+            Context c = appContextRef;
+            if (c == null) {
+                try {
+                    c = com.houg.tv.App.INSTANCE.getInstance();
+                } catch (Throwable ignore) {
+                }
+            }
+            if (c == null) return null;
+            return new java.io.File(c.getFilesDir(), F_NATIVE_PENDING);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 子进程进 native 之前落一条「我现在在原生里」。
+     *
+     * <p>为什么用文件不用 prefs：主/子进程同时读写同一个 SharedPreferences 会互相覆盖
+     * （MODE_MULTI_PROCESS 早废了）；单文件覆写是一次 write，进程被 native 段带走最多留下
+     * 上一次的内容，不会读到半个旧值。
+     *
+     * <p>为什么 write 完就返回、不 fsync：native 段可能几毫秒后就 SIGSEGV，多一次 fsync
+     * 就多几毫秒的暴露窗口；进程死后 page cache 仍会被内核写回，证据不会丢。
+     */
+    private static void markNativePending(String what) {
+        if (!SIGN_DEATH_NATIVE_ONLY) return;
+        try {
+            java.io.File f = markerFile();
+            if (f == null) return;
+            java.io.FileOutputStream out = new java.io.FileOutputStream(f, false);
+            try {
+                String s = what + "@" + System.currentTimeMillis()
+                        + " vc=" + appVersionCode() + " pid=" + android.os.Process.myPid();
+                out.write(s.getBytes("UTF-8"));
+                out.flush();
+            } finally {
+                out.close();
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** native 段正常返回：删标记。崩在这里就删不掉，残留下次启动就是死亡证据。 */
+    private static void clearNativePending() {
+        try {
+            java.io.File f = markerFile();
+            if (f != null && f.exists()) f.delete();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 读走并删掉标记（只能消费一次，避免同一条证据被记两笔）。 */
+    private static String consumeNativePending() {
+        try {
+            java.io.File f = markerFile();
+            if (f == null || !f.exists()) return null;
+            String s = null;
+            try {
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                try {
+                    long len = f.length();
+                    byte[] buf = new byte[(int) Math.min(1024L, len + 1L)];
+                    int n = in.read(buf);
+                    if (n > 0) s = new String(buf, 0, n, "UTF-8");
+                } finally {
+                    in.close();
+                }
+            } finally {
+                // 读没读到都删：坏文件留着只会每次启动都误报。
+                f.delete();
+            }
+            return s;
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
+    /**
+     * G4：收集「原生崩溃证据」。返回 null = 没有证据，调用方只能做本会话否决。
+     *
+     * <p>三级证据源，按可信度降序：
+     * <ol>
+     * <li>API 30+ 的 ApplicationExitInfo（能区分「崩」和「被杀」，最权威）；</li>
+     * <li>标记文件残留（进程死在 native 段里，那段代码中途没有机会删标记）；</li>
+     * <li>退出描述/回溯里的致命信号关键字（SIGSEGV / SIGABRT / signal 11 / signal 6…）。</li>
+     * </ol>
+     *
+     * @param sinceMs 本次 binder 往返开始的时间戳，只看这之后（+2s 容差）的退出记录，
+     *                不拿历史上别的崩溃当这次死亡的证据。
+     */
+    public static String nativeCrashEvidence(long sinceMs) {
+        try {
+            Verdict v = exitVerdict(sinceMs);
+            if (v.kind == Verdict.CRASH) {
+                clearNativePending();
+                return v.detail;
+            }
+            if (v.kind == Verdict.OTHER) {
+                // 系统已明确给出「本次不是原生崩」（LMK、cached exit、SIGKILL 等）：
+                // 标记残留只是「死在原生段里」的必要条件，不是充分条件，以系统结论为准。
+                clearNativePending();
+                return null;
+            }
+            String mk = consumeNativePending();
+            return mk == null ? null : "native-marker(" + mk + ")";
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 退出记录判定结果：查不到 / 原生崩 / 有记录但不是原生崩。 */
+    private static final class Verdict {
+        static final int NONE = 0;
+        static final int CRASH = 1;
+        static final int OTHER = 2;
+        final int kind;
+        final String detail;
+
+        Verdict(int kind, String detail) {
+            this.kind = kind;
+            this.detail = detail;
+        }
+    }
+
+    private static Verdict exitVerdict(long sinceMs) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 30) return new Verdict(Verdict.NONE, null);
+            Context c = appContextRef;
+            if (c == null) {
+                try {
+                    c = com.houg.tv.App.INSTANCE.getInstance();
+                } catch (Throwable ignore) {
+                }
+            }
+            if (c == null) return new Verdict(Verdict.NONE, null);
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    c.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return new Verdict(Verdict.NONE, null);
+            java.util.List<android.app.ApplicationExitInfo> list =
+                    am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 16);
+            if (list == null || list.isEmpty()) return new Verdict(Verdict.NONE, null);
+            Verdict other = new Verdict(Verdict.NONE, null);
+            for (int i = 0; i < list.size(); i++) {
+                android.app.ApplicationExitInfo ei = list.get(i);
+                if (ei == null) continue;
+                String pn = null;
+                try {
+                    pn = ei.getProcessName();
+                } catch (Throwable ignore) {
+                }
+                if (pn == null || !pn.endsWith(":signer")) continue;
+                long ts = 0L;
+                try {
+                    ts = ei.getTimestamp();
+                } catch (Throwable ignore) {
+                }
+                if (sinceMs > 0L && ts > 0L && ts + 2000L < sinceMs) continue;
+                int reason = -1;
+                try {
+                    reason = ei.getReason();
+                } catch (Throwable ignore) {
+                }
+                String desc = null;
+                try {
+                    desc = ei.getDescription();
+                } catch (Throwable ignore) {
+                }
+                String trace = readExitTrace(ei);
+                if (reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    return new Verdict(Verdict.CRASH,
+                            "exit=CRASH_NATIVE desc=" + shortStr(desc)
+                                    + " trace=" + shortStr(trace));
+                }
+                String blob = (desc == null ? "" : desc) + " " + (trace == null ? "" : trace);
+                if (looksLikeFatalSig(blob)) {
+                    return new Verdict(Verdict.CRASH,
+                            "exit=reason" + reason + " sig=" + shortStr(blob));
+                }
+                // 窗口内确有 :signer 的退出记录，但不是原生崩 → 结论明确，不再退回文件标记。
+                other = new Verdict(Verdict.OTHER, "exit=reason" + reason + " desc=" + shortStr(desc));
+            }
+            return other;
+        } catch (Throwable t) {
+            return new Verdict(Verdict.NONE, null);
+        }
+    }
+
+    /** 取退出记录的 trace（native 崩时带 signal 11 与回溯），只读前 8KB。 */
+    private static String readExitTrace(android.app.ApplicationExitInfo ei) {
+        try {
+            java.io.InputStream in = ei.getTraceInputStream();
+            if (in == null) return null;
+            try {
+                byte[] buf = new byte[8192];
+                int n = in.read(buf);
+                return n > 0 ? new String(buf, 0, n, "UTF-8") : null;
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 致命信号关键字：SIGSEGV/SIGABRT 以及 Android 回溯里的 "signal 11 (SIGSEGV)" 写法。 */
+    private static boolean looksLikeFatalSig(String s) {
+        if (s == null || s.length() == 0) return false;
+        String l = s.toLowerCase(java.util.Locale.US);
+        return l.contains("sigsegv") || l.contains("sigabrt") || l.contains("sigill")
+                || l.contains("sigbus") || l.contains("sigfpe") || l.contains("sigtrap")
+                || l.contains("signal 11") || l.contains("signal 6") || l.contains("signal 4")
+                || l.contains("signal 7") || l.contains("signal 8") || l.contains("signal 5")
+                || l.contains("fatal signal") || l.contains("native crash");
+    }
+
+    private static String shortStr(String s) {
+        if (s == null || s.length() == 0) return "-";
+        String t = s.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ');
+        return t.length() <= 160 ? t : t.substring(0, 160) + "...";
     }
 
     /**
@@ -363,8 +687,19 @@ public final class MetasecSigner {
             if (sp == null) return;
             String pending = sp.getString(K_PENDING, null);
             if (pending == null) return;
+            // G8：标记里带版本戳。升级后首次启动若读到旧包留下的标记（vc 不一致），那是
+            // 上一个包的死因，不拿它判新包的死刑 —— 直接丢弃（否则每次升级都可能一启动即停用）。
+            int pendingVc = stampVc(pending);
+            int nowVc = appVersionCode();
+            if (pendingVc > 0 && nowVc > 0 && pendingVc != nowVc) {
+                sp.edit().remove(K_PENDING).commit();
+                hlog("recoverFromCrash drop=stale-vc pendingVc=" + pendingVc + " nowVc=" + nowVc);
+                return;
+            }
             int n = sp.getInt(K_CRASH_COUNT, 0) + 1;
             sp.edit().remove(K_PENDING).putInt(K_CRASH_COUNT, n).commit();
+            log("HgSignSentinel action=crash-recover count=" + n + "/" + CRASH_LIMIT
+                    + " pending=" + pending);
             hlog("recoverFromCrash count=" + n + "/" + CRASH_LIMIT + " pending=" + pending);
             if (n >= CRASH_LIMIT) {
                 disableOnThisDevice("主进程 native 签名段连续 " + n + " 次消失（" + pending + "）");
@@ -373,6 +708,50 @@ public final class MetasecSigner {
                 hardUnsupported = true;
                 vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending);
             }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 从 "what@ts vc=123 pid=… vid=…" 里抠 versionCode；没有就返回 -1。 */
+    private static int stampVc(String tag) {
+        if (tag == null) return -1;
+        int i = tag.indexOf(" vc=");
+        if (i < 0) return -1;
+        int s = i + 4;
+        int e = s;
+        while (e < tag.length() && Character.isDigit(tag.charAt(e))) e++;
+        if (e <= s) return -1;
+        try {
+            return Integer.parseInt(tag.substring(s, e));
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * 启动时把哨兵状态压成一行打进 applog。
+     *
+     * <p>为什么必须有这一行：现场只拿得到用户上传的 applog（logcat 拿不到），排查
+     * 「这台机器为什么不用 metasec」时要在一条里看到全部开关状态：是落盘停用
+     * （disabled=1 且 disabledVc 有值）、还是本会话否决（veto=1，重启自动恢复）、
+     * 还是原生崩溃计数已到阈值（crash=2/2）。之前这些信息散在十几行里、且大部分
+     * 前缀不在 critical() 白名单，等于没有。
+     */
+    public static void logStartupState() {
+        try {
+            boolean disabled = signDisabled();
+            android.content.SharedPreferences sp = guardPref();
+            int crashCount = sp == null ? 0 : sp.getInt(K_CRASH_COUNT, 0);
+            int disabledVc = sp == null ? 0 : sp.getInt(K_DISABLED_VC, 0);
+            log("HgSignSentinel state disabled=" + (disabled ? 1 : 0)
+                    + " disabledVc=" + disabledVc
+                    + " nowVc=" + appVersionCode()
+                    + " crash=" + crashCount + "/" + CRASH_LIMIT
+                    + " veto=" + (sessionVeto ? 1 : 0)
+                    + " initTimeout=" + (initTimedOut ? 1 : 0)
+                    + " deathMode=" + (SIGN_DEATH_NATIVE_ONLY ? "native-only" : "legacy")
+                    + " initMs=" + (SIGN_INIT_TIMEOUT_ENABLED ? SIGN_INIT_TIMEOUT_MS : -1L)
+                    + " risky=" + (SIGN_RISKY_PENDING ? 1 : 0));
         } catch (Throwable ignore) {
         }
     }
@@ -598,6 +977,12 @@ public final class MetasecSigner {
             log("HgSignSentinel action=skip-init reason=session-veto");
             return false;
         }
+        // G7：本进程的 init 已经超时过一次。那条原生线程可能还卡在 native 里（没崩、没返回），
+        // 再排一条 init 只会把同一个 native 重入一遍，风险与收益都不划算。
+        if (initTimedOut) {
+            log("HgSignVeto reason=init-timeout-repeat pid=" + android.os.Process.myPid());
+            return false;
+        }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
         // 若一直不重绑，native 头里嵌的 did 与 URL 里的 did 不一致，取流永远空体。
         final String wantDid = currentDid();
@@ -610,15 +995,80 @@ public final class MetasecSigner {
                 // ★ 不能整链重初始化：MSManagerUtils.init 在同进程二次调用返回 false
                 //（13:56 实测：rebind 后 msinit=false，bench 直接判失败）。官方换身份的做法
                 // 就是 post-init setter，这里走同一条路，native 侧 boundDid 随之更新。
-                applyIdentityToManager();
+                markNativePending("identity-rebind");
+                try {
+                    applyIdentityToManager();
+                } finally {
+                    clearNativePending();
+                }
             }
             return true;
         }
+        if (!SIGN_INIT_TIMEOUT_ENABLED || SIGN_INIT_TIMEOUT_MS <= 0L) {
+            // 开关关掉：回到旧行为 —— init 在调用线程里同步跑完，卡多久就等多久。
+            return initSlow(ctx, wantDid, wantIid);
+        }
+        // G7：init 里的 loadLibrary / k3.a(16777219) / MSManagerUtils.init 全是原生调用，
+        // 卡死（不是崩）时 Java 侧没有任何钩子能回收，SignerService 的 HandlerThread 就此
+        // 吊住：后续每条 MSG_SIGN 排在队尾，主进程按 2.5s 判 binder 超时，累计 2 次就把整台
+        // 机器永久停用（线上 200 空体的上游）。所以把 init 放到独立守护线程里跑，调用线程
+        // 最多等 SIGN_INIT_TIMEOUT_MS，超时就当本会话否决：不记死亡、不停用，binder 线程
+        // 照常回包，下次冷启动自动再试。
+        if (!initInFlight.compareAndSet(false, true)) {
+            log("HgSignVeto reason=init-inflight pid=" + android.os.Process.myPid());
+            return initialized;
+        }
+        final Context ictx = ctx;
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    initSlow(ictx, wantDid, wantIid);
+                } catch (Throwable ignore) {
+                } finally {
+                    initInFlight.set(false);
+                }
+            }
+        }, "hg-ms-init");
+        // 守护线程：init 若永久卡在 native，进程退出时也不会被它拖住。
+        worker.setDaemon(true);
+        long wt0 = System.currentTimeMillis();
+        try {
+            worker.start();
+            worker.join(SIGN_INIT_TIMEOUT_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable ignore) {
+        }
+        long cost = System.currentTimeMillis() - wt0;
+        if (worker.isAlive()) {
+            // 超时不等于崩溃：native 可能只是慢。落 sessionVeto（重启恢复），不进死亡计数。
+            initTimedOut = true;
+            vetoThisSession("init-timeout");
+            log("HgSignVeto reason=init-timeout cost=" + cost + "ms limit=" + SIGN_INIT_TIMEOUT_MS
+                    + "ms pid=" + android.os.Process.myPid());
+            return false;
+        }
+        hlog("init wait cost=" + cost + "ms ok=" + initialized);
+        return initialized;
+    }
+
+    /**
+     * init 的实际执行体：dex → k3 → loadLibrary → k3.a(16777219) → MSManagerUtils.init → handle。
+     *
+     * <p>为什么这里不加 synchronized：G7 的限时路径要在守护线程里跑它；若它自己再抢类锁，
+     * 持锁等结果的调用线程与工作线程会互相等死。互斥由 initInFlight（同一时刻只允许一个
+     * init 进 native）与 initTimedOut（超时后不再 init）保证。
+     */
+    private static boolean initSlow(Context ctx, String wantDid, String wantIid) {
         boundDid = wantDid;
         boundIid = wantIid;
         long t0 = System.currentTimeMillis();
         if (initAnchorMs == 0L) initAnchorMs = t0;
         StringBuilder stages = new StringBuilder();
+        // G4：进 native 前落盘「我在原生里」。init 里 loadLibrary、k3.a(16777219)、
+        // MSManagerUtils.init 都是原生调用，真崩在这里，标记会残留下次启动，作为死亡证据。
+        markNativePending("init");
         try {
             loadBuildConfigVersion();
             Context realApp = ctx.getApplicationContext();
@@ -780,6 +1230,9 @@ public final class MetasecSigner {
             log("init FAIL " + Log.getStackTraceString(t));
             hlog("init false reason=throw " + t.getClass().getName() + ":" + t.getMessage());
             return false;
+        } finally {
+            // 正常返回或抛异常都要清标记；只有进程被 native 带走才清不掉，那就是死亡证据。
+            clearNativePending();
         }
     }
 
@@ -839,6 +1292,9 @@ public final class MetasecSigner {
                     + " ts=" + System.currentTimeMillis()
                     + " bits=" + abiBits()
                     + " stage=50331649");
+            // G4：进 native 前落盘「我现在在原生里」；正常返回 finally 里删掉。
+            // 进程被这段 native 带走时删不掉，残留文件就是父进程判定「原生死亡」的证据。
+            markNativePending("sign:" + seq + ":50331649");
             Object r = a.invoke(null, 50331649, 0, hh, url, arrStrict);
             mA = pairsToMap(r, "official_50331649", System.currentTimeMillis());
             hlog("sign branch=50331649 security=" + isSecurity(mA)
@@ -850,6 +1306,8 @@ public final class MetasecSigner {
             }
         } catch (Throwable t) {
             log("sign[50331649] FAIL " + Log.getStackTraceString(t));
+        } finally {
+            clearNativePending();
         }
 
         // Official branch (b): k3.a(100663297, 0, h5Handle, null, [...arrStrict, "URL", url])
@@ -869,6 +1327,7 @@ public final class MetasecSigner {
                     + " ts=" + System.currentTimeMillis()
                     + " bits=" + abiBits()
                     + " stage=100663297");
+            markNativePending("sign:" + seq + ":100663297");
             Object r = a.invoke(null, 100663297, 0, hh, null, arrWithUrl);
             Map<String, String> mB = pairsToMap(r, "official_100663297", System.currentTimeMillis());
             hlog("sign branch=100663297 security=" + isSecurity(mB)
@@ -880,6 +1339,8 @@ public final class MetasecSigner {
             }
         } catch (Throwable t) {
             log("sign[100663297] FAIL " + Log.getStackTraceString(t));
+        } finally {
+            clearNativePending();
         }
 
         // Never fall back to frameSign(33554442), monitor http_sign_gen_all(131074) or featureHash(0x2000006).

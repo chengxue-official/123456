@@ -24,9 +24,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * 用户看到「点播放就闪退」。这里的做法是把崩溃面挪出主进程：
  * <ul>
  *   <li>调用走 binder，子进程崩了主进程只收到 onServiceDisconnected，回 null 后走自研链；</li>
- *   <li>第 1 次死亡只做会话级规避（MetasecSigner.vetoThisSession，不落盘），
- *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；</li>
- *   <li>超时同样按死亡处理（子进程卡在 native 里和崩了没区别，不能拖住首播预算）。</li>
+ *   <li>只有拿到原生崩溃证据（G4：标记残留 / ApplicationExitInfo / SIGSEGV 等）才累加死亡数，
+ *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；
+ *       bind-fail / 纯超时 / 无证据的断连一律只做本会话否决（重启自动恢复）；</li>
+ *   <li>主进程进 native 前先同步落盘 risky_pending（G8），主进程真崩了下次启动才有据可依；</li>
+ *   <li>超时同样按「本会话否决」处理（子进程卡在 native 里和崩了没区别，不能拖住首播预算），
+ *       但不记死亡、不落盘停用。</li>
  * </ul>
  */
 public final class MetasecIso {
@@ -34,7 +37,10 @@ public final class MetasecIso {
     private static final String TAG = "MetasecPort";
     private static final String PREF = "hg_metasec_guard";
     private static final String K_DEATHS = "signer_deaths";
-    /** 连续死亡上限：两次足够区分「偶发」与「必崩」，再拉第三次纯属浪费。 */
+    /**
+     * 连续原生死亡上限：两次足够区分「偶发」与「必崩」，再拉第三次纯属浪费。
+     * 注意这里是「原生死亡」——没有原生证据的失败不计数（见 noteDeath 的 G4 注释）。
+     */
     private static final int MAX_DEATHS = 2;
     private static final long BIND_TIMEOUT_MS = 2000L;
 
@@ -217,6 +223,13 @@ public final class MetasecIso {
         long deadline = System.currentTimeMillis() + maxMs;
         while (System.currentTimeMillis() < deadline) {
             if (lastApListReady) return true;
+            // 本会话已否决（bind 失败 / 超时 / 原生死亡）：不再拉起子进程白烧 binder，
+            // 直接按当前状态返回；调用方看到 false 会走自研链（G4 的否决语义）。
+            if (nativeVeto || escalatedToBuiltin || MetasecSigner.sessionVetoed()) {
+                hgThrottled("aplist-veto", "HG_ISO aplist poll stop veto=" + nativeVeto
+                        + " escalate=" + escalatedToBuiltin);
+                return lastApListReady;
+            }
             Bundle d = call(ctx, null, null, null, 800L, "aplist-poll");
             if (d != null && d.getBoolean(SignerService.K_APLIST)) return true;
             try {
@@ -287,94 +300,165 @@ public final class MetasecIso {
             }
         };
 
-        boolean bound = false;
+        // G8：主进程进 native（binder 往返）前同步落盘 risky_pending。写成 commit 是硬要求：
+        // 主进程如果被 native 段带走，apply 的内存队列随进程一起没了，下次启动就没有依据。
+        // aplist 轮询（150ms 一次）不写：那是白烧 fsync，而且轮询本身不取流，死了也不该记账。
+        final boolean risky = MetasecSigner.SIGN_RISKY_PENDING && !"aplist-poll".equals(stage);
+        if (risky) MetasecSigner.beginRisky("iso:" + stage, paramOf(url, "vid"));
+        boolean completed = false;
         try {
-            bound = ctx.bindService(new Intent(ctx, SignerService.class), conn,
-                    Context.BIND_AUTO_CREATE);
-        } catch (Throwable t) {
-            Log.w(TAG, "SIGNER bind 失败 " + t);
-        }
-        if (!bound) {
-            hg("HG_ISO bind FAIL stage=" + stage);
-            noteDeath(ctx, stage, "bind-fail");
-            return null;
-        }
-        hgThrottled("bindok-" + stage, "HG_ISO bind ok stage=" + stage
-                + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
-
-        Bundle data = null;
-        try {
-            // url != null = 真的在取流路径上等签名：硬上限 2.5s（见 SIGN_SUBPROCESS_TIMEOUT_MS），
-            // 超了就按「子进程卡死在 native 里」处理。init-only/预热/轮询仍可用长超时——
-            // 冷启动 init 本来就要十几秒，卡在这里反而会把预热打断。
-            long wait = url == null ? Math.max(BIND_TIMEOUT_MS, timeoutMs)
-                    : Math.max(1200L, timeoutMs);
-            long deadline = System.currentTimeMillis() + wait;
-            synchronized (reply) {
-                while (reply.get() == null && !dead.get()
-                        && System.currentTimeMillis() < deadline) {
-                    reply.wait(Math.max(1L, deadline - System.currentTimeMillis()));
-                }
-                data = reply.get();
-            }
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-        } finally {
+            boolean bound = false;
             try {
-                ctx.unbindService(conn);
-            } catch (Throwable ignore) {
+                bound = ctx.bindService(new Intent(ctx, SignerService.class), conn,
+                        Context.BIND_AUTO_CREATE);
+            } catch (Throwable t) {
+                Log.w(TAG, "SIGNER bind 失败 " + t);
             }
+            if (!bound) {
+                hg("HG_ISO bind FAIL stage=" + stage);
+                noteDeath(ctx, stage, "bind-fail", callT0);
+                return null;
+            }
+            hgThrottled("bindok-" + stage, "HG_ISO bind ok stage=" + stage
+                    + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
+
+            Bundle data = null;
+            try {
+                // url != null = 真的在取流路径上等签名：硬上限 2.5s（见 SIGN_SUBPROCESS_TIMEOUT_MS），
+                // 超了就按「子进程卡死在 native 里」处理。init-only/预热/轮询仍可用长超时——
+                // 冷启动 init 本来就要十几秒，卡在这里反而会把预热打断。
+                long wait = url == null ? Math.max(BIND_TIMEOUT_MS, timeoutMs)
+                        : Math.max(1200L, timeoutMs);
+                long deadline = System.currentTimeMillis() + wait;
+                synchronized (reply) {
+                    while (reply.get() == null && !dead.get()
+                            && System.currentTimeMillis() < deadline) {
+                        reply.wait(Math.max(1L, deadline - System.currentTimeMillis()));
+                    }
+                    data = reply.get();
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                try {
+                    ctx.unbindService(conn);
+                } catch (Throwable ignore) {
+                }
+            }
+            if (data == null) {
+                noteDeath(ctx, stage, dead.get() ? "binder-dead" : "timeout", callT0);
+            } else {
+                hgThrottled("reply-" + stage, "HG_ISO reply stage=" + stage
+                        + " cost=" + (System.currentTimeMillis() - callT0) + "ms");
+                completed = true;
+            }
+            return data;
+        } finally {
+            // 主进程活着走完了这一趟就清待办标记；只有主进程本身死在这里才清不掉。
+            if (risky) MetasecSigner.endRisky(completed);
         }
-        if (data == null) {
-            noteDeath(ctx, stage, dead.get() ? "binder-dead" : "timeout");
-        } else {
-            hgThrottled("reply-" + stage, "HG_ISO reply stage=" + stage
-                    + " cost=" + (System.currentTimeMillis() - callT0) + "ms");
-        }
-        return data;
     }
 
-    private static void noteDeath(Context ctx, String stage, String why) {
-        int n = deaths(ctx) + 1;
+    /** 从 URL query 里取 vid，纯诊断字段（现场只有 applog，要在日志里认出是哪条取流崩的）。 */
+    private static String paramOf(String url, String key) {
+        if (url == null || key == null) return "-";
+        String p = key + "=";
+        int i = url.indexOf(p);
+        if (i < 0) return "-";
+        int s = i + p.length();
+        int e = s;
+        while (e < url.length()) {
+            char c = url.charAt(e);
+            if (c == '&' || c == '#') break;
+            e++;
+        }
+        return e > s ? url.substring(s, e) : "-";
+    }
+
+    /**
+     * 记录一次「子进程没回来」。
+     *
+     * <p><b>G4（死亡计数只认原生崩溃证据）</b>：2.1.6.3 起 bind-fail / binder-dead / 纯超时
+     * 三者同罪，累计 2 次就 {@link MetasecSigner#disableOnThisDevice} → 落盘
+     * sign_disabled=true → 之后所有请求走 builtin 链（只有 5 对签名头）→ 网关静默返回
+     * 200 空体。而全新安装、覆盖安装、部分 ROM 拦 bindService 都会出现 bind-fail，
+     * 那两次一次 native 都没碰 —— 这是误伤主因之一。
+     *
+     * <p>现在只有拿到原生崩溃证据才算真死亡：① 子进程进 native 前落盘的标记残留；
+     * ② API 30+ 的 ApplicationExitInfo REASON_CRASH_NATIVE；③ SIGSEGV/SIGABRT/signal 11
+     * 等致命信号关键字。其余（bind-fail / 纯超时 / 无证据的 binder-dead）一律只做
+     * 本会话否决：{@link MetasecSigner#vetoThisSession} + 本类 nativeVeto，进程重启自动恢复。
+     *
+     * <p>开关 {@link MetasecSigner#SIGN_DEATH_NATIVE_ONLY}=false 时完全回到旧行为
+     * （来者皆计数，bind-fail 连会话熔断都不做）。
+     *
+     * @param callStartMs 本次 binder 往返开始的时间戳，用于把「这次的退出记录」和
+     *                    历史上的崩溃区分开
+     */
+    private static void noteDeath(Context ctx, String stage, String why, long callStartMs) {
+        // 取证必须放在最前：nativeCrashEvidence 会消费掉标记文件，只能取一次。
+        // 只在 binder-dead（进程确实没了）时取证：timeout 时子进程可能还在 native 里跑，
+        // 标记在场是正常的，不能当死亡证据。
+        String evidence = null;
+        if (MetasecSigner.SIGN_DEATH_NATIVE_ONLY && "binder-dead".equals(why)) {
+            evidence = MetasecSigner.nativeCrashEvidence(callStartMs);
+        }
+        boolean nativeDeath = !MetasecSigner.SIGN_DEATH_NATIVE_ONLY || evidence != null;
         lastReady = false;
-        // 一次「子进程真的死了/卡死」就够：本轮后续取流不再拉子进程（=「不足也不许崩」的熔断）。
-        // bind-fail 不算：全新安装/刚被覆盖时 bindService 会短暂失败，那次没碰到 native，
-        // 用计数（2 次落盘停用）兜住反复失败，别把一次瞬时故障升级成整场会话降级。
+
+        // 会话级熔断：本轮后续取流不再拉子进程（=「不足也不许崩」）。
+        // 原生证据模式下连 bind-fail 也熔断：它同样是「这次别再用原生」的信号，而否决只作用
+        // 于本进程、重启即恢复；退一步说，不熔断就会拿 2 次落盘机会去赌瞬时故障。
         boolean subprocessTouched = "binder-dead".equals(why) || "timeout".equals(why);
-        if (subprocessTouched) {
+        boolean veto = MetasecSigner.SIGN_DEATH_NATIVE_ONLY || subprocessTouched;
+        if (veto) {
             nativeVeto = true;
             vetoCount++;
         }
-        try {
-            ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-                    .putInt(K_DEATHS, n).commit();
-        } catch (Throwable ignore) {
+
+        int n = deaths(ctx);
+        if (nativeDeath) {
+            n = n + 1;
+            try {
+                ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                        .putInt(K_DEATHS, n).commit();
+            } catch (Throwable ignore) {
+            }
         }
-        Log.i(TAG, "SIGNER-DIED stage=" + stage + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
+        String ev = evidence == null ? "-" : evidence;
+        Log.i(TAG, "SIGNER-DIED stage=" + stage + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS
+                + " nativeDeath=" + nativeDeath + " evidence=" + ev);
         com.houg.tv.util.AppLog.INSTANCE.d(TAG, "SIGNER-DIED stage=" + stage
-                + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS);
+                + " why=" + why + " deaths=" + n + "/" + MAX_DEATHS
+                + " nativeDeath=" + nativeDeath + " evidence=" + ev);
         com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSignVeto stage=" + stage
-                + " why=" + why + " veto=" + nativeVeto + " count=" + vetoCount
-                + " -> 本轮后续取流直接走自研链，不再重试原生");
-        if (MetasecSigner.SIGN_DEATH_ESCALATE && n >= MetasecSigner.SIGN_DEATH_LIMIT) {
+                + " why=" + why + " evidence=" + ev + " veto=" + nativeVeto
+                + " count=" + vetoCount + " -> 本轮后续取流直接走自研链，不再重试原生");
+        if (nativeDeath && MetasecSigner.SIGN_DEATH_ESCALATE && n >= MetasecSigner.SIGN_DEATH_LIMIT) {
             escalatedToBuiltin = true;
             com.houg.tv.util.AppLog.INSTANCE.d(TAG, "HgSignDeath escalate=builtin deaths=" + n
-                    + "/" + MetasecSigner.SIGN_DEATH_LIMIT + " stage=" + stage);
+                    + "/" + MetasecSigner.SIGN_DEATH_LIMIT + " stage=" + stage + " evidence=" + ev);
         }
-        hg("HG_ISO " + why + " stage=" + stage + " deaths=" + n + "/" + MAX_DEATHS);
-        if (n >= MAX_DEATHS) {
-            hg("HG_ISO disableOnThisDevice stage=" + stage + " deaths=" + n + " reason=子进程连续死亡");
+        hg("HG_ISO " + why + " stage=" + stage + " deaths=" + n + "/" + MAX_DEATHS
+                + " nativeDeath=" + nativeDeath + " evidence=" + ev);
+        if (nativeDeath && n >= MAX_DEATHS) {
+            hg("HG_ISO disableOnThisDevice stage=" + stage + " deaths=" + n
+                    + " reason=子进程连续原生死亡 evidence=" + ev);
             MetasecSigner.disableOnThisDevice(
-                    "signer 连续 " + n + " 次死亡（最后 stage=" + stage + "）");
+                    "signer 连续 " + n + " 次原生死亡（最后 stage=" + stage + " evidence=" + ev + "）");
             // 停用已落盘（带版本戳），死亡台账清零：升级自愈清掉哨兵后，这台设备能重新
             // 拿到完整的 MAX_DEATHS 次机会，而不是一启动就按旧账再判死一次。
             resetDeaths(ctx);
-        } else if ("binder-dead".equals(why)) {
+        } else if (nativeDeath && "binder-dead".equals(why)) {
             // 第 1 次「真死亡」只做会话级规避：本进程内不再拉起子进程，死亡数留到下次启动累计。
             // 只对 binder-dead 生效——纯超时可能是子进程在慢机上冷启动，重试往往就好了，
             // 若也一票否决会把整段播放期都压到 builtin 链（Medusa 652B → 200 空体）。
             MetasecSigner.vetoThisSession(
-                    "signer death#" + n + "/" + MAX_DEATHS + " stage=" + stage + " why=" + why);
+                    "signer death#" + n + "/" + MAX_DEATHS + " stage=" + stage
+                            + " why=" + why + " evidence=" + ev);
+        } else if (!nativeDeath) {
+            // 没有原生证据：明确写一行「不记账、不停用」，现场一眼能看出这是误伤被挡住了。
+            MetasecSigner.vetoThisSession("signer no-native-evidence#" + stage + " why=" + why);
         }
     }
 
