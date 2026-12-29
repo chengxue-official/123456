@@ -5,6 +5,7 @@ import android.media.MediaCodecList;
 import android.os.Build;
 import android.util.Base64;
 
+import com.houg.tv.sign.DeviceProfile;
 import com.houg.tv.sign.DeviceRegister;
 import com.houg.tv.sign.HgCrypto;
 import com.houg.tv.sign.HostPool;
@@ -2598,7 +2599,8 @@ public final class NetClient {
      */
     private JSONObject playbackPostV5(String url, byte[] gzipPayload, int flavor, long deadline)
             throws Exception {
-        // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
+        // query 档案在所有接口间同源（DeviceProfile：本机真实 Build + BuildConfig.METASEC_VC
+        // + channel 69310258a），修复前内容接口另用 74732/25053RT47C/update_64，同进程两套画像。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
         // （老机型 odex 出错）才回退自研 PlaybackSignerV5。
@@ -2619,26 +2621,37 @@ public final class NetClient {
         // 型号/品牌可能是中文（如投影仪「小明xmM3101智能投影仪」）→ 必须先净化成 ASCII，
         // 否则 User-Agent 里出现非 ASCII 字符，OkHttp 在请求发出前就抛异常，
         // 上层回退旧路径 → 恒 200 空 body → 播放失败（线上 2.2.9 事故）。
-        profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
-        profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
-        profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
-        profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 统一画像：机型/品牌/系统/API/分辨率/dpi/ROM 与内容接口、注册接口用同一份
+            // DeviceProfile（单一来源：本机真实 Build），不再各接口自己拼一套。
+            DeviceProfile.get().putMap(profile);
+            DeviceProfile.get().logOnce("video_model");
+        } else {
+            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
+            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
+            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
+            profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
+            String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
+            profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
+                    ? display : display + " release-keys");
+            try {
+                android.util.DisplayMetrics dm = android.content.res.Resources.getSystem().getDisplayMetrics();
+                int w = dm.widthPixels, h = dm.heightPixels;
+                profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
+                profile.put("dpi", String.valueOf(dm.densityDpi));
+            } catch (Throwable ignore) {
+            }
+        }
         // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a。
         // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
         // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
+        // 本次「统一画像」不动它（已证明与失败无关）。
         profile.put("host_abi", "arm64-v8a");
-        String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
-        profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
-                ? display : display + " release-keys");
-        try {
-            android.util.DisplayMetrics dm = android.content.res.Resources.getSystem().getDisplayMetrics();
-            int w = dm.widthPixels, h = dm.heightPixels;
-            profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
-            profile.put("dpi", String.valueOf(dm.densityDpi));
-        } catch (Throwable ignore) {
-        }
         if (flavor == 1) {
-            // 自愈档案：与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
+            // 自愈档案（换整套设备画像再打一次，单次请求内部自洽）：
+            // 与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
+            // 版本类/channel 仍来自统一画像，避免「7.4.9.32 的 Redmi」变成
+            // 「7.4.9.32 + 旧渠道」这种新的自相矛盾。
             profile.put("device_type", "25053RT47C");
             profile.put("device_brand", "Redmi");
             profile.put("os_version", "16");
@@ -2652,7 +2665,9 @@ public final class NetClient {
             profile.put("dragon_device_type", "pad");
             profile.put("is_android_pad_screen", "1");
             profile.put("player_so_load", "1");
-            profile.put("pv_player", "74532");
+            // pv_player 必须等于 version_code（修复前这里写死官方抓包的 74532，而 query 是 74932，
+            // 同一个请求内版本字段就自相矛盾，属本次统一要消灭的那一类）。
+            if (!DeviceProfile.UNIFY_PROFILE) profile.put("pv_player", "74532");
             profile.put("compliance_status", "0");
             profile.put("need_personal_recommend", "1");
         }
@@ -3004,6 +3019,12 @@ public final class NetClient {
 
     /** 取流 query/UA 的宿主版本必须与注入 metasec so 内部版本严格一致（32 位 74932，64 位 74732）。 */
     private static LinkedHashMap<String, String> applyMetasecVersionProfile(LinkedHashMap<String, String> p) {
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 统一画像：版本类/机型类/channel 全部由 DeviceProfile 一处产出，
+            // 内容接口、注册、上报都调同一个方法，避免同进程两套画像。
+            DeviceProfile.get().putMap(p);
+            return p;
+        }
         String vc = String.valueOf(com.houg.tv.BuildConfig.METASEC_VC);
         p.put("version_code", vc);
         p.put("version_name", com.houg.tv.BuildConfig.METASEC_VN);
@@ -3022,8 +3043,9 @@ public final class NetClient {
         h.put("lc", "101");
         h.put("passport-sdk-version", "5051452");
         h.put("sdk-version", "2");
-        h.put("user-agent",
-                "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
+        h.put("user-agent", DeviceProfile.UNIFY_PROFILE
+                ? DeviceProfile.get().userAgentSimple()
+                : "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
                         + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16")
                         + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
                         + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")
@@ -3263,10 +3285,16 @@ public final class NetClient {
         if (cookie.isEmpty()) throw new Exception("未登录");
         String url = "https://api5-normal-lq.fqnovel.com/reading/bookapi/bookshelf/video/list/v"
                 + "?aid=8662&app_name=novelread&device_platform=android"
-                + "&version_code=74332&version_name=7.4.3.32"
+                + (DeviceProfile.UNIFY_PROFILE
+                        ? "&version_code=" + DeviceProfile.get().versionCode
+                          + "&version_name=" + DeviceProfile.get().versionName
+                          + "&channel=" + DeviceProfile.get().channel
+                        : "&version_code=74332&version_name=7.4.3.32")
                 + "&count=" + count + "&offset=0";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                        ? DeviceProfile.get().userAgentCronet()
+                        : PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -3306,7 +3334,9 @@ public final class NetClient {
         String url = "https://api5-normal-lq.fqnovel.com/passport/account/info/v2/"
                 + "?aid=8662&app_name=novelread&device_platform=android&language=zh";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                        ? DeviceProfile.get().userAgentCronet()
+                        : PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -3359,11 +3389,17 @@ public final class NetClient {
         if (cookie.isEmpty()) throw new Exception("未登录");
         String url = "https://api5-normal-lq.fqnovel.com/reading/bookapi/read_history/list/v"
                 + "?aid=8662&app_name=novelread&device_platform=android"
-                + "&version_code=74332&version_name=7.4.3.32"
+                + (DeviceProfile.UNIFY_PROFILE
+                        ? "&version_code=" + DeviceProfile.get().versionCode
+                          + "&version_name=" + DeviceProfile.get().versionName
+                          + "&channel=" + DeviceProfile.get().channel
+                        : "&version_code=74332&version_name=7.4.3.32")
                 + "&book_type=2"
                 + "&count=" + count + "&offset=" + offset;
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                        ? DeviceProfile.get().userAgentCronet()
+                        : PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -4006,7 +4042,9 @@ public final class NetClient {
             }
             try {
                 Request req = new Request.Builder().url(url)
-                        .header("User-Agent", PlaybackSigner.VIDEO_UA)
+                        .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                                ? DeviceProfile.get().userAgentCronet()
+                                : PlaybackSigner.VIDEO_UA)
                         .header("Accept-Language", "zh-CN,zh;q=0.9")
                         .get()
                         .build();

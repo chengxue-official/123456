@@ -25,11 +25,24 @@ import java.util.Map;
  */
 public final class PlaybackSigner {
 
-    public static final String VIDEO_UA =
+    /**
+     * 默认 UA（纯 JDK 环境下的兜底值，供 signing.json 对拍时直接用）。
+     *
+     * <p>本类刻意不引 android，所以真实画像由 {@link DeviceProfile} 在首次构造时通过
+     * {@link #bindUa} 注入 {@code vc/机型/系统}，避免自研回退路径的 UA 与 query 的版本、
+     * 机型不一致（修复前 UA 恒 74732/25053RT47C，而 query 是 74932/本机机型）。
+     */
+    public static volatile String VIDEO_UA =
             "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
                     + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-    public static final String APP_UA =
+    public static volatile String APP_UA =
             "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+
+    /** 由 {@link DeviceProfile} 注入统一后的 UA；传 null/空串则忽略。 */
+    public static void bindUa(String videoUa, String appUa) {
+        if (videoUa != null && !videoUa.trim().isEmpty()) VIDEO_UA = videoUa.trim();
+        if (appUa != null && !appUa.trim().isEmpty()) APP_UA = appUa.trim();
+    }
 
     /** 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。 */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {

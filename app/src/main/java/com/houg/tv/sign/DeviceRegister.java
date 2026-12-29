@@ -330,35 +330,39 @@ public final class DeviceRegister {
      */
     private static Result doRegister(OkHttpClient client, String url, boolean freshClientIds) throws Exception {
         long now = System.currentTimeMillis();
+        // 注册是这个 device_id 的「出身」：它上报的版本/机型/channel 必须与之后所有业务接口
+        // 完全一致，否则同进程两套画像（修复前：注册 74732/25053RT47C/API36，取流 74932/本机/API28）。
+        final DeviceProfile dp = DeviceProfile.UNIFY_PROFILE ? DeviceProfile.get() : null;
+        if (dp != null) dp.logOnce("register");
 
         JSONObject header = new JSONObject();
         header.put("display_name", "HG免费短剧");
         header.put("aid", 8662);
-        header.put("channel", "69310258a");
+        header.put("channel", dp != null ? dp.channel : "69310258a");
         header.put("package", "com.phoenix.read");
-        header.put("version_code", 74732);
-        header.put("app_version", "7.4.7.32");
+        header.put("version_code", dp != null ? dp.versionCode : 74732);
+        header.put("app_version", dp != null ? dp.versionName : "7.4.7.32");
         header.put("sdk_version", "3.7.0-rc.34-fanqie-xiaoshuo");
         header.put("sdk_target_version", 29);
         header.put("git_hash", "3a88f4e");
         header.put("release_build", "b5e187f");
         header.put("os", "Android");
-        header.put("os_version", PROFILE_OS_VERSION); // 字符串！
-        header.put("os_api", PROFILE_OS_API);
-        header.put("device_model", PROFILE_MODEL);
-        header.put("device_brand", PROFILE_BRAND);
-        header.put("device_manufacturer", PROFILE_MANUFACTURER);
+        header.put("os_version", dp != null ? dp.osVersion : PROFILE_OS_VERSION); // 字符串！
+        header.put("os_api", dp != null ? Integer.parseInt(dp.osApi) : PROFILE_OS_API);
+        header.put("device_model", dp != null ? dp.deviceType : PROFILE_MODEL);
+        header.put("device_brand", dp != null ? dp.deviceBrand : PROFILE_BRAND);
+        header.put("device_manufacturer", dp != null ? dp.deviceManufacturer : PROFILE_MANUFACTURER);
         header.put("cpu_abi", PROFILE_CPU_ABI);
-        header.put("density_dpi", PROFILE_DPI);
+        header.put("density_dpi", dp != null ? Integer.parseInt(dp.dpi) : PROFILE_DPI);
         header.put("display_density", "xxhdpi");
-        header.put("resolution", PROFILE_RESOLUTION);
+        header.put("resolution", dp != null ? dp.resolution : PROFILE_RESOLUTION);
         header.put("language", "zh");
         header.put("timezone", 8);
         header.put("access", "wifi");
         header.put("carrier", "CHINA MOBILE");
         header.put("mcc_mnc", "46000");
-        header.put("rom", rom());
-        header.put("rom_version", romVersion());
+        header.put("rom", dp != null ? dp.romVersion : rom());
+        header.put("rom_version", dp != null ? dp.romVersion : romVersion());
         header.put("cdid", freshClientIds ? newUuid() : prefs().getString("cdid", newUuid()));
         header.put("sig_hash", "56a962410c494bbaf0b58dba20cae56f");
         header.put("openudid", freshClientIds ? random16() : openudid());
@@ -406,7 +410,9 @@ public final class DeviceRegister {
                 .header("passport-sdk-version", "5051452")
                 .header("x-neptune", "-8|50:51:59:30:40:47:49:39")
                 .header("x-ss-stub", XGorgon.ssStub(body))
-                .header("User-Agent", REGISTER_UA);
+                .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                        ? DeviceProfile.get().userAgentRegister()
+                        : REGISTER_UA);
         // 刻意不加签名头、不加 accept-encoding（见类注释 6）
 
         Response resp = client.newCall(rb.build()).execute();

@@ -45,8 +45,10 @@ public final class XGorgon {
         }
     }
 
-    public static final String USER_AGENT =
-        "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
+    /** 内容接口/下载 UA；统一画像开启时与取流、注册同一份（真实 Build + 本包版本）。 */
+    public static final String USER_AGENT = DeviceProfile.UNIFY_PROFILE
+        ? DeviceProfile.get().userAgentCronet()
+        : "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
       + "Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 "
       + "QuicVersion:c67e9834 2025-09-08)";
 
