@@ -2139,6 +2139,12 @@ public final class NetClient {
         // BUG-105：非「200 空 body」的网络异常（连接超时 / DNS 失败 / 5xx）单独计数。
         // 这类失败说明身份本身没问题，换身份救不了，只会白烧一次注册。
         int networkErrorCount = 0;
+        // 100001 ParamInvalid 这类「参数错」是确定性失败：同一 body 换域名/换身份/重发
+        // 都只会再拿一次同样的码。单独记 bizerror，既不换身份、也不计入 host 失败。
+        int bizErrorCount = 0;
+        // 详情端点缺 series_id（或本进程已探测过）时发送前跳过，不产生请求；
+        // 累计条数打 HG_DETAIL summary skipped_route=N，便于核对每轮省下几次。
+        int skippedRoute = 0;
         int attemptCount = Math.min(APP_HOST_ATTEMPTS, HostPool.size());
         int start = HostPool.currentIndex();
         // 取流策略（2026-11-11 对齐 HGTV 1.3.6.2 的「主身份 + 备用身份」模型）：
@@ -2191,18 +2197,29 @@ public final class NetClient {
                         // 不再拿播放体去打（旧行为 100001 "series_ids invalid"）。
                         if (isDetailEndpointUrl(v5Url)) {
                             String sid = seriesId == null ? "" : seriesId.trim();
-                            AppLog.INSTANCE.d(TAG, "HgDetail req=" + v5Path(v5Url)
-                                    + " params=" + (!DETAIL_PARAM_FIX
-                                    ? "video_id,content_type,biz_param(legacy)"
-                                    : (sid.isEmpty() || detailProbed
-                                    ? "skip(series_id unavailable)" : "series_id,content_type")));
                             if (!DETAIL_PARAM_FIX) {
-                                // 开关关闭：保留修复前的旧路径（播放体直发详情端点），供 A/B
-                            } else if (sid.isEmpty() || detailProbed || detailShapeProbed) {
-                                continue;
+                                // 开关关闭：保留修复前的旧路径（播放体直发详情端点），供 A/B 对照
+                                AppLog.INSTANCE.d(TAG, "HgDetail req=" + v5Path(v5Url)
+                                        + " params=video_id,content_type,biz_param(legacy)");
                             } else {
+                                // 发送前空参闸：详情端点只认单数 series_id，缺它就不该发。
+                                // 跳过只记 skipped_route，不占预算、不换身份、更不会换来 100001。
+                                String skipReason = null;
+                                if (sid.isEmpty()) {
+                                    skipReason = "no-series-id";
+                                } else if (detailProbed || detailShapeProbed) {
+                                    skipReason = "probed-once";
+                                }
+                                if (skipReason != null) {
+                                    skippedRoute++;
+                                    AppLog.INSTANCE.d(TAG, "HG_DETAIL skip route=" + v5Path(v5Url)
+                                            + " reason=" + skipReason);
+                                    continue;
+                                }
                                 detailProbed = true;
                                 detailShapeProbed = true;
+                                AppLog.INSTANCE.d(TAG, "HG_DETAIL send route=" + v5Path(v5Url)
+                                        + " params=series_id,content_type");
                                 try {
                                     JSONObject meta = playbackPostV5(v5Url,
                                             gzip(detailRequestJson(sid).toString().getBytes("UTF-8")),
@@ -2216,6 +2233,15 @@ public final class NetClient {
                                     AppLog.INSTANCE.d(TAG, "HgDetail resp code="
                                             + (meta == null ? "empty" : String.valueOf(meta.optInt("code", 0)))
                                             + " 详情端点只回元数据，继续下一条路由");
+                                } catch (V5BizException be) {
+                                    lastError = be;
+                                    if (be.bizCode == 100001) {
+                                        bizErrorCount++;
+                                        AppLog.INSTANCE.d(TAG, "HG_BIZ code=100001 class=bizerror retry=no route="
+                                                + v5Path(v5Url));
+                                    } else {
+                                        AppLog.INSTANCE.d(TAG, "HgDetail 业务码 " + be.bizCode + "（签名类）");
+                                    }
                                 } catch (Exception de) {
                                     AppLog.INSTANCE.d(TAG, "HgDetail 失败: "
                                             + (de.getMessage() == null ? "" : de.getMessage()));
@@ -2228,6 +2254,21 @@ public final class NetClient {
                             // 主路径：空体专用重试（48 次 / 45s / 换主机 / 指数退避+抖动），
                             // 首个非空 body 立即返回。见 playbackPostV5RetryEmpty（内部按 stage=v5 归因）。
                             json = playbackPostV5RetryEmpty(v5Url, v5Body, 0, deadline);
+                        } catch (V5BizException be) {
+                            lastError = be;
+                            if (be.bizCode == 100001) {
+                                // 参数错：同一 body 换域名/换身份/重发都只会再拿一次同样的码。
+                                // 归 bizerror 并立即收敛，不记 host 失败、不算网络错、不进下一轮。
+                                bizErrorCount++;
+                                AppLog.INSTANCE.d(TAG, "HG_BIZ code=100001 class=bizerror retry=no route="
+                                        + v5Path(v5Url));
+                                break;
+                            }
+                            networkErrorCount++;
+                            reportHostFailure(v5Url, be);
+                            AppLog.INSTANCE.d(TAG, "v5 路由业务码 " + be.bizCode + "（签名类）: "
+                                    + v5Path(v5Url));
+                            continue;
                         } catch (Exception e) {
                             lastError = e;
                             networkErrorCount++;
@@ -2273,6 +2314,10 @@ public final class NetClient {
                         }
                         lastError = new Exception("HG播放信息为空");
                     }
+                    if (skippedRoute > 0 || bizErrorCount > 0) {
+                        AppLog.INSTANCE.d(TAG, "HG_DETAIL summary skipped_route=" + skippedRoute
+                                + " bizerror=" + bizErrorCount);
+                    }
                     // 签名参数自愈（2026-12-05）：v5 路由全部返回 200 空 body 且无网络级
                     // 异常时，先怀疑「服务端收紧了签名内部字段」（如 medusa field21）。
                     // 这里小范围试探，命中即采纳并返回——不必发版，也不必等用户换设备。
@@ -2280,7 +2325,7 @@ public final class NetClient {
                     // 判据只看「有没有任何一条非空响应」+「出现过 200 空 body」：
                     // 其它路由上的业务码错误（如 video_detail 的 100001）不代表链路坏，
                     // 若把它们算进来，收紧签名时自愈就会被永久跳过。
-                    if (dataResponses == 0 && emptyBodyCount > 0
+                    if (dataResponses == 0 && emptyBodyCount > 0 && bizErrorCount == 0
                             && !selfHealTried.getAndSet(true)) {
                         JSONObject healed = signatureSelfHeal(vid);
                         if (healed != null) return healed;
@@ -2329,9 +2374,11 @@ public final class NetClient {
                 if (i + 1 < attemptCount) sleepQuiet(120L);
             }
             if (round < 3) {
-                if (dataResponses > 0 || emptyBodyCount == 0 || networkErrorCount > 0) {
+                if (dataResponses > 0 || emptyBodyCount == 0 || networkErrorCount > 0
+                        || bizErrorCount > 0) {
                     // 已有有效数据 / 没有任何 200 空 body / 混入了真·网络错误（超时、DNS、5xx）
                     // ——后两者都不是「身份被判废」的强指纹，换身份救不了（BUG-105）
+                    // 参数错（100001）同理：body 不变，换身份/换域名只会重复拿同一个码。
                     break;
                 }
                 if (!IDENTITY_ROTATION_ENABLED) {
@@ -2422,12 +2469,14 @@ public final class NetClient {
         // 超时/DNS/5xx 说明链路本身有问题，换身份解决不了）。
         // 签名参数自愈：全空 body 且无网络级异常时，先怀疑「服务端收紧了签名字段」。
         // 只在本进程尝试一次，避免每次起播都扫一遍候选（每台设备只付一次成本）。
-        if (dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0
+        if (dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0 && bizErrorCount == 0
                 && !selfHealTried.getAndSet(true)) {
             JSONObject healed = signatureSelfHeal(vid);
             if (healed != null) return healed;
         }
-        boolean blocked = dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0;
+        // 参数错（100001）不是身份指纹：body 不变，换身份只会重复同一个码，不能算 blocked。
+        boolean blocked = dataResponses == 0 && emptyBodyCount > 0 && networkErrorCount == 0
+                && bizErrorCount == 0;
         blockedOut.set(blocked); // BUG-104：只影响本次取流的文案判定
         if (blocked) {
             lastBlockedVid = vid;
