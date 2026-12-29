@@ -2068,10 +2068,13 @@ public final class NetClient {
                         if (json == null) {
                             emptyBodyCount++;
                             lastError = new Exception("播放接口空响应");
-                            // 自愈通道（2026-12-02）：真机档案被打回 200 空 body 时，
-                            // 换标准手机档案再打一次同一路由。台架对拍实测这一步能
-                            // 把「全空」变回 26KB body，代价仅一次请求。
-                            if (!spoofTried) {
+                            // 假设备档案自愈通道（2026-12-02）：真机档案被打回 200 空 body 时，
+                            // 换标准手机档案再打一次同一路由。台架对拍当时能把「全空」变回 26KB body。
+                            // 但线上 118 个抓取 / 9767 次请求统计：假档案 3893 次仅 2 次成功（0.05%），
+                            // 真档案 5874 次 166 次成功（2.83%）——它是"活着但几乎无效"的噪声源，
+                            // 还会污染下游归因。故默认关闭：两个开关都为 true 才允许补打。
+                            if (FakeProfile.FAKE_PROFILE_ENABLED && FakeProfile.FAKE_PROFILE_RETRY_ONCE
+                                    && !spoofTried) {
                                 spoofTried = true;
                                 try {
                                     JSONObject sp = playbackPostV5Once(v5Url, v5Body, 1, deadline);
@@ -2524,16 +2527,21 @@ public final class NetClient {
 
     private String probeOne(String vid, String variant, boolean official) {
         try {
-            LinkedHashMap<String, String> profile = applyMetasecVersionProfile(PlaybackSigner.defaultDeviceProfile());
+            // 真实档案（本机 Build 真值），机型/系统/ABI/分辨率/ROM 一律不冒充假机型。
+            LinkedHashMap<String, String> profile =
+                    applyMetasecVersionProfile(com.houg.tv.net.RealProfile.playbackProfile());
             String dev = DeviceRegister.deviceId();
             if (dev != null && !dev.isEmpty()) profile.put("device_id", dev);
             String iid = DeviceRegister.installId();
             if (iid != null && !iid.isEmpty()) profile.put("iid", iid);
             String cdid = DeviceRegister.cdid();
             if (!"no_cdid".equals(variant) && !cdid.isEmpty()) profile.put("cdid", cdid);
-            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
-            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
-            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
+            profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL,
+                    com.houg.tv.net.RealProfile.model()));
+            profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND,
+                    com.houg.tv.net.RealProfile.brand()));
+            profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE,
+                    com.houg.tv.net.RealProfile.osVersion()));
             profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
             if (official) {
                 profile.put("dragon_device_type", "pad");
@@ -2613,6 +2621,13 @@ public final class NetClient {
             byte[] body = bi == 0 ? official : ours;
             if (body == null) continue;
             for (int flavor = 0; flavor <= 2; flavor++) {
+                // 假设备档案关闭时 flavor=1 与 flavor=0 的档案完全相同（只差那 8 个被关掉的
+                // 假字段），再跑一遍等于把同一请求重发一次。跳过它，把预算留给 flavor=2。
+                if (flavor == 1
+                        && !(FakeProfile.FAKE_PROFILE_ENABLED && FakeProfile.FAKE_PROFILE_RETRY_ONCE)) {
+                    AppLog.INSTANCE.d(TAG, "救援矩阵跳过 flavor=1（假档案已关闭，与 flavor=0 重复）");
+                    continue;
+                }
                 for (String u : urls) {
                     if (System.currentTimeMillis() >= deadline) {
                         AppLog.INSTANCE.d(TAG, "救援矩阵超预算，中止于组合#" + idx);
@@ -2747,58 +2762,41 @@ public final class NetClient {
      */
     private JSONObject playbackPostV5Once(String url, byte[] gzipPayload, int flavor, long deadline,
                                           long aplistProbeMs) throws Exception {
-        // query 档案与「本机已注册身份」同源（update_64 / 25053RT47C / os 16）。
+        // query 档案与「本机已注册身份」同源：机型/系统/ABI/分辨率/ROM 一律取本机 Build 真值
+        // （RealProfile），不再冒充 Redmi 假档案——那组值已收进 FakeProfile 且默认关闭。
         // 优先走 HGTV 1.3.9.3 dex 的原生签名栈（medusa 状态机/field 16/21/22/24
         // 自研无法完整还原，线上 2.2.2 实测自研版仍 200 空 body）；dex 加载失败
         // （老机型 odex 出错）才回退自研 PlaybackSignerV5。
-        LinkedHashMap<String, String> profile = applyMetasecVersionProfile(PlaybackSigner.defaultDeviceProfile());
+        LinkedHashMap<String, String> profile =
+                applyMetasecVersionProfile(com.houg.tv.net.RealProfile.playbackProfile());
         String dev = DeviceRegister.deviceId();
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
         // HGTV 的业务 query 白名单包含 cdid（客户端设备 UUID）：注册时上报、
         // 之后每个业务请求都带，缺它会被网关判成「不完整设备」直接 200 空体。
-        // HGTV 1.3.9.3 的业务 query 白名单包含 cdid（客户端设备 UUID）：注册时上报、
-        // 之后每个业务请求都带。
         String cdid = DeviceRegister.cdid();
         if (!cdid.isEmpty()) profile.put("cdid", cdid);
-        // 机型档案改用本机真实 Build 值（与 HGTV 的 device-profile 同源）：
-        // 线上 11-24 前用假 Redmi 档案能过，新网关按「设备指纹真实性」判定，
-        // 假档案会拿到 200 空 body（模拟器对照实验：HGTV 真机档案可播）。
-        // 型号/品牌可能是中文（如投影仪「小明xmM3101智能投影仪」）→ 必须先净化成 ASCII，
-        // 否则 User-Agent 里出现非 ASCII 字符，OkHttp 在请求发出前就抛异常，
-        // 上层回退旧路径 → 恒 200 空 body → 播放失败（线上 2.2.9 事故）。
-        profile.put("device_type", PlaybackSignerV5.ascii(android.os.Build.MODEL, "25053RT47C"));
-        profile.put("device_brand", PlaybackSignerV5.ascii(android.os.Build.BRAND, "Redmi"));
-        profile.put("os_version", PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16"));
-        profile.put("os_api", String.valueOf(android.os.Build.VERSION.SDK_INT));
-        // [exp/abi-consistency] host_abi 与 is_64_* 一致性四变体实验（AbiExp，读 exp.flag）。
-        // 原逻辑：恒 arm64-v8a 且不发 is_64_*；已有反证——成功机 Skyworth 7T863_W55D（纯 32 位）
-        // 的 query 是 host_abi=armeabi-v7a&is_64_runtime=false&is_64_device=false&is_x86_device=false，
-        // 失败机 MI PAD（纯 32 位）是 host_abi=arm64-v8a 且无 is_64_*。变体 0 保持原基线不变。
+        // 取流播放器 query 的 host_abi 对齐 HGTV/官方播放器上报：恒 arm64-v8a（变体 0）。
+        // 线上纯 32 位电视日志（2.2.4/2.4.1.0）证明 host_abi=armeabi-v7a 全空体，
+        // host_abi=arm64-v8a（且不带 is_64_*）才出流；c6bccaf 改回本机 armeabi-v7a 是反向恶化。
+        // 这是播放器协议的 ABI 声明，不是注册身份，故不受 FAKE_PROFILE_ENABLED 管辖；
+        // [exp/abi-consistency] 由 AbiExp 统一：变体 0（默认）→ arm64-v8a 且不发 is_64_*。
         profile.put("host_abi", AbiExp.hostAbi());
         AbiExp.applyIs64(profile);
-        String display = android.os.Build.DISPLAY == null ? "" : android.os.Build.DISPLAY.trim();
-        profile.put("rom_version", display.toLowerCase(Locale.US).contains("release-keys")
-                ? display : display + " release-keys");
-        try {
-            android.util.DisplayMetrics dm = android.content.res.Resources.getSystem().getDisplayMetrics();
-            int w = dm.widthPixels, h = dm.heightPixels;
-            profile.put("resolution", Math.max(w, h) + "*" + Math.min(w, h));
-            profile.put("dpi", String.valueOf(dm.densityDpi));
-        } catch (Throwable ignore) {
-        }
         if (flavor == 1) {
-            // 自愈档案：与 12-02 对拍里唯一稳定拿到 body 的 spoof_redmi 变体同源。
-            profile.put("device_type", "25053RT47C");
-            profile.put("device_brand", "Redmi");
-            profile.put("os_version", "16");
-            profile.put("os_api", "36");
-            // [exp] 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
-            profile.put("host_abi", AbiExp.hostAbi());
-            profile.put("resolution", "1280*2772");
-            profile.put("dpi", "520");
-            profile.put("rom_version", "25053RT47C_16.0.3.0 release-keys");
+            // 自愈档案（原 12-02 对拍 spoof_redmi 变体）：默认关闭。
+            // 只有 FakeProfile.FAKE_PROFILE_ENABLED && FAKE_PROFILE_RETRY_ONCE 同时为 true
+            // 才整组写入；关着时 javac 按常量 false 折叠掉整段，32 位包里不存在这条路径。
+            if (FakeProfile.FAKE_PROFILE_ENABLED && FakeProfile.FAKE_PROFILE_RETRY_ONCE) {
+                FakeProfile.applyTo(profile);
+                // 同一实验开关：自愈档案也必须跟随变体，否则四个变体混了两种 ABI。
+                profile.put("host_abi", AbiExp.hostAbi());
+                AbiExp.applyIs64(profile);
+                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已启用（FAKE_PROFILE_ENABLED=true）");
+            } else {
+                AppLog.INSTANCE.d(TAG, "[PLAYBACK-V5] flavor=1 自愈档案已关闭，保持本机真实档案");
+            }
         } else if (flavor == 2) {
             // 官方抓包档案：2026-11-27 从官方 7.4.5.32 抓到的 query 里独有的几个字段。
             profile.put("dragon_device_type", "pad");
@@ -3648,9 +3646,12 @@ public final class NetClient {
         h.put("sdk-version", "2");
         h.put("user-agent",
                 "com.phoenix.read/" + com.houg.tv.BuildConfig.METASEC_VC + " (Linux; U; Android "
-                        + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE, "16")
-                        + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL, "V2245A")
-                        + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY, "V417IR")
+                        + PlaybackSignerV5.ascii(android.os.Build.VERSION.RELEASE,
+                                com.houg.tv.net.RealProfile.osVersion())
+                        + "; zh_CN_#Hans; " + PlaybackSignerV5.ascii(android.os.Build.MODEL,
+                                com.houg.tv.net.RealProfile.model())
+                        + "; Build/" + PlaybackSignerV5.ascii(android.os.Build.DISPLAY,
+                                com.houg.tv.net.RealProfile.buildId())
                         + ";tt-ok/3.12.13.20)");
         h.put("x-tt-store-region", "cn-hb");
         h.put("x-tt-store-region-src", "did");
@@ -3852,12 +3853,14 @@ public final class NetClient {
      * 返回 null 表示「200 + 空 body」（网关挡掉），由调用方原地重试。
      */
     private JSONObject playbackPost(String url, byte[] payload) throws Exception {
-        // 播放接口用合并档案：内置 27 字段 + 注册下发的本机身份（device_id/iid）。
-        Map<String, String> profile = PlaybackSigner.defaultDeviceProfile();
+        // 播放接口用合并档案：签名基线 27 字段 + 本机真实设备字段 + 注册下发的身份。
+        Map<String, String> profile = com.houg.tv.net.RealProfile.playbackProfile();
         String dev = DeviceRegister.deviceId();
         String iid = DeviceRegister.installId();
         if (dev != null && !dev.trim().isEmpty()) profile.put("device_id", dev.trim());
         if (iid != null && !iid.trim().isEmpty()) profile.put("iid", iid.trim());
+        // 例外项（有实测依据，保留）：播放器 query 的 host_abi 恒 arm64-v8a，见
+        // playbackPostV5 里同一行的长注释——纯 32 位机器上报真 ABI 会 200 空体。
         // [exp/abi-consistency] 与 V5 路径同一开关（变体 0 仍是原来的 arm64-v8a + 无 is_64_*）。
         profile.put("host_abi", AbiExp.hostAbi());
         AbiExp.applyIs64(profile);
@@ -3975,7 +3978,7 @@ public final class NetClient {
                 + "&version_code=74332&version_name=7.4.3.32"
                 + "&count=" + count + "&offset=0";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -4015,7 +4018,7 @@ public final class NetClient {
         String url = "https://api5-normal-lq.fqnovel.com/passport/account/info/v2/"
                 + "?aid=8662&app_name=novelread&device_platform=android&language=zh";
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();
@@ -4072,7 +4075,7 @@ public final class NetClient {
                 + "&book_type=2"
                 + "&count=" + count + "&offset=" + offset;
         okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
-                .header("User-Agent", PlaybackSignerV5.ua(PlaybackSigner.defaultDeviceProfile()))
+                .header("User-Agent", PlaybackSignerV5.ua(com.houg.tv.net.RealProfile.playbackProfile()))
                 .header("Cookie", cookie);
         try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
             byte[] raw = resp.body() == null ? new byte[0] : resp.body().bytes();

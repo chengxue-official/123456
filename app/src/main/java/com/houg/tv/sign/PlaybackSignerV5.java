@@ -42,10 +42,13 @@ public final class PlaybackSignerV5 {
     private static final String BASE =
             "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/";
 
-    /** UA 模板（HGTV 1.3.9.3 的 b4.d 同款：带 Cronet/TTNet 后缀，%VC%/%OS%/%MODEL% 按档案填充）。 */
+    /**
+     * UA 模板（HGTV 1.3.9.3 的 b4.d 同款：带 Cronet/TTNet 后缀，
+     * %VC%/%OS%/%MODEL%/%BUILD% 按档案与本机 Build 填充；不再写死假机型的 Build 段）。
+     */
     private static final String UA_TEMPLATE =
             "com.phoenix.read/%VC% (Linux; U; Android %OS%; zh_CN; %MODEL%; "
-                    + "Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 "
+                    + "Build/%BUILD%; Cronet/TTNetVersion:8d40f833 2026-03-03 "
                     + "QuicVersion:21ac1950 2025-11-18)";
 
     /** v5 播放器 UA：按请求档案生成，与注册/其它业务请求保持同一台「设备」。 */
@@ -77,10 +80,10 @@ public final class PlaybackSignerV5 {
         return ascii(UA_TEMPLATE
                 .replace("%VC%", str(profile, "version_code",
                         PlaybackSigner.versionCodeStr()))
-                .replace("%OS%", str(profile, "os_version", "16"))
-                .replace("%MODEL%", str(profile, "device_type", "25053RT47C")),
-                "com.phoenix.read/" + PlaybackSigner.versionCodeStr()
-                        + " (Linux; U; Android 16; zh_CN; 25053RT47C)");
+                .replace("%OS%", str(profile, "os_version", com.houg.tv.net.RealProfile.osVersion()))
+                .replace("%MODEL%", str(profile, "device_type", com.houg.tv.net.RealProfile.model()))
+                .replace("%BUILD%", com.houg.tv.net.RealProfile.buildId()),
+                com.houg.tv.net.RealProfile.videoUa());
     }
 
     private static String str(Map<String, String> m, String key, String def) {
@@ -797,8 +800,10 @@ public final class PlaybackSignerV5 {
         }
         String nonce = b64Url(nonceBytes);
         String chan = channel == null || channel.isEmpty() ? "update_64" : channel;
-        String os = osVersion == null || osVersion.isEmpty() ? "16" : osVersion;
-        String brd = brand == null || brand.isEmpty() ? "Redmi" : brand;
+        String os = osVersion == null || osVersion.isEmpty()
+                ? com.houg.tv.net.RealProfile.osVersion() : osVersion;
+        String brd = brand == null || brand.isEmpty()
+                ? com.houg.tv.net.RealProfile.brand() : brand;
         byte[] deviceInfo = proto(new Object[][]{
                 {1, 1L, 0}, {2, 2L, 0},
                 {3, "8662", 1}, {4, deviceId, 1}, {5, nonce, 1}, {6, "!noperm!", 1},

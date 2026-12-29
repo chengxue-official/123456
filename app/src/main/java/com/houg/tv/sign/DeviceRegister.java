@@ -85,11 +85,8 @@ public final class DeviceRegister {
             "https://is.snssdk.com",
     };
 
-    /** 与包内注入的 metasec 世代一致（32 位 74932 / 64 位 74732）；由 {@link PlaybackSigner#UA_VERSION_UNIFY} 统一控制。 */
-    private static final String REGISTER_UA =
-            "com.phoenix.read/" + PlaybackSigner.versionCodeStr()
-                    + " (Linux; U; Android 16; zh_CN; 25053RT47C; "
-                    + "Build/BP2A.250605.031.A3)";
+    /** 注册 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），版本串随 UA_VERSION_UNIFY 统一。 */
+    private static final String REGISTER_UA = com.houg.tv.net.RealProfile.registerUa();
 
     /** ttEncrypt 魔数（6 字节）。 */
     private static final byte[] MAGIC = {0x74, 0x63, 0x05, 0x10, 0x00, 0x00};
@@ -99,15 +96,21 @@ public final class DeviceRegister {
             "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
                     + "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
 
-    /** 与 SignedRequest 固定 query 画像保持一致（注册与业务请求须是同一台“设备”）。 */
-    private static final String PROFILE_MODEL = "25053RT47C";
-    private static final String PROFILE_BRAND = "Redmi";
-    private static final String PROFILE_MANUFACTURER = "Xiaomi";
-    private static final String PROFILE_CPU_ABI = "arm64-v8a";
-    private static final String PROFILE_OS_VERSION = "16";   // 必须字符串
-    private static final int PROFILE_OS_API = 36;
-    private static final String PROFILE_RESOLUTION = "1280*2772";
-    private static final int PROFILE_DPI = 520;
+    /**
+     * 注册画像：一律取本机真实档案（{@link com.houg.tv.net.RealProfile}），
+     * 与 SignedRequest / 播放器档案指向同一台真实设备。
+     *
+     * <p>历史值（{@code 25053RT47C / Redmi / Xiaomi / arm64-v8a / Android 16 / os_api 36 /
+     * 1280*2772 / dpi 520}）是散落的假机型硬编码，已收进 {@code FakeProfile} 并默认关闭。
+     */
+    private static final String PROFILE_MODEL = com.houg.tv.net.RealProfile.model();
+    private static final String PROFILE_BRAND = com.houg.tv.net.RealProfile.brand();
+    private static final String PROFILE_MANUFACTURER = com.houg.tv.net.RealProfile.manufacturer();
+    private static final String PROFILE_CPU_ABI = com.houg.tv.net.RealProfile.hostAbi();
+    private static final String PROFILE_OS_VERSION = com.houg.tv.net.RealProfile.osVersion();
+    private static final int PROFILE_OS_API = com.houg.tv.net.RealProfile.osApi();
+    private static final String PROFILE_RESOLUTION = com.houg.tv.net.RealProfile.resolution();
+    private static final int PROFILE_DPI = com.houg.tv.net.RealProfile.dpi();
     /** 与播放画像（PlaybackSigner/SignedRequest）保持一致：注册时声明为手机端。 */
     private static final String PROFILE_DRAGON_DEVICE_TYPE = "phone";
 
@@ -375,7 +378,8 @@ public final class DeviceRegister {
         header.put("device_platform", "android");
         JSONObject custom = new JSONObject();
         custom.put("account_region_src", "fallback");
-        custom.put("host_bit", 64);
+        // 真实位宽：32 位包（abiTarget=32）不再声明成 64 位设备。
+        custom.put("host_bit", com.houg.tv.net.RealProfile.is64Bit() ? 64 : 32);
         custom.put("account_region", "cn");
         custom.put("dragon_device_type", PROFILE_DRAGON_DEVICE_TYPE);
         header.put("custom", custom);
@@ -844,21 +848,25 @@ public final class DeviceRegister {
         }
     }
 
+    /**
+     * rom：本机增量版本。
+     *
+     * <p>Build.VERSION.INCREMENTAL 落空时不再退回固定的 {@code eng.root.20231116.160340}
+     * （那是某台样机的私有构建号，冒充它等于继续报假档案），改用本机 Build.DISPLAY。
+     */
     private static String rom() {
         try {
             String inc = Build.VERSION.INCREMENTAL;
-            return (inc == null || inc.isEmpty()) ? "eng.root.20231116.160340" : inc;
+            if (inc != null && !inc.isEmpty()) return inc;
+            return com.houg.tv.net.RealProfile.buildId();
         } catch (Throwable t) {
-            return "eng.root.20231116.160340";
+            return com.houg.tv.net.RealProfile.buildId();
         }
     }
 
+    /** rom_version：本机机型 + {@code release-keys}（{@link com.houg.tv.net.RealProfile#romVersion()}）。 */
     private static String romVersion() {
-        try {
-            return PlaybackSignerV5.ascii(Build.MODEL, "25053RT47C") + " release-keys";
-        } catch (Throwable t) {
-            return "release-keys";
-        }
+        return com.houg.tv.net.RealProfile.romVersion();
     }
 
     private static byte[] gzip(byte[] data) throws Exception {

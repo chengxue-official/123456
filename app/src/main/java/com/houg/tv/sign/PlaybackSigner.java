@@ -26,20 +26,17 @@ import java.util.Map;
 public final class PlaybackSigner {
 
     /**
-     * 宿主版本号必须与包内注入的 metasec 世代一致（32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32）。
+     * 播放器 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），不再写死假机型。
      *
-     * <p>2026-12-29 32 位播放失败定位：注入的 dex+so 是 749 世代、{@code BuildConfig.METASEC_VC}
-     * 也是 74932（metasec 常规头已跟着变），但取流 UA 里仍写死 74732，同一次会话出现
-     * 「签名版本 74932 + UA 版本 74732」的前后矛盾，网关判版本不一致 → HTTP 200 空 body，
-     * 客户端重试到预算耗尽 → 播不了。64 位包两者都是 74732，所以不发作。
+     * <p>历史值 {@code 25053RT47C / BP2A.250605.031.A3 / Android 16} 已收进
+     * {@code FakeProfile}，真实请求路径一律取本机 Build（机型/系统/Build 段全来自 Build 真值）。
      *
-     * <p>改为从 BuildConfig 派生：64 位包取值不变（行为零变化），32 位包自动跟随 74932。
+     * <p>版本串仍由 {@link #UA_VERSION_UNIFY} 统一：RealProfile 的 UA 用
+     * {@link #versionCodeStr()} 派生，32 位包（74932/7.4.9.32）自动与包内注入的 metasec
+     * 世代一致；64 位包取值不变（74732/7.4.7.32）。
      *
-     * <p><b>版本串统一总开关</b>（集成分支为 fix/ua-version 补的开关，原分支是硬派生、无开关）。
-     *
-     * <p>true：请求头 / query / UA 的版本串全部从 {@code BuildConfig.METASEC_VC/VN} 派生
-     * （32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32）——与包内注入的 metasec 世代一致；
-     * false：整体回滚到 main 的硬编码 {@code 74732 / 7.4.7.32}（一键回滚，不用 revert）。
+     * <p>为什么保留开关：32 位播放失败曾定位到「签名版本 74932 + UA 版本 74732」的前后矛盾，
+     * 网关判版本不一致 → HTTP 200 空 body；false 可整体回滚到 main 的硬编码版本串。
      */
     public static final boolean UA_VERSION_UNIFY = true;
 
@@ -66,55 +63,32 @@ public final class PlaybackSigner {
         return MS_VERSION_NAME;
     }
 
-    public static final String VIDEO_UA;
-    public static final String APP_UA;
+    public static final String VIDEO_UA = com.houg.tv.net.RealProfile.videoUa();
+    public static final String APP_UA = com.houg.tv.net.RealProfile.appUa();
 
-    static {
-        VIDEO_UA = "com.phoenix.read/" + MS_VERSION_CODE
-                + " (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-                + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-        APP_UA = "com.phoenix.read/" + MS_VERSION_CODE
-                + " (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
-    }
-
-    /** 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。 */
+    /**
+     * 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。
+     *
+     * <p>取值是 {@link com.houg.tv.net.FakeProfile#signingBaseline()}：签名对拍的固定
+     * 向量基线（{@code app/src/test/resources/signing.json} 那 12 条），所以不能改值。
+     * <b>真实请求路径拿到这份 map 后必须立刻用
+     * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖 8 个设备字段</b>，
+     * 推荐直接用 {@link com.houg.tv.net.RealProfile#playbackProfile()}。
+     */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
-        LinkedHashMap<String, String> m = new LinkedHashMap<>();
-        m.put("iid", "1905892595382586");
-        m.put("device_id", "1905892595378490");
-        m.put("ac", "wifi");
-        m.put("channel", "69310258a");
-        m.put("aid", "8662");
-        m.put("app_name", "novelread");
+        // 骨架唯一来源：FakeProfile.signingBaseline()（签名对拍 27 字段固定向量，顺序即签名顺序）。
+        // 版本串再按 UA_VERSION_UNIFY 覆盖：32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32。
+        LinkedHashMap<String, String> m = com.houg.tv.net.FakeProfile.signingBaseline();
         m.put("version_code", MS_VERSION_CODE);
         m.put("version_name", MS_VERSION_NAME);
-        m.put("device_platform", "android");
-        m.put("os", "android");
-        m.put("ssmix", "a");
-        m.put("device_type", "25053RT47C");
-        m.put("device_brand", "Redmi");
-        m.put("language", "zh");
-        m.put("os_api", "36");
-        m.put("os_version", "16");
         m.put("manifest_version_code", MS_VERSION_CODE);
-        m.put("resolution", "1280*2772");
-        m.put("dpi", "520");
         m.put("update_version_code", MS_VERSION_CODE);
-        // 这里的 host_abi 只是内置缺省档案值：两条取流路径（playbackPostV5 / playbackPost）
-        // 都会在送签前用 AbiExp.hostAbi() 覆盖它（本类必须保持纯 JDK，不能引 android 依赖）。
-        // 集成分支：默认 EXP_ABI_* 全关 → AbiExp.hostAbi() 原样返回 arm64-v8a，与旧行为一致。
-        m.put("host_abi", "arm64-v8a");
-        m.put("dragon_device_type", "phone");
         m.put("pv_player", MS_VERSION_CODE);
-        m.put("compliance_status", "0");
-        m.put("need_personal_recommend", "1");
-        m.put("player_so_load", "1");
-        m.put("is_android_pad_screen", "0");
         return m;
     }
 
-    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它）。 */
-    private static final Map<String, String> BUILTIN = defaultDeviceProfile();
+    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它；对拍基线，勿改值）。 */
+    private static final Map<String, String> BUILTIN = com.houg.tv.net.FakeProfile.signingBaseline();
 
     /** AesV3 用的 1024 字节替换盒。 */
     private static final byte[] SBOX = decode64(
@@ -317,11 +291,11 @@ public final class PlaybackSigner {
     }
 
     private String deviceType() {
-        return deviceValue("device_type", "25053RT47C");
+        return deviceValue("device_type", com.houg.tv.net.RealProfile.model());
     }
 
     private String deviceBrand() {
-        return deviceValue("device_brand", "Redmi");
+        return deviceValue("device_brand", com.houg.tv.net.RealProfile.brand());
     }
 
     private String versionName() {
