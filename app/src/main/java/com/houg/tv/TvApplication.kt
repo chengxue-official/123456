@@ -101,8 +101,13 @@ class TvApplication : Application() {
         // 否则子进程也会建 NetClient、跑注册、开看门狗，既浪费又可能把主进程状态搅乱。
         if (isSignerProcess()) return
         App.init(this)
-        // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，这里会把 metasec 永久停用，
-        // 之后取流直接走自研签名链 —— 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
+        // 升级自愈：签名停用哨兵带版本戳，当前 versionCode 高于上次运行版本号时清掉哨兵。
+        // 线上 2.1.6.4 的存量用户 prefs 里已落了 sign_disabled=true（无版本戳），
+        // 不清就永远 supported=false → builtin 链(Medusa 652B) → 网关 200 空体。
+        com.houg.tv.sign.metasec.MetasecSigner.onUpgradeCheck(this)
+        // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，第 1 次只做本会话规避
+        // （不动落盘标记），第 2 次才带版本戳落盘停用 —— 之后取流走自研签名链，
+        // 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
         com.houg.tv.sign.metasec.MetasecSigner.recoverFromCrash(this)
         // [metasec] 官方签名器预热：init 在 :signer 子进程里做（主进程不碰 native，崩了无感）。
         // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。

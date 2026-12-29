@@ -24,7 +24,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * 用户看到「点播放就闪退」。这里的做法是把崩溃面挪出主进程：
  * <ul>
  *   <li>调用走 binder，子进程崩了主进程只收到 onServiceDisconnected，回 null 后走自研链；</li>
- *   <li>连续崩 {@link #MAX_DEATHS} 次就落盘停用 metasec，不再反复拉起必崩的子进程；</li>
+ *   <li>第 1 次死亡只做会话级规避（MetasecSigner.vetoThisSession，不落盘），
+ *       第 {@link #MAX_DEATHS} 次才落盘停用——停用标记带 versionCode，升级后自动复位；</li>
  *   <li>超时同样按死亡处理（子进程卡在 native 里和崩了没区别，不能拖住首播预算）。</li>
  * </ul>
  */
@@ -121,7 +122,7 @@ public final class MetasecIso {
     public static Res sign(Context ctx, String url, Map<String, String> headers, byte[] body,
                            long timeoutMs, String stage) {
         if (ctx == null || url == null) return new Res(null, lastApListReady, true);
-        // 本机已判死（连续崩过 2 次）：连子进程都不拉起来——拉起来也要再碰一遍会崩的 native。
+        // 本机已判死（带版本戳的停用标记仍有效）：连子进程都不拉起来——拉起来也要再碰一遍会崩的 native。
         if (MetasecSigner.signDisabled()) return new Res(null, false, true);
         // 本轮熔断 / 死亡升级：一次死亡之后所有取流都走自研链，不再重试原生。
         if (nativeVeto || escalatedToBuiltin) {
@@ -129,6 +130,7 @@ public final class MetasecIso {
                     + " count=" + vetoCount + " stage=" + stage);
             return new Res(null, lastApListReady, true);
         }
+        if (MetasecSigner.sessionVetoed()) return new Res(null, lastApListReady, true);
         // 硬超时：单次签名最多等 SIGN_SUBPROCESS_TIMEOUT_MS（2.5s），不足 1.2s 没意义。
         long budget = timeoutMs <= 0L ? MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS
                 : Math.min(timeoutMs, MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS);
@@ -157,6 +159,7 @@ public final class MetasecIso {
         if (ctx == null) return;
         if (MetasecSigner.signDisabled()) return;
         if (nativeVeto || escalatedToBuiltin) return;
+        if (MetasecSigner.sessionVetoed()) return;
         final Context app = ctx.getApplicationContext();
         new Thread(new Runnable() {
             @Override
@@ -313,6 +316,15 @@ public final class MetasecIso {
         if (n >= MAX_DEATHS) {
             MetasecSigner.disableOnThisDevice(
                     "signer 连续 " + n + " 次死亡（最后 stage=" + stage + "）");
+            // 停用已落盘（带版本戳），死亡台账清零：升级自愈清掉哨兵后，这台设备能重新
+            // 拿到完整的 MAX_DEATHS 次机会，而不是一启动就按旧账再判死一次。
+            resetDeaths(ctx);
+        } else if ("binder-dead".equals(why)) {
+            // 第 1 次「真死亡」只做会话级规避：本进程内不再拉起子进程，死亡数留到下次启动累计。
+            // 只对 binder-dead 生效——纯超时可能是子进程在慢机上冷启动，重试往往就好了，
+            // 若也一票否决会把整段播放期都压到 builtin 链（Medusa 652B → 200 空体）。
+            MetasecSigner.vetoThisSession(
+                    "signer death#" + n + "/" + MAX_DEATHS + " stage=" + stage + " why=" + why);
         }
     }
 

@@ -80,6 +80,17 @@ public final class MetasecSigner {
     private static final String PREF_GUARD = "hg_metasec_guard";
     private static final String K_PENDING = "risky_pending";
     private static final String K_DISABLED = "sign_disabled";
+    /**
+     * 停用哨兵的版本戳：记录「停用当时」的 app versionCode。
+     * 只有 记录 vc >= 当前 vc 才算停用；升级后自动复位（线上 2.1.6.4 的坑：
+     * 32 位机 :signer 子进程 native SIGSEGV 两次 → 落盘停用 → 之后所有版本都走
+     * builtin 链(Medusa 652B) → 网关 200 空体，且没有任何路径能复位）。
+     */
+    private static final String K_DISABLED_VC = "sign_disabled_vc";
+    /** 主进程 native 签名段「消失」累计次数（跨启动），第 2 次才落盘停用。 */
+    private static final String K_CRASH_COUNT = "sign_crash_count";
+    /** 上次运行过的 versionCode：启动时比对，发现升级就清哨兵。 */
+    private static final String K_LAST_VC = "last_run_vc";
     private static volatile Boolean signDisabledCache = null;
 
 
@@ -102,7 +113,22 @@ public final class MetasecSigner {
         }
     }
 
-    /** 本机是否已被判定「metasec 会杀进程」。为 true 时所有签名入口都必须绕开。 */
+    /** 当前 app（本包，非 metasec 伪装的官方版）versionCode；取不到返回 0。 */
+    public static int appVersionCode() {
+        try {
+            return com.houg.tv.BuildConfig.VERSION_CODE;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * 本机是否已被判定「metasec 会杀进程」。为 true 时所有签名入口都必须绕开。
+     *
+     * <p>停用是**带版本戳**的：只有 落盘 vc >= 当前 vc 才算停用。当前版本号更高
+     * （用户升级了）说明当初那条崩溃路径可能已被修掉，自动清哨兵并返回 false，
+     * 否则 2.1.6.4 那种「一次崩 → 永久 builtin(652B) → 200 空体」永远治不好。
+     */
     public static boolean signDisabled() {
         Boolean c = signDisabledCache;
         if (c != null) return c.booleanValue();
@@ -110,6 +136,24 @@ public final class MetasecSigner {
         try {
             android.content.SharedPreferences sp = guardPref();
             v = sp != null && sp.getBoolean(K_DISABLED, false);
+            if (v) {
+                int nowVc = appVersionCode();
+                int oldVc = sp.getInt(K_DISABLED_VC, 0);
+                if (nowVc > 0 && oldVc < nowVc) {
+                    // 升级自愈：旧版本留下的停用标记不再适用（老哨兵没有版本戳时 oldVc=0，同样放行）。
+                    v = false;
+                    signDisabledCache = Boolean.FALSE;
+                    hardUnsupported = false;
+                    if (!ISO_MODE) {
+                        try {
+                            sp.edit().remove(K_DISABLED).remove(K_DISABLED_VC).commit();
+                        } catch (Throwable ignore) {
+                        }
+                    }
+                    log("HgSignSentinel action=auto-clear oldVc=" + oldVc + " nowVc=" + nowVc);
+                    return false;
+                }
+            }
         } catch (Throwable ignore) {
         }
         signDisabledCache = Boolean.valueOf(v);
@@ -133,7 +177,8 @@ public final class MetasecSigner {
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp == null) return;
-            sp.edit().remove(K_PENDING).commit();
+            // 走完说明这条路径本身是能用的（上次死亡属偶发），崩溃计数一并清零。
+            sp.edit().remove(K_PENDING).remove(K_CRASH_COUNT).commit();
         } catch (Throwable ignore) {
         }
     }
@@ -263,21 +308,45 @@ public final class MetasecSigner {
         return b32;
     }
 
+    /** 本进程本次会话否决 metasec：第一次死亡只做会话级规避（不落盘），第 2 次才停用。 */
+    private static volatile boolean sessionVeto = false;
+
+    /** 本次会话是否已否决 metasec（第一次死亡后为 true，进程重启自动失效）。 */
+    public static boolean sessionVetoed() {
+        return sessionVeto;
+    }
+
+    /** 第一次死亡：只做会话内规避 + 留证，绝不落盘（下次启动还会再试一次）。 */
+    public static void vetoThisSession(String why) {
+        sessionVeto = true;
+        log("HgSignSentinel action=session-veto reason=" + why);
+    }
+
     /** 由主进程调用：本机判定 metasec 必崩，落盘停用（跨启动生效）。 */
     public static void disableOnThisDevice(String why) {
+        int vc = appVersionCode();
         signDisabledCache = Boolean.TRUE;
         hardUnsupported = true;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp != null) {
-                sp.edit().remove(K_PENDING).putBoolean(K_DISABLED, true).commit();
+                sp.edit().remove(K_PENDING)
+                        .putBoolean(K_DISABLED, true)
+                        .putInt(K_DISABLED_VC, vc)
+                        .commit();
             }
         } catch (Throwable ignore) {
         }
-        log("SIGN-DISABLED " + why + "，本机永久停用 metasec");
+        log("HgSignSentinel action=disable vc=" + vc + " reason=" + why);
     }
 
-    /** 启动时调用：上个进程若死在 native 签名段，就地停用 metasec 并在日志里留证。 */
+    /**
+     * 启动时调用：上个进程若死在 native 签名段，按「第几次」决定处置。
+     *
+     * <p>第 1 次只做会话级规避（sessionVeto + 本进程 hardUnsupported），不动 prefs 里的
+     * 停用标记——偶发崩溃不该让整台设备永久降级到 builtin 链（Medusa 652B → 200 空体）。
+     * 第 2 次才落盘停用，且写入带当前 versionCode，升级后自动复位。
+     */
     public static void recoverFromCrash(Context ctx) {
         try {
             if (ctx != null && appContextRef == null) appContextRef = ctx.getApplicationContext();
@@ -285,13 +354,70 @@ public final class MetasecSigner {
             if (sp == null) return;
             String pending = sp.getString(K_PENDING, null);
             if (pending == null) return;
-            sp.edit().remove(K_PENDING).putBoolean(K_DISABLED, true).commit();
-            signDisabledCache = Boolean.TRUE;
-            hardUnsupported = true;
-            log("SIGN-DISABLED 上次进程消失在 native 签名段（" + pending + "），本机永久停用 metasec");
+            int n = sp.getInt(K_CRASH_COUNT, 0) + 1;
+            sp.edit().remove(K_PENDING).putInt(K_CRASH_COUNT, n).commit();
+            if (n >= CRASH_LIMIT) {
+                disableOnThisDevice("主进程 native 签名段连续 " + n + " 次消失（" + pending + "）");
+            } else {
+                // 本次进程内规避：不再碰 native，取流直接走自研链，等下次启动再看。
+                hardUnsupported = true;
+                vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending);
+            }
         } catch (Throwable ignore) {
         }
     }
+
+    /**
+     * 显式复位哨兵：清停用标记、版本戳、待办标记、进程内缓存/否决。
+     *
+     * <p>调用场景：版本升级（见 {@link #onUpgradeCheck}）、人工排查、以及「想再给
+     * metasec 一次机会」的运维入口。之前全仓库没有任何清除 K_DISABLED 的路径，
+     * 一次落盘就等于这台设备永久 builtin（线上 2.1.6.4 的根因）。
+     */
+    public static void clearSentinel(String why) {
+        signDisabledCache = Boolean.FALSE;
+        hardUnsupported = false;
+        sessionVeto = false;
+        try {
+            android.content.SharedPreferences sp = guardPref();
+            if (sp != null) {
+                sp.edit().remove(K_DISABLED)
+                        .remove(K_DISABLED_VC)
+                        .remove(K_PENDING)
+                        .remove(K_CRASH_COUNT)
+                        .commit();
+            }
+        } catch (Throwable ignore) {
+        }
+        log("HgSignSentinel action=clear reason=" + why);
+    }
+
+    /**
+     * 启动钩子：当前 versionCode 高于上次运行版本号 → 视为升级，清哨兵。
+     *
+     * <p>这一步是 2.1.6.4 存量用户的唯一自愈路径：他们 prefs 里已经落了
+     * sign_disabled=true（甚至没有版本戳），不主动清就永远 supported=false。
+     */
+    public static void onUpgradeCheck(Context ctx) {
+        try {
+            if (ctx != null && appContextRef == null) appContextRef = ctx.getApplicationContext();
+            android.content.SharedPreferences sp = guardPref();
+            if (sp == null) return;
+            int nowVc = appVersionCode();
+            int lastVc = sp.getInt(K_LAST_VC, 0);
+            if (nowVc > 0 && nowVc > lastVc) {
+                clearSentinel("upgrade");
+                log("HgSignSentinel action=upgrade oldVc=" + lastVc + " nowVc=" + nowVc);
+            }
+            if (nowVc > 0 && nowVc != lastVc) {
+                sp.edit().putInt(K_LAST_VC, nowVc).commit();
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 主进程 native 签名段「消失」的次数上限：第 2 次才落盘停用。 */
+    private static final int CRASH_LIMIT = 2;
 
     public static String initError() {
         String e = initError;
@@ -448,6 +574,12 @@ public final class MetasecSigner {
         if (SIGN_IN_SUBPROCESS_ONLY && !inSignerProcess()) {
             initError = "init suppressed in main process (SIGN_IN_SUBPROCESS_ONLY)";
             log("HgIso deny call=init reason=subprocess-only");
+            return false;
+        }
+        // 本次会话已死过一次（sessionVeto）：同样不碰 native，等下次启动再试。
+        if (sessionVeto) {
+            hardUnsupported = true;
+            log("HgSignSentinel action=skip-init reason=session-veto");
             return false;
         }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
@@ -620,7 +752,7 @@ public final class MetasecSigner {
      * 失败返回 null（上层回退自研）。
      */
     public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
-        if (signDisabled()) return null;
+        if (signDisabled() || sessionVeto) return null;
         // 最后一道闸：主进程直连 native 是本机唯一的「点播放就闪退」来源。
         // 任何绕过 MetasecIso 的调用都在这里被打回，只留 logcat/AppLog 证据。
         if (SIGN_IN_SUBPROCESS_ONLY && !inSignerProcess()) {
@@ -1176,6 +1308,7 @@ public final class MetasecSigner {
     /** 只让启动/初始化/身份变更加进 AppLog，签名探测明细仅留 logcat。 */
     private static boolean critical(String s) {
         return s.startsWith("INIT DONE") || s.startsWith("init FAIL")
+                || s.startsWith("HgSignSentinel")
                 || s.startsWith("SIGN-DISABLED")
                 || s.startsWith("MSManagerUtils.init=") || s.startsWith("IDENTITY ")
                 || s.startsWith("[READY]") || s.startsWith("[EV]") || s.startsWith("[BLOB]")
