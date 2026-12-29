@@ -1890,6 +1890,9 @@ public final class MetasecSigner {
                 // 护栏三件套（HgIso/HgAbi/HgPairsGate）必须进 applog.txt：现场只拿得到
                 // 用户上传的日志文件，logcat 是拿不到的；这三行就是「崩在哪个分支」的答案。
                 || s.startsWith("HgIso") || s.startsWith("HgAbi") || s.startsWith("HgPairsGate")
+                // P0 预算护栏（retry-budget-audit.md）：HG_BUDGET 行是"预算耗尽后走了哪条兜底、
+                // 空体/业务错/跳过各几次"的现场答案，必须进 applog.txt 才能验证反而。
+                || s.startsWith("HG_BUDGET")
                 || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto");
     }
 
