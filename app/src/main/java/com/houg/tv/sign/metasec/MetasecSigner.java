@@ -1248,6 +1248,9 @@ public final class MetasecSigner {
             apListReady = true;
             apListReadyElapsed = System.currentTimeMillis() - initAnchorMs;
             log("[READY] apListReady=true immediately after init (shouldCollectApList=false)");
+            // 就绪判定翻转的这一刻立刻落盘：主进程的 isApListReady() 只看这个文件，
+            // 晚一个 binder 往返才写，首播那次仍会读到 false 而白白走 builtin。
+            publishApReady(true, "init-done");
             initError = null;
             stageLog = stages.toString();
             log("INIT DONE " + stageLog + " sdk=" + sdkVersion);
@@ -1960,7 +1963,11 @@ public final class MetasecSigner {
                 // legacy 兜底成败只认这一行（现场只拿得到 applog.txt，logcat 取不到）
                 || s.startsWith("HG_LEGACY")
                 // 取流预算/兜底/硬闸汇总（fix/budget-p0）
-                || s.startsWith("HG_BUDGET");
+                || s.startsWith("HG_BUDGET")
+                // AP 就绪状态的跨进程落盘（fix/aplist-ready）：子进程写 files/.msdata/ap_ready
+                // 的每一次成功/失败都必须能在 applog.txt 里看到，否则「开关为什么走了 builtin」
+                // 现场无从还原（主进程只拿得到日志文件，没有 logcat）。
+                || s.startsWith("HgApReady");
     }
 
     /**
@@ -2115,8 +2122,198 @@ public final class MetasecSigner {
         return signBeforeReady.get();
     }
 
+    // ------------------------------------------------------------ AP 就绪状态：跨进程发布
+    // 问题（2026-12-30）：init/sign 只发生在 :signer 子进程（init() 与 sign() 都被
+    // SIGN_IN_SUBPROCESS_ONLY 挡在主进程外），主进程的 apListReady 字段**结构性恒 false**。
+    // 于是任何「读 isApListReady() 决定这次要不要用 metasec」的开关（HG_APLIST_BUILTIN_FIRST）
+    // 在主进程里都等于永久关掉 metasec —— 为了修 pairs=5 干脆不用 metasec，这不是修，是放弃。
+    //
+    // 做法：子进程把就绪判定结果落成 files/.msdata/ap_ready，内容一行 "时间戳|值"（如
+    // "1751268000000|1"）；主进程只读、不写。为什么是文件而不是 prefs 或 binder：
+    //   · SharedPreferences 跨进程不安全（MODE_MULTI_PROCESS 早已废弃），子进程写主进程读会互相踩；
+    //   · binder 要 bind :signer，等于在取流预算里插一次可能 2s 的等待，本任务明令不许阻塞；
+    //   · 单文件 + 同目录 rename 是原子的：读到的要么是上一版完整内容，要么是这一版完整内容。
+    // 失败一律吞掉：状态文件只是观测手段，写不出来最多让主进程继续以为「未就绪」，
+    // 绝不能让一次 IO 异常影响签名/取流。
+
+    /** 状态文件目录（相对 filesDir；主/子进程共享同一个 app data 目录）。 */
+    private static final String DIR_MSDATA = ".msdata";
+    /** 状态文件名。内容 "&lt;写盘毫秒时间戳&gt;|&lt;1=就绪 / 0=未就绪&gt;"。 */
+    private static final String F_AP_READY = "ap_ready";
+    /**
+     * 状态保鲜期：值=1 且写盘时间超过这个窗口没刷新过，一律当无效（按未就绪处理）。
+     *
+     * <p>为什么必须有时效：子进程被回收、本机后来被停用之后，文件还躺在那里；主进程
+     * 若无条件信任，等于拿一份可能几天前的结论决定这次要不要用 metasec。子进程每次
+     * 回 MSG_SIGN / MSG_STATE 都顺手刷新时间戳（{@link #AP_READY_REFRESH_MS} 节流），
+     * 只要 :signer 还活着就不会过期。
+     */
+    public static final long AP_READY_FILE_FRESH_MS = 10L * 60_000L;
+    /** 子进程刷新节流：60s 内只重写一次，避免 150ms 一次的等 AP 轮询变成写盘风暴。 */
+    private static final long AP_READY_REFRESH_MS = 60_000L;
+    /** 主进程读盘缓存：500ms 内不重复读（一条取流里 isApListReady 会被连调好几次）。 */
+    private static final long AP_READY_READ_CACHE_MS = 500L;
+    /** 最近一次读盘结果：0=无效/过期/不存在，1=就绪。 */
+    private static volatile int apReadyFileState = 0;
+    /** 最近一次读盘时刻（配 {@link #AP_READY_READ_CACHE_MS} 做缓存）。 */
+    private static volatile long apReadyFileReadAt = 0L;
+
+    /** 状态文件句柄；取不到 filesDir 时返回 null（整体降级为「没有跨进程观测」）。 */
+    private static java.io.File apReadyFile() {
+        try {
+            Context c = appContextRef;
+            if (c == null) {
+                try {
+                    c = com.houg.tv.App.INSTANCE.getInstance();
+                } catch (Throwable ignore) {
+                }
+            }
+            if (c == null) return null;
+            return new java.io.File(new java.io.File(c.getFilesDir(), DIR_MSDATA), F_AP_READY);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 子进程侧：把「AP 列表就绪」的当前判定落盘（原子写：临时文件 + rename）。
+     *
+     * <p>只在 {@code :signer} 里写 —— 主进程里 init/sign 根本不会跑，它写出来的「就绪」
+     * 是无源之水，回读等于自证。
+     *
+     * <p>{@code ready=false} 也照写：子进程刚断言过未就绪，主进程就该看到这个更新的结论，
+     * 而不是继续相信十分钟前那份 1。
+     *
+     * @param ready 当前判定（传 true 时必须与 {@link #apListReady} 一致，本方法会再确认一次）
+     * @param why   写盘原因，进日志（init-done / sign / state，方便对时序）
+     */
+    private static void publishApReady(boolean ready, String why) {
+        try {
+            if (!inSignerProcess()) return;
+            if (ready && !apListReady) return;
+            long now = System.currentTimeMillis();
+            java.io.File f = apReadyFile();
+            if (f == null) return;
+            // 节流：同一进程内 60s 一次；但「1 覆盖成 0 / 0 覆盖成 1」这种值变化必须立刻写。
+            if (f.exists() && !valueChanged(f, ready) && now - f.lastModified() < AP_READY_REFRESH_MS) {
+                return;
+            }
+            java.io.File dir = f.getParentFile();
+            if (dir != null && !dir.exists() && !dir.mkdirs() && !dir.exists()) return;
+            byte[] payload = (now + "|" + (ready ? "1" : "0")).getBytes("UTF-8");
+            java.io.File tmp = new java.io.File(dir, F_AP_READY + ".tmp");
+            java.io.FileOutputStream out = new java.io.FileOutputStream(tmp, false);
+            try {
+                out.write(payload);
+                out.flush();
+                try {
+                    out.getFD().sync();
+                } catch (Throwable ignore) {
+                }
+            } finally {
+                out.close();
+            }
+            if (!tmp.renameTo(f)) {
+                // rename 失败（个别 ROM 的限制）：退化成直接覆写，最坏读到半个值——
+                // 解析失败即当未就绪，不会误判成就绪。
+                java.io.FileOutputStream out2 = new java.io.FileOutputStream(f, false);
+                try {
+                    out2.write(payload);
+                    out2.flush();
+                } finally {
+                    out2.close();
+                }
+                tmp.delete();
+            }
+            log("HgApReady ready=" + ready + " why=" + why + " ts=" + now);
+        } catch (Throwable ignore) {
+            // 写不出来不影响主流程：主进程继续读到「未就绪」，行为等价于改动前。
+        }
+    }
+
+    /** 盘上那份值的「1/0」与本次要写的值不同吗（不同就必须立刻写，跳过节流）。 */
+    private static boolean valueChanged(java.io.File f, boolean ready) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            try {
+                byte[] buf = new byte[64];
+                int n = in.read(buf);
+                if (n <= 0) return true;
+                String s = new String(buf, 0, n, "UTF-8").trim();
+                int bar = s.indexOf('|');
+                if (bar < 0) return true;
+                boolean had = "1".equals(s.substring(bar + 1).trim());
+                return had != ready;
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /**
+     * 子进程侧入口（供 {@code SignerService} 每次回包时调用）：刷新落盘状态的时效。
+     *
+     * <p>60s 节流，值没变就只更新时间戳；不阻塞、不抛异常。
+     */
+    public static void refreshApReadyFile(String why) {
+        publishApReady(apListReady, why);
+    }
+
+    /** 主进程侧：读子进程落盘的状态；1=就绪（且仍在保鲜期内），0=其它一切情况。 */
+    private static int readApReadyFile() {
+        long now = System.currentTimeMillis();
+        if (now - apReadyFileReadAt < AP_READY_READ_CACHE_MS) return apReadyFileState;
+        int st = 0;
+        try {
+            java.io.File f = apReadyFile();
+            if (f != null && f.exists() && f.length() > 0 && f.length() <= 128L) {
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                try {
+                    byte[] buf = new byte[128];
+                    int n = in.read(buf);
+                    if (n > 0) {
+                        String s = new String(buf, 0, n, "UTF-8").trim();
+                        int bar = s.indexOf('|');
+                        if (bar > 0 && bar + 1 < s.length()) {
+                            long ts = Long.parseLong(s.substring(0, bar).trim());
+                            boolean val = "1".equals(s.substring(bar + 1).trim());
+                            // 未来时间戳（改过系统时钟）只容忍 60s，避免一个坏值长期生效。
+                            if (val && ts > 0L && now - ts <= AP_READY_FILE_FRESH_MS
+                                    && ts <= now + 60_000L) {
+                                st = 1;
+                            }
+                        }
+                    }
+                } finally {
+                    in.close();
+                }
+            }
+        } catch (Throwable ignore) {
+            st = 0;
+        }
+        apReadyFileState = st;
+        apReadyFileReadAt = now;
+        return st;
+    }
+
+    /**
+     * AP 列表是否就绪。<b>签名不变</b>（调用点一行不用改）：先看本进程字段，为 false 再读
+     * {@code files/.msdata/ap_ready}（子进程写，10 分钟保鲜）。
+     *
+     * <p>:signer 进程里第一条就命中，与改动前逐字节等价；主进程靠第二条才能观测到子进程
+     * 里的采集结果 —— 这正是 HG_APLIST_BUILTIN_FIRST 语义正确的前提。
+     */
     public static boolean isApListReady() {
-        return apListReady;
+        if (apListReady) return true;
+        return readApReadyFile() == 1;
+    }
+
+    /** 就绪状态的来源：{@code proc}（本进程字段）/ {@code file}（子进程落盘）/ {@code none}。 */
+    public static String apListReadySrc() {
+        if (apListReady) return "proc";
+        return readApReadyFile() == 1 ? "file" : "none";
     }
 
     public static long apListReadyElapsed() {

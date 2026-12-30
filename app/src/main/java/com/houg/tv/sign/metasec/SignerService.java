@@ -72,6 +72,9 @@ public class SignerService extends Service {
                     out.putBoolean(K_READY, MetasecSigner.ready());
                     out.putBoolean(K_APLIST, MetasecSigner.isApListReady());
                     out.putBoolean(K_OK, true);
+                    // 顺手刷新 files/.msdata/ap_ready 的时间戳（60s 节流、不阻塞）：
+                    // 主进程的跨进程观测靠「值 + 时效」，只要本进程活着状态就不该过期。
+                    MetasecSigner.refreshApReadyFile("state");
                     reply(msg, MSG_STATE, out);
                 }
             }
@@ -115,6 +118,9 @@ public class SignerService extends Service {
             logIdentity(url);
             out.putBoolean(K_READY, MetasecSigner.ready());
             out.putBoolean(K_APLIST, MetasecSigner.isApListReady());
+            // init 成功那一刻 MetasecSigner 已强制写过一次 ap_ready；这里补一次带节流的刷新，
+            // 覆盖「本次 init 失败 / 尚未就绪」的结论，也把时间戳顶到最近一次 binder 往返。
+            MetasecSigner.refreshApReadyFile("sign");
             if (url == null) {
                 // 预热/轮询：只跑 init，不签名。
                 out.putBoolean(K_OK, false);
