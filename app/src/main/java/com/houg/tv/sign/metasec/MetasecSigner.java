@@ -1956,7 +1956,11 @@ public final class MetasecSigner {
                 // 现场证据，必须进 applog.txt。
                 || s.startsWith("HgIs64")
                 // UA 对拍日志（同 RealDeviceFields，前缀 HgUa）：UA 与 query 是否同源一眼可见。
-                || s.startsWith("HgUa");
+                || s.startsWith("HgUa")
+                // legacy 兜底成败只认这一行（现场只拿得到 applog.txt，logcat 取不到）
+                || s.startsWith("HG_LEGACY")
+                // 取流预算/兜底/硬闸汇总（fix/budget-p0）
+                || s.startsWith("HG_BUDGET");
     }
 
     /**
