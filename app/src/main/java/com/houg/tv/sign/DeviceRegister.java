@@ -166,20 +166,32 @@ public final class DeviceRegister {
          * （HTTP 200 + Content-Length 0，业务层根本没执行）。
          */
         public final String klinkEgdi;     // 可能为空（旧版本身份无此字段）
+        /** 本次身份注册时上报的 cdid（客户端设备 UUID），必须与该 did 配对使用。 */
+        public final String cdid;          // 可能为空（旧版遗留）
+        /** 身份的出生/首次注册时间戳（ms），用于计算「已养时长」；未知为 0。 */
+        public final long bornAt;
         public final boolean alreadyRegistered;
 
         Result(String deviceId, String installId, String deviceToken,
                String cookieHeader, boolean alreadyRegistered) {
-            this(deviceId, installId, deviceToken, cookieHeader, "", alreadyRegistered);
+            this(deviceId, installId, deviceToken, cookieHeader, "", "", 0L, alreadyRegistered);
         }
 
         Result(String deviceId, String installId, String deviceToken,
                String cookieHeader, String klinkEgdi, boolean alreadyRegistered) {
+            this(deviceId, installId, deviceToken, cookieHeader, klinkEgdi, "", 0L, alreadyRegistered);
+        }
+
+        Result(String deviceId, String installId, String deviceToken,
+               String cookieHeader, String klinkEgdi, String cdid, long bornAt,
+               boolean alreadyRegistered) {
             this.deviceId = deviceId;
             this.installId = installId;
             this.deviceToken = deviceToken;
             this.cookieHeader = cookieHeader;
             this.klinkEgdi = klinkEgdi == null ? "" : klinkEgdi;
+            this.cdid = cdid == null ? "" : cdid;
+            this.bornAt = bornAt;
             this.alreadyRegistered = alreadyRegistered;
         }
     }
@@ -214,11 +226,15 @@ public final class DeviceRegister {
         return r == null ? "" : r.cookieHeader;
     }
 
-    /** 注册时使用的 cdid（客户端设备 UUID）。HGTV 的业务 query 白名单里有它，必须随请求带上。 */
+    /** 当前身份配对的 cdid（注册时上报的 UUID）：优先取当前 Result 自带 cdid，绝不用别的身份的 cdid。 */
     public static String cdid() {
         Context ctx = appContext;
         if (ctx == null) return "";
         try {
+            Result r = load();
+            if (r != null && !r.cdid.isEmpty()) return r.cdid;
+            String saved = prefs().getString("registered-cdid", "");
+            if (!saved.isEmpty()) return saved;
             return prefs().getString("cdid", "");
         } catch (Throwable t) {
             return "";
@@ -473,7 +489,8 @@ public final class DeviceRegister {
             String token = jo.optString("device_token", "");
             // klink_egdi 与 device_id 一一绑定，必须随身份一起持久化，取流 query 要用它。
             String klink = jo.optString("klink_egdi", "");
-            return new Result(dev, iid, token, cookieHeader(resp), klink, false);
+            return new Result(dev, iid, token, cookieHeader(resp), klink,
+                    header.optString("cdid", ""), System.currentTimeMillis(), false);
         } finally {
             resp.close();
         }
@@ -518,30 +535,18 @@ public final class DeviceRegister {
         String iid = p.getString("registered-install-id", "");
         if (dev.isEmpty() || iid.isEmpty()) return null;
         long savedAt = p.getLong("registered-time", 0L);
-        if (savedAt <= 0L || System.currentTimeMillis() - savedAt > IDENTITY_TTL_MS) {
-            // 旧版本没有 registered-time，或身份已超期：服务端可能已把该 device_id 判废
-            // （旧身份全 200 空 body，卸载重装即恢复），弃用并自动换新。
-            String reason = savedAt <= 0L
-                    ? "旧版本遗留（无注册时间）"
-                    : "已使用 " + (System.currentTimeMillis() - savedAt) / (24 * 60 * 60 * 1000L) + " 天";
-            AppLog.INSTANCE.d("DeviceRegister", "设备身份超期，自动换新：" + reason);
-            clearIdentity();
-            return null;
-        }
+        String cdid = p.getString("registered-cdid", "");
+        if (cdid.isEmpty()) cdid = p.getString("cdid", "");
+        // 2.1.7.3：永不因「满 7 天」或「缺 klink_egdi」销毁当前身份。
+        // 实测：1154h(48 天) 的备用身份第一枪 metasec 就出 4550B，切过去 1 秒后因旧槽无 klink
+        // 被这里 clearIdentity() 清成未注册 → 重新注册 0h 新身份 → 全 200 空体。
+        // klink 为空就不带 klink_egdi（网关并不要求必填，ufvtl1e5uf 无 klink 7/7 成功），
+        // 老身份只要不被自动清掉，就还有出流机会。
         Result r = new Result(dev, iid,
                 p.getString("registered-token", ""),
                 p.getString("registered-cookie", ""),
-                p.getString("registered-klink-egdi", ""), true);
-        // 旧版本身份（升级用户）没有 klink_egdi：网关将其判为“不完整设备”
-        // 直接 200 空体，且不会在后续请求里补发。弃用并自动换新身份，
-        // 换取带 klink_egdi 的完整注册响应（与 did 一一配对）。
-        // 注意：只能清掉当前身份与客户端特征，不能 clear() 整个 prefs，
-        // 否则连同备用身份池一起抹掉（那会让「切备用身份」永远无池可用）。
-        if (r.klinkEgdi.isEmpty()) {
-            AppLog.INSTANCE.d("DeviceRegister", "设备身份缺 klink_egdi（旧版本遗留），自动换新");
-            clearIdentity();
-            return null;
-        }
+                p.getString("registered-klink-egdi", ""),
+                cdid, savedAt, true);
         cached = r;
         return r;
     }
@@ -587,17 +592,33 @@ public final class DeviceRegister {
     }
 
     private static void save(Result r) {
-        cached = r;
+        long now = System.currentTimeMillis();
+        long born = r.bornAt > 0L ? r.bornAt : now;
+        save(r, born);
+    }
+
+    private static void save(Result r, long bornAt) {
+        long born = bornAt > 0L ? bornAt : (r.bornAt > 0L ? r.bornAt : System.currentTimeMillis());
+        Result stored = r.bornAt == born ? r
+                : new Result(r.deviceId, r.installId, r.deviceToken, r.cookieHeader,
+                        r.klinkEgdi, r.cdid, born, r.alreadyRegistered);
+        cached = stored;
         Context ctx = appContext;
         if (ctx == null) return;
-        prefs().edit()
-                .putString("registered-device-id", r.deviceId)
-                .putString("registered-install-id", r.installId)
-                .putString("registered-token", r.deviceToken)
-                .putString("registered-cookie", r.cookieHeader)
-                .putString("registered-klink-egdi", r.klinkEgdi)
-                .putLong("registered-time", System.currentTimeMillis())
-                .apply();
+        SharedPreferences.Editor e = prefs().edit()
+                .putString("registered-device-id", stored.deviceId)
+                .putString("registered-install-id", stored.installId)
+                .putString("registered-token", stored.deviceToken)
+                .putString("registered-cookie", stored.cookieHeader)
+                .putString("registered-klink-egdi", stored.klinkEgdi)
+                .putLong("registered-time", born);
+        if (!stored.cdid.isEmpty()) {
+            e.putString("registered-cdid", stored.cdid);
+            e.putString("cdid", stored.cdid);
+        } else {
+            e.remove("registered-cdid").remove("cdid");
+        }
+        e.apply();
     }
 
     private static SharedPreferences prefs() {
@@ -608,11 +629,14 @@ public final class DeviceRegister {
 
     /* ==================== 备用身份池（对齐 HGTV 1.3.6.2 的备用设备） ==================== */
 
-    /** 备用身份个数上限。 */
-    private static final int BACKUP_MAX = 2;
+    /** 备用身份个数上限（2.1.7.3 扩到 8：轮换时不丢老身份，替换下来的身份循环回填）。 */
+    private static final int BACKUP_MAX = 8;
 
-    /** 备用身份有效期：超过即丢弃（服务端会周期性判废旧身份）。 */
-    private static final long BACKUP_TTL_MS = 7L * 24 * 60 * 60 * 1000;
+    /** 备用槽的有效期上限仅用于清理空槽；老备用身份实测 48 天仍能出流，不再按 7 天 TTL 丢弃。 */
+    private static final long BACKUP_TTL_MS = 365L * 24 * 60 * 60 * 1000;
+
+    /** 某身份被判全空（27 次 200 空体）后的冷却时长：6 小时内不再优先切回它。 */
+    private static final long BURN_COOLDOWN_MS = 6L * 60 * 60 * 1000;
 
     /** 两次预注册之间的最小间隔，避免频繁打注册接口触发风控。 */
     private static final long REFILL_COOLDOWN_MS = 10L * 60 * 1000;
@@ -650,84 +674,118 @@ public final class DeviceRegister {
      * 直接换 device_id/iid/Cookie。成功返回 true；没有可用备用身份返回 false。
      */
     public static boolean switchToBackup() {
+        return switchInternal(0L);
+    }
+
+    public static boolean switchToAgedBackup(long minAgeMs) {
+        return switchInternal(minAgeMs);
+    }
+
+    /** 标记某个 did 近期（6h）已被服务端判空，轮换时跳过它。 */
+    public static void markBurned(String did) {
+        if (did == null || did.isEmpty()) return;
+        SharedPreferences p = poolPrefs();
+        if (p == null) return;
         synchronized (LOCK) {
-            SharedPreferences p = poolPrefs();
-            if (p == null) return false;
-            long now = System.currentTimeMillis();
             for (int i = 0; i < BACKUP_MAX; i++) {
-                String dev = p.getString(slot(i, "d"), "");
-                String iid = p.getString(slot(i, "i"), "");
-                long t = p.getLong(slot(i, "t"), 0L);
-                if (dev.isEmpty() || iid.isEmpty() || t <= 0L || now - t > BACKUP_TTL_MS) {
-                    // 过期槽必须回收：storeBackup 只看「d 非空」，backupCount 却按 TTL 算，
-                    // 槽不清理就会「池满但可用为 0」，预注册永远被 maybeRefillBackupsAsync
-                    // 的 `backupCount() >= BACKUP_MAX` 挡掉（IDENTITY_POOL.md 漏点 2）。
-                    if (!dev.isEmpty()) {
-                        p.edit().remove(slot(i, "d")).remove(slot(i, "i"))
-                                .remove(slot(i, "c")).remove(slot(i, "t"))
-                                .remove(slot(i, "k")).apply();
-                    }
-                    continue;
+                if (did.equals(p.getString(slot(i, "d"), ""))) {
+                    p.edit().putLong(slot(i, "b"), System.currentTimeMillis()).apply();
                 }
-                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""),
-                        p.getString(slot(i, "k"), ""), true));
-                p.edit()
-                        .remove(slot(i, "d")).remove(slot(i, "i"))
-                        .remove(slot(i, "c")).remove(slot(i, "t"))
-                        .remove(slot(i, "k"))
-                        .apply();
-                AppLog.INSTANCE.d("DeviceRegister", "切到备用身份 device_id=" + dev
-                        + "（剩余备用 " + backupCount() + " 个）");
-                return true;
             }
-            return false;
         }
     }
 
+    private static boolean isBurned(SharedPreferences p, int i, long now) {
+        long b = p.getLong(slot(i, "b"), 0L);
+        return b > 0L && now - b < BURN_COOLDOWN_MS;
+    }
+
     /**
-     * 后台补一个备用身份（不改变当前身份）。
-     *
-     * <p>由取流成功路径触发：池不满、距上次预注册超过 [REFILL_COOLDOWN_MS] 时才动，
-     * 守护线程执行，失败静默（不影响播放）。
+     * 轮换身份核心（2.1.7.3）：
+     * ① 优先挑未在退避期、年龄达标的备用身份（带 klink 的优先，年龄大的优先）；
+     * ② 切走前把**当前身份原封不动放回**腾出来的槽（保留它的 bornAt 年龄、cdid、klink），
+     *    池子只换不减 —— 旧实现把老身份删掉导致池子 2→0 永久枯竭；
+     * ③ 刚被判全空的旧当前身份在槽里标记 6h 冷却，下一轮不会再被挑回来。
      */
-    /**
-     * 切到「已养熟」的备用身份（年龄 ≥ [minAgeMs]）。
-     *
-     * <p>2026-12-04 起服务端对新注册身份一律回 200 空 body，新身份等于死身份；
-     * 只有注册了一段时间的身份才可能被放行。所以轮换只允许切老的备用身份，
-     * 绝不新注册（那只会把用户推进「必空」状态，2.3.7 全量崩的机制）。
-     *
-     * @return true 表示已切换；false 表示池里没有养熟的备用身份
-     */
-    public static boolean switchToAgedBackup(long minAgeMs) {
+    private static boolean switchInternal(long minAgeMs) {
         synchronized (LOCK) {
             SharedPreferences p = poolPrefs();
             if (p == null) return false;
             long now = System.currentTimeMillis();
+            int best = -1;
+            boolean bestHasKlink = false;
+            long bestAge = -1L;
             for (int i = 0; i < BACKUP_MAX; i++) {
                 String dev = p.getString(slot(i, "d"), "");
                 String iid = p.getString(slot(i, "i"), "");
                 long t = p.getLong(slot(i, "t"), 0L);
-                if (dev.isEmpty() || iid.isEmpty() || t <= 0L) continue;
+                if (dev.isEmpty() || iid.isEmpty()) continue;
+                if (t <= 0L) t = now;
                 long age = now - t;
                 if (age < minAgeMs) continue;
-                save(new Result(dev, iid, "", p.getString(slot(i, "c"), ""),
-                        p.getString(slot(i, "k"), ""), true));
-                p.edit()
-                        .remove(slot(i, "d")).remove(slot(i, "i"))
-                        .remove(slot(i, "c")).remove(slot(i, "t"))
-                        .remove(slot(i, "k"))
-                        .apply();
-                AppLog.INSTANCE.d("DeviceRegister", "切到已养熟的备用身份 device_id=" + dev
-                        + "（已养 " + (age / 3600000L) + " 小时），剩余备用 " + backupCount() + " 个");
-                return true;
+                if (isBurned(p, i, now)) continue;
+                boolean hk = !p.getString(slot(i, "k"), "").isEmpty();
+                if (best < 0
+                        || (hk && !bestHasKlink)
+                        || (hk == bestHasKlink && age > bestAge)) {
+                    best = i;
+                    bestHasKlink = hk;
+                    bestAge = age;
+                }
             }
-            return false;
+            if (best < 0) return false;
+
+            Result cur = load();
+            String curDid = cur == null ? "" : cur.deviceId;
+            // 找槽里被选中的身份
+            String dev = p.getString(slot(best, "d"), "");
+            if (dev.equals(curDid)) return false;
+
+            String iid = p.getString(slot(best, "i"), "");
+            String cookie = p.getString(slot(best, "c"), "");
+            String klink = p.getString(slot(best, "k"), "");
+            String slotCdid = p.getString(slot(best, "cd"), "");
+            long t = p.getLong(slot(best, "t"), now);
+            if (t <= 0L) t = now;
+
+            // 把旧当前身份填回刚腾出来的槽
+            SharedPreferences.Editor slotEd = p.edit();
+            if (cur != null && !cur.deviceId.equals(dev) && !curDid.isEmpty()) {
+                slotEd.putString(slot(best, "d"), cur.deviceId)
+                        .putString(slot(best, "i"), cur.installId)
+                        .putString(slot(best, "c"), cur.cookieHeader)
+                        .putString(slot(best, "k"), cur.klinkEgdi)
+                        .putString(slot(best, "cd"), cur.cdid)
+                        .putLong(slot(best, "t"), cur.bornAt > 0L ? cur.bornAt : now)
+                        .putLong(slot(best, "b"), now); // 旧身份刚空过一轮，冷却 6h
+            } else {
+                slotEd.remove(slot(best, "d")).remove(slot(best, "i"))
+                        .remove(slot(best, "c")).remove(slot(best, "k"))
+                        .remove(slot(best, "cd")).remove(slot(best, "t"))
+                        .remove(slot(best, "b"));
+            }
+            slotEd.apply();
+
+            save(new Result(dev, iid, "", cookie, klink, slotCdid, t, true), t);
+            AppLog.INSTANCE.d("DeviceRegister", "切到已养熟的备用身份 device_id=" + dev
+                    + "（已养 " + ((now - t) / 3600000L) + " 小时，klink=" + (!klink.isEmpty())
+                    + "，剩余备用 " + backupCount() + " 个）");
+            return true;
         }
     }
 
+    /**
+     * 后台补备用身份（不改变当前身份）：池不满、距上次预注册超过 [REFILL_COOLDOWN_MS] 时才动。
+     */
+
     public static void maybeRefillBackupsAsync(final OkHttpClient client) {
-        if (backupCount() >= BACKUP_MAX) return;
+        maybeRefillBackupsAsync(client, 1);
+    }
+
+    /** 2.1.7.3：一次补多个空位（maxCount 限制单次注册的个数，防一次打太多风控）。 */
+    public static void maybeRefillBackupsAsync(final OkHttpClient client, final int maxCount) {
+        final int missing = BACKUP_MAX - backupCount();
+        if (missing <= 0) return;
         if (System.currentTimeMillis() - lastRefillAt < REFILL_COOLDOWN_MS) return;
         if (!REFILLING.compareAndSet(false, true)) return;
         lastRefillAt = System.currentTimeMillis();
@@ -736,20 +794,33 @@ public final class DeviceRegister {
             public void run() {
                 try {
                     Throwable last = null;
-                    for (String host : REGISTER_HOSTS) {
+                    int toFill = Math.min(missing, Math.max(1, maxCount));
+                    int filled = 0;
+                    int hostIdx = 0;
+                    for (int round = 0; filled < toFill && round < REGISTER_HOSTS.length * 2; round++) {
+                        String host = REGISTER_HOSTS[hostIdx % REGISTER_HOSTS.length];
+                        hostIdx++;
                         try {
                             Result r = doRegister(client, host + REGISTER_PATH, true);
                             if (storeBackup(r)) {
+                                filled++;
                                 AppLog.INSTANCE.d("DeviceRegister", "备用身份已预注册 device_id="
                                         + r.deviceId + "（共 " + backupCount() + " 个）");
-                                return;
                             }
                         } catch (Throwable e) {
                             last = e;
                         }
+                        try {
+                            Thread.sleep(400L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
-                    AppLog.INSTANCE.d("DeviceRegister", "备用身份预注册失败（忽略）"
-                            + (last == null ? "" : "：" + last.getMessage()));
+                    if (filled == 0) {
+                        AppLog.INSTANCE.d("DeviceRegister", "备用身份预注册失败（忽略）"
+                                + (last == null ? "" : "：" + last.getMessage()));
+                    }
                 } finally {
                     REFILLING.set(false);
                 }
@@ -764,13 +835,19 @@ public final class DeviceRegister {
         if (p == null || r == null) return false;
         synchronized (LOCK) {
             for (int i = 0; i < BACKUP_MAX; i++) {
-                if (!p.getString(slot(i, "d"), "").isEmpty()) continue;
+                String existing = p.getString(slot(i, "d"), "");
+                if (!existing.isEmpty()) {
+                    if (existing.equals(r.deviceId)) return true;
+                    continue;
+                }
                 p.edit()
                         .putString(slot(i, "d"), r.deviceId)
                         .putString(slot(i, "i"), r.installId)
                         .putString(slot(i, "c"), r.cookieHeader)
                         .putString(slot(i, "k"), r.klinkEgdi)
-                        .putLong(slot(i, "t"), System.currentTimeMillis())
+                        .putString(slot(i, "cd"), r.cdid)
+                        .putLong(slot(i, "t"), r.bornAt > 0L ? r.bornAt : System.currentTimeMillis())
+                        .remove(slot(i, "b"))
                         .apply();
                 return true;
             }

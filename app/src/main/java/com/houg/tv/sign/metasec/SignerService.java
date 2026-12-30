@@ -141,8 +141,16 @@ public class SignerService extends Service {
             // 主进程透传的身份优先：本进程 prefs 镜像可能还停在上次启动的状态。
             String pushDid = in == null ? null : in.getString(K_DID);
             String pushIid = in == null ? null : in.getString(K_IID);
-            if (pushDid != null && !pushDid.trim().isEmpty()) MetasecSigner.INJECT_DID = pushDid.trim();
-            if (pushIid != null && !pushIid.trim().isEmpty()) MetasecSigner.INJECT_IID = pushIid.trim();
+            if (pushDid != null && !pushDid.trim().isEmpty()) {
+                MetasecSigner.INJECT_DID = pushDid.trim();
+            } else {
+                MetasecSigner.INJECT_DID = null;
+            }
+            if (pushIid != null && !pushIid.trim().isEmpty()) {
+                MetasecSigner.INJECT_IID = pushIid.trim();
+            } else {
+                MetasecSigner.INJECT_IID = null;
+            }
             boolean inited = MetasecSigner.init(getApplicationContext());
             logIdentity(url);
             out.putBoolean(K_READY, MetasecSigner.ready());

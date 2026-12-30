@@ -303,92 +303,200 @@ public final class MetasecIso {
         return lastApListReady;
     }
 
+    // ==================== 常驻 binder 连接（2.1.7.3） ====================
+    // 旧实现每次 call 都 bindService + finally unbindService：Bound-only 服务一旦没有绑定，
+    // AMS 立刻销毁并杀死 :signer 进程。后果是每次取流都在冷启动 metasec（~200ms），且
+    // 进程死在 k3.a(50331649) 里留下未删的 native marker，被旧哨兵误判为 SIGSEGV 停用。
+    // 现在持有常驻 ServiceConnection：只要主进程活着且不退避，:signer 就不会被 AMS 因解绑杀掉。
+    private static final Object PERSISTENT_LOCK = new Object();
+    private static IBinder persistentBinder = null;
+    private static Messenger persistentMessenger = null;
+    private static boolean persistentBound = false;
+    private static boolean persistentConnecting = false;
+    private static boolean persistentDisconnected = false;
+    private static ServiceConnection persistentConn = null;
+
+    private static ServiceConnection persistentConnLocked(final Context app) {
+        if (persistentConn != null) return persistentConn;
+        persistentConn = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                synchronized (PERSISTENT_LOCK) {
+                    persistentBinder = service;
+                    persistentMessenger = new Messenger(service);
+                    persistentBound = true;
+                    persistentConnecting = false;
+                    persistentDisconnected = false;
+                    PERSISTENT_LOCK.notifyAll();
+                }
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                synchronized (PERSISTENT_LOCK) {
+                    persistentBinder = null;
+                    persistentMessenger = null;
+                    persistentBound = false;
+                    persistentConnecting = false;
+                    persistentDisconnected = true;
+                    PERSISTENT_LOCK.notifyAll();
+                }
+            }
+
+            @Override
+            public void onBindingDied(ComponentName name) {
+                onServiceDisconnected(name);
+            }
+
+            @Override
+            public void onNullBinding(ComponentName name) {
+                onServiceDisconnected(name);
+            }
+        };
+        return persistentConn;
+    }
+
+    private static Messenger acquireMessenger(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        synchronized (PERSISTENT_LOCK) {
+            Messenger m = persistentMessenger;
+            if (m != null && persistentBinder != null && persistentBinder.isBinderAlive()) {
+                return m;
+            }
+        }
+        synchronized (PERSISTENT_LOCK) {
+            if (persistentMessenger != null && persistentBinder != null
+                    && persistentBinder.isBinderAlive()) {
+                return persistentMessenger;
+            }
+            long deadline = System.currentTimeMillis() + BIND_TIMEOUT_MS + 1000L;
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    if (!persistentConnecting) {
+                        persistentConnecting = true;
+                        persistentDisconnected = false;
+                        ServiceConnection conn = persistentConnLocked(app);
+                        boolean ok = app.bindService(
+                                new Intent(app, SignerService.class), conn,
+                                Context.BIND_AUTO_CREATE);
+                        if (!ok) {
+                            persistentConnecting = false;
+                            persistentBound = false;
+                            return null;
+                        }
+                        persistentBound = true;
+                    }
+                    while (persistentMessenger == null && !persistentDisconnected
+                            && System.currentTimeMillis() < deadline) {
+                        long left = deadline - System.currentTimeMillis();
+                        PERSISTENT_LOCK.wait(Math.max(50L, Math.min(500L, left)));
+                    }
+                    if (persistentMessenger != null
+                            && (persistentBinder == null || persistentBinder.isBinderAlive())) {
+                        return persistentMessenger;
+                    }
+                    if (persistentDisconnected) {
+                        // 上次连接已死：丢掉死引用，下一轮重新 bind。
+                        persistentMessenger = null;
+                        persistentBinder = null;
+                        persistentDisconnected = false;
+                        persistentConnecting = false;
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return persistentMessenger;
+                } catch (Throwable t) {
+                    persistentConnecting = false;
+                    return null;
+                }
+            }
+            return persistentMessenger;
+        }
+    }
+
+    private static void dropPersistentConnection(Context ctx, boolean unbind) {
+        Context app = ctx == null ? null : ctx.getApplicationContext();
+        ServiceConnection conn = null;
+        synchronized (PERSISTENT_LOCK) {
+            if (unbind && persistentBound && app != null) {
+                conn = persistentConn;
+            }
+            persistentBinder = null;
+            persistentMessenger = null;
+            persistentBound = false;
+            persistentConnecting = false;
+            persistentDisconnected = false;
+            if (unbind) {
+                persistentConn = null;
+            }
+            PERSISTENT_LOCK.notifyAll();
+        }
+        if (conn != null) {
+            try {
+                app.unbindService(conn);
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
     /**
-     * 一次 binder 往返：绑定 :signer → 发 MSG_SIGN（url 为 null 时只 init）→ 收回包 → 解绑。
+     * 一次 binder 往返：复用常驻 :signer 连接发 MSG_SIGN（url 为 null 时只 init）→ 收回包。
+     * 不解绑：进程常驻复用，避免每次取流冷 init 和解绑杀进程。
      * 返回 null 表示子进程死亡/超时（已记账）。
      */
     private static Bundle call(Context ctx, String url, Map<String, String> headers, byte[] body,
                                long timeoutMs, String stage) {
         final AtomicReference<Bundle> reply = new AtomicReference<>();
         final AtomicBoolean dead = new AtomicBoolean(false);
-        final CountDownLatch latch = new CountDownLatch(1);
         final long callT0 = System.currentTimeMillis();
         final Messenger replyTo = new Messenger(
                 new ReplyHandler(replyHandler().getLooper(), reply));
 
-        ServiceConnection conn = new ServiceConnection() {
-            @Override
-            public void onServiceConnected(ComponentName name, IBinder service) {
-                try {
-                    Message req = Message.obtain(null, SignerService.MSG_SIGN);
-                    Bundle in = new Bundle();
-                    if (url != null) in.putString(SignerService.K_URL, url);
-                    if (body != null) in.putByteArray(SignerService.K_BODY, body);
-                    Bundle hb = new Bundle();
-                    if (headers != null) {
-                        for (Map.Entry<String, String> e : headers.entrySet()) {
-                            if (e.getKey() != null && e.getValue() != null) {
-                                hb.putString(e.getKey(), e.getValue());
-                            }
-                        }
-                    }
-                    in.putBundle(SignerService.K_HEADERS, hb);
-                    // 身份必须显式带过去：SharedPreferences 在子进程里是「进程启动那一刻」的快照，
-                    // 主进程注册完再写盘，子进程读到的仍是空的/旧值，于是绑占位 did、签名头与
-                    // URL 里的 did 不一致，网关给 200 空体（2.1.6.3 线上复现的就是这条）。
-                    try {
-                        if (com.houg.tv.sign.DeviceRegister.registered()) {
-                            in.putString(SignerService.K_DID, com.houg.tv.sign.DeviceRegister.deviceId());
-                            in.putString(SignerService.K_IID, com.houg.tv.sign.DeviceRegister.installId());
-                        }
-                    } catch (Throwable ignore) {
-                    }
-                    req.setData(in);
-                    req.replyTo = replyTo;
-                    new Messenger(service).send(req);
-                } catch (Throwable t) {
-                    Log.w(TAG, "SIGNER 发送请求失败 " + t);
-                    dead.set(true);
-                    latch.countDown();
-                }
-            }
-
-            @Override
-            public void onServiceDisconnected(ComponentName name) {
-                // 子进程死了（native 崩溃最直接的证据）：立刻放行调用方，别等超时。
-                dead.set(true);
-                latch.countDown();
-            }
-        };
-
-        // G8：主进程进 native（binder 往返）前同步落盘 risky_pending。写成 commit 是硬要求：
-        // 主进程如果被 native 段带走，apply 的内存队列随进程一起没了，下次启动就没有依据。
-        // aplist 轮询（150ms 一次）不写：那是白烧 fsync，而且轮询本身不取流，死了也不该记账。
         final boolean risky = MetasecSigner.SIGN_RISKY_PENDING && !"aplist-poll".equals(stage);
         if (risky) MetasecSigner.beginRisky("iso:" + stage, paramOf(url, "vid"));
         boolean completed = false;
         try {
-            boolean bound = false;
-            try {
-                bound = ctx.bindService(new Intent(ctx, SignerService.class), conn,
-                        Context.BIND_AUTO_CREATE);
-            } catch (Throwable t) {
-                Log.w(TAG, "SIGNER bind 失败 " + t);
-            }
-            if (!bound) {
+            Messenger svc = acquireMessenger(ctx);
+            if (svc == null) {
                 hg("HG_ISO bind FAIL stage=" + stage);
                 noteDeath(ctx, stage, "bind-fail", callT0);
                 return null;
             }
-            hgThrottled("bindok-" + stage, "HG_ISO bind ok stage=" + stage
-                    + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
             signerTouched = true;
+            hgThrottled("bindok-" + stage, "HG_ISO persistent bind ready stage=" + stage
+                    + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
+
+            try {
+                Message req = Message.obtain(null, SignerService.MSG_SIGN);
+                Bundle in = new Bundle();
+                if (url != null) in.putString(SignerService.K_URL, url);
+                if (body != null) in.putByteArray(SignerService.K_BODY, body);
+                Bundle hb = new Bundle();
+                if (headers != null) {
+                    for (Map.Entry<String, String> e : headers.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null) {
+                            hb.putString(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+                in.putBundle(SignerService.K_HEADERS, hb);
+                try {
+                    if (com.houg.tv.sign.DeviceRegister.registered()) {
+                        in.putString(SignerService.K_DID, com.houg.tv.sign.DeviceRegister.deviceId());
+                        in.putString(SignerService.K_IID, com.houg.tv.sign.DeviceRegister.installId());
+                    }
+                } catch (Throwable ignore) {
+                }
+                req.setData(in);
+                req.replyTo = replyTo;
+                svc.send(req);
+            } catch (Throwable t) {
+                Log.w(TAG, "SIGNER 发送请求失败 " + t);
+                dead.set(true);
+            }
 
             Bundle data = null;
             try {
-                // url != null = 真的在取流路径上等签名：硬上限 2.5s（见 SIGN_SUBPROCESS_TIMEOUT_MS），
-                // 超了就按「子进程卡死在 native 里」处理。init-only/预热/轮询仍可用长超时——
-                // 冷启动 init 本来就要十几秒，卡在这里反而会把预热打断。
                 long wait = url == null ? Math.max(BIND_TIMEOUT_MS, timeoutMs)
                         : Math.max(1200L, timeoutMs);
                 long deadline = System.currentTimeMillis() + wait;
@@ -401,14 +509,19 @@ public final class MetasecIso {
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-            } finally {
-                try {
-                    ctx.unbindService(conn);
-                } catch (Throwable ignore) {
-                }
             }
             if (data == null) {
-                noteDeath(ctx, stage, dead.get() ? "binder-dead" : "timeout", callT0);
+                boolean isDead = dead.get() || persistentBinder == null
+                        || !persistentBinder.isBinderAlive();
+                if (isDead) {
+                    // 只清引用，不主动 unbind 活连接；由下次 acquireMessenger 重新拉起。
+                    synchronized (PERSISTENT_LOCK) {
+                        persistentBinder = null;
+                        persistentMessenger = null;
+                        persistentBound = false;
+                    }
+                }
+                noteDeath(ctx, stage, isDead ? "binder-dead" : "timeout", callT0);
             } else {
                 hgThrottled("reply-" + stage, "HG_ISO reply stage=" + stage
                         + " cost=" + (System.currentTimeMillis() - callT0) + "ms");
@@ -416,7 +529,6 @@ public final class MetasecIso {
             }
             return data;
         } finally {
-            // 主进程活着走完了这一趟就清待办标记；只有主进程本身死在这里才清不掉。
             if (risky) MetasecSigner.endRisky(completed);
         }
     }
@@ -454,6 +566,8 @@ public final class MetasecIso {
      * （见 {@link #noteDeath}），否则修复动作会把自己退避成 nativeVetoUntilMs。
      */
     private static void resetStaleSigner(Context ctx, String stage) {
+        // 先放开我们自己的常驻绑定，否则旧进程会因为我们还持有 bound 引用而不退出。
+        dropPersistentConnection(ctx, true);
         deliberateResetAt = System.currentTimeMillis();
         final long t0 = deliberateResetAt;
         final CountDownLatch dead = new CountDownLatch(1);
@@ -604,12 +718,11 @@ public final class MetasecIso {
         hg("HG_ISO " + why + " stage=" + stage + " deaths=" + n + "/" + MAX_DEATHS
                 + " nativeDeath=" + nativeDeath + " evidence=" + ev);
         if (nativeDeath && n >= MAX_DEATHS) {
-            hg("HG_ISO disableOnThisDevice stage=" + stage + " deaths=" + n
+            // 2.1.7.3：永不落盘停用（disableOnThisDevice 内部已改为 30s 临时退避）。
+            hg("HG_ISO tempBackOff stage=" + stage + " deaths=" + n
                     + " reason=子进程连续原生死亡 evidence=" + ev);
             MetasecSigner.disableOnThisDevice(
                     "signer 连续 " + n + " 次原生死亡（最后 stage=" + stage + " evidence=" + ev + "）");
-            // 停用已落盘（带版本戳），死亡台账清零：升级自愈清掉哨兵后，这台设备能重新
-            // 拿到完整的 MAX_DEATHS 次机会，而不是一启动就按旧账再判死一次。
             resetDeaths(ctx);
         } else if (nativeDeath && "binder-dead".equals(why)) {
             // 第 1 次「真死亡」只做会话级规避：本进程内不再拉起子进程，死亡数留到下次启动累计。

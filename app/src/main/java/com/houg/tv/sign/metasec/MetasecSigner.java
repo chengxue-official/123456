@@ -195,6 +195,8 @@ public final class MetasecSigner {
      * 否则 2.1.6.4 那种「一次崩 → 永久 builtin(652B) → 200 空体」永远治不好。
      */
     public static boolean signDisabled() {
+        // 2.1.7.3：落盘停用已废弃（builtin 链 100% 200 空体，锁死 metasec = 看不了）。
+        // 若历史 prefs 还留着旧版写入的 sign_disabled=true，直接视为 false 并顺手清盘。
         Boolean c = signDisabledCache;
         if (c != null) return c.booleanValue();
         boolean v = false;
@@ -202,25 +204,11 @@ public final class MetasecSigner {
             android.content.SharedPreferences sp = guardPref();
             v = sp != null && sp.getBoolean(K_DISABLED, false);
             if (v) {
-                int nowVc = appVersionCode();
-                int oldVc = sp.getInt(K_DISABLED_VC, 0);
-                if (nowVc > 0 && oldVc < nowVc) {
-                    // 升级自愈：旧版本留下的停用标记不再适用（老哨兵没有版本戳时 oldVc=0，同样放行）。
-                    v = false;
-                    signDisabledCache = Boolean.FALSE;
-                    hardUnsupported = false;
-                    if (!ISO_MODE) {
-                        try {
-                            sp.edit().remove(K_DISABLED).remove(K_DISABLED_VC).commit();
-                        } catch (Throwable ignore) {
-                        }
-                    }
-                    log("HgSignSentinel action=auto-clear oldVc=" + oldVc + " nowVc=" + nowVc);
-                    return false;
-                }
+                clearPersistedDisabled("legacy-prefs");
             }
         } catch (Throwable ignore) {
         }
+        v = false;
         signDisabledCache = Boolean.valueOf(v);
         return v;
     }
@@ -393,14 +381,13 @@ public final class MetasecSigner {
                 clearNativePending();
                 return v.detail;
             }
-            if (v.kind == Verdict.OTHER) {
-                // 系统已明确给出「本次不是原生崩」（LMK、cached exit、SIGKILL 等）：
-                // 标记残留只是「死在原生段里」的必要条件，不是充分条件，以系统结论为准。
-                clearNativePending();
-                return null;
-            }
-            String mk = consumeNativePending();
-            return mk == null ? null : "native-marker(" + mk + ")";
+            // 2.1.7.3：API<30 没有 ApplicationExitInfo，无法区分「SIGSEGV 崩溃」与
+            // 「系统解绑 / LMK / 正常 stopService 把正在跑 native 的进程 SIGKILL」。
+            // 2.1.7.2 把「native marker 残留」单独当崩溃证据，实测两台 API25/26 设备
+            // 全部死于误报并永久停用。现在只认系统 exitInfo 的原生崩溃结论，
+            // 其余一律当作普通进程退出（有界退避、不清标记永远不留雷）。
+            clearNativePending();
+            return null;
         } catch (Throwable t) {
             return null;
         }
@@ -714,23 +701,34 @@ public final class MetasecSigner {
     }
 
     /** 由主进程调用：本机判定 metasec 必崩，落盘停用（跨启动生效）。 */
+    /**
+     * 2026-12-30（2.1.7.3）：永不落盘停用 metasec。
+     *
+     * <p>2.1.7.1/2.1.7.2 线上实测：:signer 因 bind-only 解绑被 AMS 正常杀死时，
+     * 进程恰好停在 k3.a(50331649) 内（native marker 未删），被误判成 SIGSEGV；
+     * 累计 2 次即调本方法落盘 sign_disabled=true，此后所有取流走自研链（网关恒定
+     * 200 len=0，via=节点 origin=200），机器被永久锁死到重装。子进程隔离的意义
+     * 就是「子进程死了可以拉新的」——任何子进程死亡最多做有界退避，绝不永久停用。
+     */
     public static void disableOnThisDevice(String why) {
-        int vc = appVersionCode();
-        signDisabledCache = Boolean.TRUE;
-        hardUnsupported = true;
+        clearPersistedDisabled("disableOnThisDevice-downgraded:" + why);
+        vetoThisSession("guard-temp:" + why, 30_000L);
+        log("HgSignSentinel action=temp-veto ms=30000 reason=" + why);
+        hlog("metasec never disabled on disk; backoff 30s instead of permanent disable");
+    }
+
+    /** 清掉落盘停用标记与本进程停用缓存，让被 2.1.7.x 误锁死的设备立刻恢复原生签名。 */
+    public static void clearPersistedDisabled(String tag) {
+        signDisabledCache = Boolean.FALSE;
+        hardUnsupported = false;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp != null) {
-                sp.edit().remove(K_PENDING)
-                        .putBoolean(K_DISABLED, true)
-                        .putInt(K_DISABLED_VC, vc)
-                        .commit();
+                sp.edit().remove(K_DISABLED).remove(K_DISABLED_VC).commit();
             }
         } catch (Throwable ignore) {
         }
-        log("HgSignSentinel action=disable vc=" + vc + " reason=" + why);
-        log("SIGN-DISABLED " + why + "，本机永久停用 metasec");
-        hlog("hardUnsupported=true reason=disableOnThisDevice why=" + why);
+        log("HgSignSentinel action=clear-disabled tag=" + tag);
     }
 
     /**
@@ -764,8 +762,8 @@ public final class MetasecSigner {
             if (n >= CRASH_LIMIT) {
                 disableOnThisDevice("主进程 native 签名段连续 " + n + " 次消失（" + pending + "）");
             } else {
-                // 有期限退避（5 分钟），不再置 hardUnsupported 把 supported() 永久打死。
-                vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending, 300_000L);
+                // 有期限退避（15s），绝不把一次切后台被杀的残留 pending 放大成 5 分钟全空。
+                vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending, 15_000L);
             }
         } catch (Throwable ignore) {
         }
@@ -857,6 +855,13 @@ public final class MetasecSigner {
                 clearSentinel("upgrade");
                 log("HgSignSentinel action=upgrade oldVc=" + lastVc + " nowVc=" + nowVc);
             }
+            // 2.1.7.3：每次冷启动清掉任何遗留的落盘停用（2.1.7.1/2 误锁死的机器）
+            // 以及上次进程留下的 native marker（解绑死亡残留，不是本次崩溃）。
+            if (sp.getBoolean(K_DISABLED, false)) {
+                clearPersistedDisabled("startup-prefs");
+            }
+            clearNativePending();
+            clearSessionVeto("startup-reset");
             if (nowVc > 0 && nowVc != lastVc) {
                 sp.edit().putInt(K_LAST_VC, nowVc).commit();
             }

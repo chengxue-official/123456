@@ -518,7 +518,7 @@ public final class NetClient {
     private static final boolean IDENTITY_ROTATION_ENABLED = false;
 
     /** 只允许切「已养熟」的备用身份（注册超过 6 小时）；新注册身份必空。 */
-    private static final long AGED_IDENTITY_MIN_AGE_MS = 6L * 60 * 60 * 1000;
+    private static final long AGED_IDENTITY_MIN_AGE_MS = 30L * 60 * 1000;
 
     /** 最近一次空包/失败的 vid（自动对拍用） */
     private static volatile String lastBlockedVid = "";
@@ -905,7 +905,7 @@ public final class NetClient {
      */
     public void warmIdentityPool() {
         try {
-            DeviceRegister.maybeRefillBackupsAsync(client);
+            DeviceRegister.maybeRefillBackupsAsync(client, 4);
         } catch (Throwable t) {
             AppLog.INSTANCE.e(TAG, "预热身份池失败（忽略）", t);
         }
@@ -2607,12 +2607,14 @@ public final class NetClient {
                     break;
                 }
                 if (!IDENTITY_ROTATION_ENABLED) {
+                    DeviceRegister.markBurned(DeviceRegister.deviceId());
+                    DeviceRegister.maybeRefillBackupsAsync(client, 2);
                     // 2026-12-04：红果已对新注册身份全面回 200 空 body（台架 12 组
                     // body×档案×域名 组合全空、settings 预热后仍空）。此时轮换身份
                     // 不是解药而是毒药：老身份（注册得早）偶尔能过，新身份必空，
                     // 2.3.7 让每台设备都轮换，直接把用户推进「必空」状态。
                     // 因此这里只退避重试，绝不再 resetIdentity / 换备用身份。
-                    if (round >= 2 && DeviceRegister.switchToAgedBackup(AGED_IDENTITY_MIN_AGE_MS)) {
+                    if (round >= 1 && DeviceRegister.switchToAgedBackup(AGED_IDENTITY_MIN_AGE_MS)) {
                         AppLog.INSTANCE.e(TAG, "第 " + round + " 轮全部 200 空 body（" + emptyBodyCount
                                 + " 次）→ 切到已养熟的备用身份 device_id=" + DeviceRegister.deviceId(), null);
                         start = HostPool.currentIndex();
