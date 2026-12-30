@@ -80,6 +80,8 @@ class DetailActivity : AppCompatActivity() {
             // 首帧就有焦点锚点：选集数据回来之前，遥控按 OK 也能看到落点
             btn.post { btn.requestFocus() }
         }
+        // 空/失败态的重试入口：重新拉取详情（与进页同一路径，状态在 loadDetail 里重置）
+        findViewById<View>(R.id.btn_retry)?.setOnClickListener { loadDetail() }
 
         updateFavoriteButton()
         findViewById<View>(R.id.btn_favorite).setOnClickListener { toggleFavorite() }
@@ -106,9 +108,19 @@ class DetailActivity : AppCompatActivity() {
 
     private fun loadDetail() {
         val progress = findViewById<View>(R.id.progress)
+        val statusBox = findViewById<View>(R.id.episode_status)
         val statusText = findViewById<TextView>(R.id.status_text)
+        val retryBtn = findViewById<View>(R.id.btn_retry)
+        val playBtn = findViewById<View>(R.id.detail_play)
+        // 重试重入：上一轮空/失败时播放入口被收起，这里先放回来（再失败会重新收起）。
+        // 顺序不能反：先把 detail_play 变 VISIBLE，再把焦点从即将隐藏的「重试」挪走 ——
+        // 否则 GONE 触发 clearFocus()，焦点原地消失（与 F2 同一机制）。
+        playBtn?.visibility = View.VISIBLE
+        if (retryBtn?.hasFocus() == true) playBtn?.requestFocus()
         progress.visibility = View.VISIBLE
+        statusBox?.visibility = View.GONE
         statusText.visibility = View.GONE
+        retryBtn?.visibility = View.GONE
 
         scope.launch {
             try {
@@ -161,43 +173,92 @@ class DetailActivity : AppCompatActivity() {
                 // 焦点：优先落在「继续观看」，否则落在上次看的集，最后才落第 1 集
                 recycler.post {
                     val playBtn = findViewById<View>(R.id.detail_play)
+                    // F1：只有列表确实有集时才挂显式 ↓ 死链。空/未就绪时保持 NO_ID，
+                    // 交回 FocusFinder 的几何搜索 —— FocusFinder 命中显式 id 就直接返回、
+                    // 不做几何回退，RV 无子项时 requestFocus 失败 ⇒ 按键被吃掉（死键）。
+                    playBtn?.nextFocusDownId =
+                        if (episodes.isNotEmpty()) R.id.episode_recycler else View.NO_ID
                     when {
                         // 有续播：焦点落到「继续观看 第 N 集」（与主播放入口同一行为）
                         lastEp > 0 && resumeBtn.visibility == View.VISIBLE -> resumeBtn.requestFocus()
                         // 否则默认焦点落在「立即播放」：遥控按 OK 即播，位置首帧即终值
                         playBtn != null && playBtn.visibility == View.VISIBLE -> playBtn.requestFocus()
                         else -> {
+                            // F3：episode_recycler 自身不可聚焦，原来的 recycler.requestFocus()
+                            // 恒返回 false（假兜底）。空/失败态焦点交「重试」，有集才交集格，
+                            // 实在没有才回落「返回」。
+                            val retry = findViewById<View>(R.id.btn_retry)
                             val idx = episodes.indexOfFirst { it.index == lastEp }.coerceAtLeast(0)
-                            val holder = recycler.findViewHolderForAdapterPosition(idx)
-                            if (holder != null) holder.itemView.requestFocus() else recycler.requestFocus()
+                            val holder = if (episodes.isEmpty()) null
+                                else recycler.findViewHolderForAdapterPosition(idx)
+                            when {
+                                retry?.visibility == View.VISIBLE -> retry.requestFocus()
+                                holder != null -> holder.itemView.requestFocus()
+                                else -> findViewById<View>(R.id.btn_back)?.requestFocus()
+                            }
                         }
                     }
                 }
                 updateFavoriteButton()
 
                 if (episodes.isEmpty()) {
-                    statusText.text = if (detail.title == seriesId) {
-                        // 服务端没这个条目（已下架/无效 ID）：App 版与网页版都拿不到
-                        // 标题，回退为传入的 seriesId
-                        "该内容可能已下架或暂时无法观看"
-                    } else {
-                        getString(R.string.empty)
-                    }
-                    statusText.visibility = View.VISIBLE
-                    // 无集可播：隐藏主播放入口，避免点了只弹「还在加载」
-                    findViewById<View>(R.id.detail_play)?.visibility = View.GONE
+                    // 空/失败态：文案 + 可聚焦「重试」（F3）
+                    showEpisodeStatus(
+                        if (detail.title == seriesId) {
+                            // 服务端没这个条目（已下架/无效 ID）：App 版与网页版都拿不到
+                            // 标题，回退为传入的 seriesId
+                            "该内容可能已下架或暂时无法观看"
+                        } else {
+                            getString(R.string.empty)
+                        }
+                    )
+                    // F2：置 GONE 前先转移焦点（GONE 会 clearFocus），再收起播放入口
+                    hidePrimaryPlay()
+                    // F3：空态焦点显式给「重试」
+                    findViewById<View>(R.id.btn_retry)?.requestFocus()
                 }
             } catch (e: Exception) {
                 // 「已下架」类业务异常直接显示；网络类异常显示通用重试文案
                 val msg = e.message ?: ""
-                statusText.text = if (msg.contains("下架")) msg
-                    else getString(R.string.load_failed)
-                statusText.visibility = View.VISIBLE
-                findViewById<View>(R.id.detail_play)?.visibility = View.GONE
+                showEpisodeStatus(if (msg.contains("下架")) msg else getString(R.string.load_failed))
+                // F2：catch 分支同样在置 GONE 前转移焦点
+                hidePrimaryPlay()
+                findViewById<View>(R.id.btn_retry)?.requestFocus()
             } finally {
                 progress.visibility = View.GONE
             }
         }
+    }
+
+    /** 空/失败态：显示文案 + 可聚焦的「重试」按钮（重试重走 loadDetail）。 */
+    private fun showEpisodeStatus(text: String) {
+        val statusText = findViewById<TextView>(R.id.status_text)
+        statusText.text = text
+        statusText.visibility = View.VISIBLE
+        findViewById<View>(R.id.btn_retry)?.visibility = View.VISIBLE
+        findViewById<View>(R.id.episode_status)?.visibility = View.VISIBLE
+    }
+
+    /**
+     * 收起「立即播放」入口。
+     *
+     * View.java:18586：GONE 时会 `if (hasFocus()) clearFocus()`。只改 visibility 不转移焦点，
+     * 结果是整页没有焦点视图，用户看到「焦点凭空消失」，下一次方向键才经
+     * ViewRootImpl.restoreDefaultFocus() 落回「返回」（详情页 F2）。
+     * 触发条件：`detail_play` 自己有焦点，或焦点还留在同一个封面区块里
+     * （`detail_cover` 因 clickable 自动可聚焦，也属于该区块）。
+     * 兜底：`btn_back` 不存在时退回页面根节点的 FOCUS_DOWN 搜索 = 第一个可聚焦控件。
+     */
+    private fun hidePrimaryPlay() {
+        val playBtn = findViewById<View>(R.id.detail_play) ?: return
+        val focused = currentFocus
+        val inCoverBlock = focused === playBtn ||
+            (focused != null && focused.parent === playBtn.parent)
+        playBtn.visibility = View.GONE
+        if (!inCoverBlock) return
+        val back = findViewById<View>(R.id.btn_back)
+        if (back != null && back.requestFocus()) return
+        findViewById<View>(android.R.id.content)?.requestFocus(View.FOCUS_DOWN)
     }
 
     /**
