@@ -64,6 +64,19 @@ public final class MetasecIso {
     private static volatile int timeoutStreak = 0;
     private static final int TIMEOUT_VETO_STREAK = 2;
 
+    /**
+     * 「本次容器被纠正」的时钟：>0 表示刚有意请 :signer 退出过。
+     *
+     * <p>这段窗口里的 binder-dead 是自伤（我们让它退的），不许记进死亡台账：否则修复动作
+     * 本身会把本会话否决成 {@link #nativeVeto}，之后全部取流掉到 builtin 链（Medusa 652B →
+     * 200 空体）—— 修容器反而把设备修成降级，这是必须挡住的自我伤害。
+     */
+    private static volatile long deliberateResetAt = 0L;
+    private static final long DELIBERATE_RESET_WINDOW_MS = 6_000L;
+
+    /** 本进程是否真的 bind 起过 :signer：没拉起过就不必请它退出，下一次 bind 本来就读新快照。 */
+    private static volatile boolean signerTouched = false;
+
     /** 主进程侧打点的节流窗口：aplist-poll（150ms 一次）不能每次都落一行。 */
     private static final long HG_GAP_MS = 30_000L;
     private static final java.util.HashMap<String, Long> hgLast = new java.util.HashMap<>();
@@ -178,6 +191,11 @@ public final class MetasecIso {
             return new Res(null, lastApListReady, true);
         }
         if (MetasecSigner.sessionVetoed()) return new Res(null, lastApListReady, true);
+        // ★ 治容器（docs/qa/32bit/pairs5-rootcause.md §4.2）：native 只认本进程启动那一刻的
+        // SharedPreferences 快照，所以「先补齐+校正容器，再 bind」是顺序硬要求。本次若真的
+        // 改了容器，先把已在跑的 :signer 请退出——否则 bind 回来的是同一个进程，旧快照继续
+        // 生效（getToken() 仍 null、不发 X-Ladon、pairs=5、网关 200 空体）。
+        ensureSettingsInstalled(ctx, stage);
         // 硬超时：单次签名最多等 SIGN_SUBPROCESS_TIMEOUT_MS（2.5s），不足 1.2s 没意义。
         long budget = timeoutMs <= 0L ? MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS
                 : Math.min(timeoutMs, MetasecSigner.SIGN_SUBPROCESS_TIMEOUT_MS);
@@ -330,6 +348,7 @@ public final class MetasecIso {
             }
             hgThrottled("bindok-" + stage, "HG_ISO bind ok stage=" + stage
                     + " wait=" + Math.max(BIND_TIMEOUT_MS, timeoutMs) + "ms");
+            signerTouched = true;
 
             Bundle data = null;
             try {
@@ -366,6 +385,92 @@ public final class MetasecIso {
             // 主进程活着走完了这一趟就清待办标记；只有主进程本身死在这里才清不掉。
             if (risky) MetasecSigner.endRisky(completed);
         }
+    }
+
+    /**
+     * bind 之前的容器前置动作（顺序硬要求）：补齐+校正 settings 容器；本次真的改写了容器
+     * → 请旧 :signer 退出，下一次 bind 才是新快照。
+     */
+    private static void ensureSettingsInstalled(Context ctx, String stage) {
+        boolean repaired = false;
+        try {
+            repaired = com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(ctx);
+        } catch (Throwable t) {
+            Log.w(TAG, "SIGNER settings install 失败 " + t);
+        }
+        boolean resetAsked = false;
+        try {
+            resetAsked = com.houg.tv.sign.metasec.MetasecSettingsInstaller.consumePendingReset();
+        } catch (Throwable ignore) {
+        }
+        if (!resetAsked && !repaired) return;
+        if (!signerTouched) {
+            hg("HG_ISO settings repaired stage=" + stage + " staleSigner=none（子进程还没起过）");
+            return;
+        }
+        resetStaleSigner(ctx, stage);
+    }
+
+    /**
+     * 请还在跑的 :signer 退出（容器刚被纠正，旧 prefs 快照作废）。
+     *
+     * <p>为什么走 binder 让它自己退、而不是主进程按 pid 杀：本仓现有的进程管理只有这一条
+     * 通道（SignerService 的 Messenger），不新增守护/监督机制；pid 复用也伤不到别的进程。
+     * 窗口期内本方法置 {@link #deliberateResetAt}，期间观测到的 binder-dead 一律不记死亡
+     * （见 {@link #noteDeath}），否则修复动作会把自己否决成 nativeVeto。
+     */
+    private static void resetStaleSigner(Context ctx, String stage) {
+        deliberateResetAt = System.currentTimeMillis();
+        final long t0 = deliberateResetAt;
+        final CountDownLatch dead = new CountDownLatch(1);
+        ServiceConnection conn = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                try {
+                    new Messenger(service).send(Message.obtain(null, SignerService.MSG_RESET));
+                } catch (Throwable t) {
+                    dead.countDown();
+                }
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                dead.countDown();
+            }
+
+            @Override
+            public void onBindingDied(ComponentName name) {
+                dead.countDown();
+            }
+
+            @Override
+            public void onNullBinding(ComponentName name) {
+                dead.countDown();
+            }
+        };
+        boolean bound = false;
+        try {
+            bound = ctx.bindService(new Intent(ctx, SignerService.class), conn,
+                    Context.BIND_AUTO_CREATE);
+        } catch (Throwable t) {
+            Log.w(TAG, "SIGNER reset bind 失败 " + t);
+        }
+        if (bound) {
+            try {
+                dead.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                try {
+                    ctx.unbindService(conn);
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+        signerTouched = false;
+        hg("HG_ISO settings repaired stage=" + stage + " staleSignerReset="
+                + (bound ? "asked" : "skip") + " cost=" + (System.currentTimeMillis() - t0)
+                + "ms -> 重新 bind 读新快照");
     }
 
     /** 从 URL query 里取 vid，纯诊断字段（现场只有 applog，要在日志里认出是哪条取流崩的）。 */
@@ -405,6 +510,14 @@ public final class MetasecIso {
      *                    历史上的崩溃区分开
      */
     private static void noteDeath(Context ctx, String stage, String why, long callStartMs) {
+        // 自伤不算死亡：刚才为了刷新 prefs 快照，是我们主动请 :signer 退出的。
+        // 不拦这一手，修容器本身就会把本会话否决成 nativeVeto（后续全部 builtin 链）。
+        if ("binder-dead".equals(why) && deliberateResetAt > 0L
+                && System.currentTimeMillis() - deliberateResetAt <= DELIBERATE_RESET_WINDOW_MS) {
+            lastReady = false;
+            hg("HG_ISO " + why + " stage=" + stage + " deliberate=settings-repair（自伤，不记死亡）");
+            return;
+        }
         // 取证必须放在最前：nativeCrashEvidence 会消费掉标记文件，只能取一次。
         // 只在 binder-dead（进程确实没了）时取证：timeout 时子进程可能还在 native 里跑，
         // 标记在场是正常的，不能当死亡证据。
