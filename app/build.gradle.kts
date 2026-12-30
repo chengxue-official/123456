@@ -22,12 +22,15 @@ android {
         // 閫傞厤 Android 5.0锛圓PI 21锛夊強浠ヤ笂锛欻G鐗囨簮涓?HEVC+CENC锛岄渶 API 21 璧风殑 HEVC 纭В鑳藉姏
         minSdk = 21
         targetSdk = 35
-        versionCode = 220
-        versionName = "2.1.6.4"
+        versionCode = 222
+        versionName = "2.1.7.1"
         val msVc = if (abiTarget == "64") 74732 else 74932
         val msVn = if (abiTarget == "64") "7.4.7.32" else "7.4.9.32"
         buildConfigField("int", "METASEC_VC", msVc.toString())
         buildConfigField("String", "METASEC_VN", "\"" + msVn + "\"")
+        // 打包用的 ABI 目标（"32"/"64"）：运行期日志（HgEmptyBody）要能一眼区分
+        // 「这个包是 32 位包」还是「64 位包」，避免现场把两者日志混看。
+        buildConfigField("String", "ABI_TARGET", "\"" + abiTarget + "\"")
         // 鍘熺敓搴撳彧鍓?libheifdecoder锛堝皝闈?HEIC 瑙ｇ爜锛夈€?2 浣嶅寘鍙甫 armeabi-v7a锛?
         // 鍏煎鑰佺數瑙嗙洅瀛愶紱64 浣嶅寘鍙甫 arm64-v8a锛屼緵绾?64 浣嶇郴缁熷畨瑁咃紙閮ㄥ垎鏂版満鍨?
         // 鏂扮數瑙嗗凡涓嶆敮鎸?32 浣嶅簲鐢級銆傜敱 abiTarget 灞炴€у湪鎵撳寘鏃堕€夋嫨銆?

@@ -73,10 +73,10 @@ public final class HgArgus {
 
         String aid = get(device, "aid", "8662");
         String deviceId = get(device, "device_id", "");
-        String deviceType = get(device, "device_type", "25053RT47C");
-        String osVersion = get(device, "os_version", "16");
+        String deviceType = get(device, "device_type", com.houg.tv.net.RealProfile.model());
+        String osVersion = get(device, "os_version", com.houg.tv.net.RealProfile.osVersion());
         String channel = get(device, "channel", "update_64");
-        String versionName = get(device, "version_name", "7.4.7.32");
+        String versionName = get(device, "version_name", PlaybackSigner.msVersionName());
 
         // 内层 bundle（field 1/2/3/7）
         byte[] inner = concat(

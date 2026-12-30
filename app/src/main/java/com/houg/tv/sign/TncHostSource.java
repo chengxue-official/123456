@@ -98,7 +98,13 @@ public final class TncHostSource {
             OkHttpClient client = HttpClientProvider.INSTANCE.get();
             Request req = new Request.Builder()
                     .url(SETTINGS_URL + buildQuery())
-                    .header("User-Agent", PlaybackSigner.APP_UA)
+                    // ★ 合并裁决（fix/ua-consistency × 统一档案实验）：两层开关都保留。
+                    //   UNIFY_PROFILE 开 → 统一档案 UA（原行为）；关 → RealDeviceFields.appUa()，
+                    //   后者再受 UA_CONSISTENT 控制。域名设置查询本来就跟注册/取流同源，
+                    //   这里不引入新的取值口。
+                    .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                            ? DeviceProfile.get().userAgentRegister()
+                            : RealDeviceFields.appUa())
                     .header("Accept", "application/json")
                     .build();
             String text;
@@ -171,8 +177,19 @@ public final class TncHostSource {
         StringBuilder sb = new StringBuilder();
         sb.append("app=1&settings_time=0");
         sb.append("&_rticket=").append(System.currentTimeMillis());
-        sb.append("&aid=8662&app_name=novelread&version_code=74732&version_name=7.4.7.32");
-        sb.append("&device_platform=android&os=android&channel=update_64&language=zh");
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 域名池探测也是对外的请求，画像必须与业务接口一致（修复前写死 74732/update_64）。
+            // aid/app_name/device_platform 之类与画像无关的字段仍由调用点自己加。
+            DeviceProfile.get().logOnce("hostpool");
+            sb.append(DeviceProfile.get().queryFragment());
+        } else {
+            sb.append("&app_name=novelread&version_code=")
+                    .append(PlaybackSigner.versionCodeStr())
+                    .append("&version_name=").append(PlaybackSigner.msVersionName());
+        }
+        sb.append("&device_platform=android&os=android");
+        if (!DeviceProfile.UNIFY_PROFILE) sb.append("&channel=update_64");
+        sb.append("&language=zh");
         sb.append("&ac=wifi&ssmix=a");
         String dev = DeviceRegister.registered() ? DeviceRegister.deviceId() : "";
         String iid = DeviceRegister.registered() ? DeviceRegister.installId() : "";

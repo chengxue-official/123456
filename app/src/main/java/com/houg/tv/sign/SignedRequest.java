@@ -46,32 +46,51 @@ public final class SignedRequest {
         HttpUrl.Builder b = HttpUrl.parse(base + path).newBuilder();
         b.addQueryParameter("aid", "8662");
         b.addQueryParameter("app_name", "novelread");
-        b.addQueryParameter("version_code", "74732");
-        b.addQueryParameter("version_name", "7.4.7.32");
-        b.addQueryParameter("manifest_version_code", "74732");
-        b.addQueryParameter("update_version_code", "74732");
-        b.addQueryParameter("channel", "update_64");
-        b.addQueryParameter("device_platform", "android");
-        b.addQueryParameter("os", "android");
-        b.addQueryParameter("ssmix", "a");
-        b.addQueryParameter("device_type", "25053RT47C");
-        b.addQueryParameter("device_brand", "Redmi");
-        b.addQueryParameter("language", "zh");
-        b.addQueryParameter("os_api", "36");
-        b.addQueryParameter("os_version", "16");
-        b.addQueryParameter("resolution", "1280*2772");
-        b.addQueryParameter("dpi", "520");
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 统一画像：与取流/注册同一个 DeviceProfile（真实 Build + BuildConfig.METASEC_VC + 69310258a）。
+            DeviceProfile.get().putQuery(b);
+            DeviceProfile.get().logOnce("business");
+        } else {
+            b.addQueryParameter("version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("version_name", PlaybackSigner.msVersionName());
+            b.addQueryParameter("manifest_version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("update_version_code", PlaybackSigner.versionCodeStr());
+            b.addQueryParameter("channel", "update_64");
+            b.addQueryParameter("device_platform", "android");
+            b.addQueryParameter("os", "android");
+            b.addQueryParameter("ssmix", "a");
+            // 硬件字段（型号/品牌/系统 API/系统版本/分辨率/dpi）一律取真机值。
+            // 这几项历史上写死成假档案（25053RT47C / Redmi / os_api 36 / os_version 16 /
+            // 1280*2772 / dpi 520），与 v5 取流通道用 Build+DisplayMetrics 报的真机值直接
+            // 冲突：同一条设备连接上，内容接口自称红米手机，取流接口自称机顶盒。
+            // ★ 合并 fix/real-device-fields：本分支原来走 com.houg.tv.net.RealProfile，
+            //   合并后统一收口到 RealDeviceFields（唯一硬件取值口），回滚仍由
+            //   TRUE_DEVICE_FIELDS_ALWAYS 一个开关管。详见 docs/qa/32bit/real-device-fields.md。
+            b.addQueryParameter("device_type", RealDeviceFields.model());
+            b.addQueryParameter("device_brand", RealDeviceFields.brand());
+            b.addQueryParameter("language", "zh");
+            b.addQueryParameter("os_api", RealDeviceFields.osApi());
+            b.addQueryParameter("os_version", RealDeviceFields.osVersion());
+            b.addQueryParameter("resolution", RealDeviceFields.resolution());
+            b.addQueryParameter("dpi", RealDeviceFields.dpi());
+        }
         b.addQueryParameter("ac", "wifi");
         String dmDev = comment ? danmakuDeviceId() : null;
         b.addQueryParameter("device_id", dmDev != null ? dmDev : deviceId());
         b.addQueryParameter("iid", dmDev != null ? dmDev : iid());
         b.addQueryParameter("_rticket", String.valueOf(now));
+        // 身份日志（HgIdent）：内容接口一次会话要拼几十次身份，用 stampOnce 只在身份
+        // 变化时写一行，避免把 AppLog 的 200 行环形缓冲刷掉播放失败的现场。
+        RealDeviceFields.logIdentity(
+                RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS ? "real" : "fake");
 
         HttpUrl built = b.build();
         String rawQuery = built.encodedQuery();
 
         Map<String, String> h = new HashMap<>();
-        h.put("User-Agent", XGorgon.USER_AGENT);
+        h.put("User-Agent", DeviceProfile.UNIFY_PROFILE
+                ? DeviceProfile.get().userAgentCronet()
+                : XGorgon.USER_AGENT);
         h.put("Accept", "application/json");
         h.put("X-XS-From-Web", "0");
         h.put("Sdk-Version", "2");
@@ -108,6 +127,10 @@ public final class SignedRequest {
 
         this.url = built;
         this.headers = h;
+        if (DeviceProfile.UNIFY_PROFILE) {
+            // 每个 endpoint 只打一行（Debug 包），用于对拍「同进程只有一套画像」。
+            DeviceProfile.get().logOnce(comment ? "comment" : "content");
+        }
     }
 
     /** 弹幕质量高的已注册身份（2026-12-22 实测：普通随机身份只回 5~11 条，这批稳定 127~180 条）。

@@ -25,47 +25,90 @@ import java.util.Map;
  */
 public final class PlaybackSigner {
 
-    public static final String VIDEO_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-                    + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-    public static final String APP_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+    /**
+     * 播放器 UA：取本机真实档案（{@link com.houg.tv.net.RealProfile}），并在统一画像打开时由
+     * {@link DeviceProfile} 在首次构造时通过 {@link #bindUa} 注入同一份 UA。
+     *
+     * <p>历史值 {@code 25053RT47C / BP2A.250605.031.A3 / Android 16} 已收进
+     * {@code FakeProfile}，真实请求路径一律取本机 Build（机型/系统/Build 段全来自 Build 真值）。
+     *
+     * <p>版本串仍由 {@link #UA_VERSION_UNIFY} 统一：RealProfile 的 UA 用
+     * {@link #versionCodeStr()} 派生，32 位包（74932/7.4.9.32）自动与包内注入的 metasec
+     * 世代一致；64 位包取值不变（74732/7.4.7.32）。
+     *
+     * <p>为什么保留开关：32 位播放失败曾定位到「签名版本 74932 + UA 版本 74732」的前后矛盾，
+     * 网关判版本不一致 → HTTP 200 空 body；false 可整体回滚到 main 的硬编码版本串。
+     */
+    public static final boolean UA_VERSION_UNIFY = true;
 
-    /** 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。 */
+    /** 生效的版本号（int 语境：注册头 version_code / metasec 身份）。 */
+    private static final int MS_VC_INT = UA_VERSION_UNIFY
+            ? com.houg.tv.BuildConfig.METASEC_VC : 74732;
+
+    private static final String MS_VERSION_CODE = String.valueOf(MS_VC_INT);
+    private static final String MS_VERSION_NAME = UA_VERSION_UNIFY
+            ? com.houg.tv.BuildConfig.METASEC_VN : "7.4.7.32";
+
+    /** 版本号，int 语境（DeviceRegister 注册头 / MetasecSigner 身份伪造）。 */
+    public static int versionCodeInt() {
+        return MS_VC_INT;
+    }
+
+    /** 版本号，字符串语境（UA / query / 签名档案）。 */
+    public static String versionCodeStr() {
+        return MS_VERSION_CODE;
+    }
+
+    /** 版本名（7.4.x.32）。注意：本类另有一个实例方法 {@code private String versionName()}，故用 ms 前缀。 */
+    public static String msVersionName() {
+        return MS_VERSION_NAME;
+    }
+
+    /**
+     * 播放器/注册 UA：初始值取本机真实档案，统一画像打开时由 {@link DeviceProfile} 构造时
+     * 通过 {@link #bindUa} 覆盖，避免自研回退路径的 UA 与 query 的版本、机型不一致。
+     */
+    public static volatile String VIDEO_UA = com.houg.tv.net.RealProfile.videoUa();
+    public static volatile String APP_UA = com.houg.tv.net.RealProfile.appUa();
+
+    /** 由 {@link DeviceProfile} 注入统一后的 UA；传 null/空串则忽略。 */
+    public static void bindUa(String videoUa, String appUa) {
+        if (videoUa != null && !videoUa.trim().isEmpty()) VIDEO_UA = videoUa.trim();
+        if (appUa != null && !appUa.trim().isEmpty()) APP_UA = appUa.trim();
+    }
+
+    /**
+     * 播放器版本档案（27 字段，顺序即签名顺序，绝不能改成 TreeMap）。
+     *
+     * <p>取值是 {@link com.houg.tv.net.FakeProfile#signingBaseline()}：签名对拍的固定
+     * 向量基线（{@code app/src/test/resources/signing.json} 那 12 条），所以不能改值。
+     * <b>真实请求路径拿到这份 map 后必须立刻用
+     * {@link com.houg.tv.net.DeviceProfile#putMap(java.util.Map)}（统一画像，见
+     * {@link com.houg.tv.net.DeviceProfile#UNIFY_PROFILE}）或
+     * {@link com.houg.tv.net.RealProfile#applyTo(java.util.Map)} 覆盖设备字段</b>。
+     *
+     * <p>★ 2026-12-29（合并 fix/real-device-fields）：本模板里的硬件字段（device_type /
+     * device_brand / os_api / os_version / resolution / dpi）是**假档案占位值**，只用于
+     * 「字段集合与顺序」。任何发往服务端的身份都必须先过
+     * {@code com.houg.tv.sign.RealDeviceFields.stamp(profile, src)}，由真机值覆盖
+     * （只覆盖已存在的键，不动顺序、不新增字段）。本类刻意保持纯 JDK、不 import
+     * android.*，就是为了还能用 javac 直接跑 signing.json 对拍；读真机硬件的动作
+     * 集中在 RealDeviceFields 一处，不要在签名器里引 android.os.Build。
+     */
     public static LinkedHashMap<String, String> defaultDeviceProfile() {
-        LinkedHashMap<String, String> m = new LinkedHashMap<>();
-        m.put("iid", "1905892595382586");
-        m.put("device_id", "1905892595378490");
-        m.put("ac", "wifi");
-        m.put("channel", "69310258a");
-        m.put("aid", "8662");
-        m.put("app_name", "novelread");
-        m.put("version_code", "74732");
-        m.put("version_name", "7.4.7.32");
-        m.put("device_platform", "android");
-        m.put("os", "android");
-        m.put("ssmix", "a");
-        m.put("device_type", "25053RT47C");
-        m.put("device_brand", "Redmi");
-        m.put("language", "zh");
-        m.put("os_api", "36");
-        m.put("os_version", "16");
-        m.put("manifest_version_code", "74732");
-        m.put("resolution", "1280*2772");
-        m.put("dpi", "520");
-        m.put("update_version_code", "74732");
-        m.put("host_abi", "arm64-v8a");
-        m.put("dragon_device_type", "phone");
-        m.put("pv_player", "74732");
-        m.put("compliance_status", "0");
-        m.put("need_personal_recommend", "1");
-        m.put("player_so_load", "1");
-        m.put("is_android_pad_screen", "0");
+        // 骨架唯一来源：FakeProfile.signingBaseline()（签名对拍 27 字段固定向量，顺序即签名顺序）。
+        // 版本串再按 UA_VERSION_UNIFY 覆盖：32 位包 74932/7.4.9.32，64 位包 74732/7.4.7.32。
+        LinkedHashMap<String, String> m = com.houg.tv.net.FakeProfile.signingBaseline();
+        m.put("version_code", MS_VERSION_CODE);
+        m.put("version_name", MS_VERSION_NAME);
+        m.put("manifest_version_code", MS_VERSION_CODE);
+        m.put("update_version_code", MS_VERSION_CODE);
+        m.put("pv_player", MS_VERSION_CODE);
         return m;
     }
 
-    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它）。 */
-    private static final Map<String, String> BUILTIN = defaultDeviceProfile();
+    /** 设备档案内置兜底值（x-medusa 的 deviceProto 会读它；对拍基线，勿改值）。 */
+    private static final Map<String, String> BUILTIN = com.houg.tv.net.FakeProfile.signingBaseline();
 
     /** AesV3 用的 1024 字节替换盒。 */
     private static final byte[] SBOX = decode64(
@@ -268,11 +311,11 @@ public final class PlaybackSigner {
     }
 
     private String deviceType() {
-        return deviceValue("device_type", "25053RT47C");
+        return deviceValue("device_type", com.houg.tv.net.RealProfile.model());
     }
 
     private String deviceBrand() {
-        return deviceValue("device_brand", "Redmi");
+        return deviceValue("device_brand", com.houg.tv.net.RealProfile.brand());
     }
 
     private String versionName() {
@@ -497,7 +540,17 @@ public final class PlaybackSigner {
         int j = 0;
         for (int i = 0; i < 256; i++) {
             j = (j + s[i] + key[i % 8]) & 255;
-            s[i] = s[j];
+            if (PlaybackSignerV5.GORGON_FORM_FIX_ENABLED) {
+                // v1 链原来只写 s[i] = s[j]（漏了 swap），KSA 退化 → 同样的
+                // query/body/ts 产出的 8404 帧与官方完全不同，网关验签失败后只回
+                // 200 + 空 body。官方 KSA 是标准 swap（45/45 官方样本逐字节复原，
+                // 见 docs/qa/32bit/gorgon-form.md），这里补齐后与 v5 链逐字节一致。
+                int t = s[i];
+                s[i] = s[j];
+                s[j] = t;
+            } else {
+                s[i] = s[j];
+            }
         }
         byte[] out = new byte[input.length];
         j = 0;

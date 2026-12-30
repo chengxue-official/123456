@@ -1,5 +1,6 @@
 package com.houg.tv
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -27,6 +28,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.C
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
@@ -35,6 +37,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.lifecycle.Lifecycle
+import com.houg.tv.net.HevcVeto
 import com.houg.tv.net.HttpClientProvider
 import com.houg.tv.net.NetClient
 import com.houg.tv.playback.CencMp4Downloader
@@ -81,6 +84,16 @@ class PlayerActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var seriesId: String
+
+    /**
+     * 取流时带给 net 层的 series_id（DETAIL_PARAM_FIX 用）。
+     *
+     * <p>v5 播放路由里混着详情端点（video_detail / multi_video_detail），它们只认单数
+     * series_id，且只回剧集元数据。这里把已知的 series_id 传下去，net 层才知道能不能
+     * 按正形发一次；懒加载未初始化时返回空串，net 层会跳过详情类候选。
+     */
+    private fun detailSeriesId(): String =
+        if (::seriesId.isInitialized) seriesId else ""
     private lateinit var title: String
     private lateinit var cover: String
     private var vidList: List<String> = emptyList()
@@ -155,6 +168,14 @@ class PlayerActivity : AppCompatActivity() {
      * AV1 有声黑屏（线上 au20esnxau，TCL MT5879 / OMX.MS.AV1.Decoder）。
      */
     private var firstFrameRendered = false
+    /* ---- 取流归因（HgPlaySummary）：本集起播时刻 / 首帧耗时 / 是否已打总账 ----
+     * 三处打点（firstframe / end / fail）共享同一份计数：计数器只在 NetClient 侧累加，
+     * 打点只读，因此不会重复计数。hgEpisodeActive 是「本集总账未打」的闸门，
+     * 任一处打完置 false；hgFirstFrameLogged 只守卫首帧那一行，不影响本集继续播放。 */
+    private var hgPlayStartedAt = 0L
+    private var hgFirstFrameMs = -1L
+    private var hgEpisodeActive = false
+    private var hgFirstFrameLogged = false
 
     /** AV1 集是否已经为「无首帧」自动切过一次软解（防无限重试）。 */
     private var av1SoftRetried = false
@@ -228,6 +249,25 @@ class PlayerActivity : AppCompatActivity() {
      * 若仍失败 → 运行期否决 HEVC 重取 H.264；再失败 → 切软解重试一次；再失败 → 报错终态。
      */
     private var autoHevcSkipVid: String? = null
+
+    // ===== 软解分级策略（按 RAM 决定「能不能软解 / 软解到多少 P」） =====
+
+    /**
+     * 「H.264 变体也救不回」之后的整体降档上限（像素高），替代路径②。
+     * >0 时 [maxVariantHeight] 会把它并进取流上限（之后每集都压到该档）；
+     * 切集时清空（见 [switchEpisode]），不跨集污染。
+     */
+    private var lowMemAltCapHeight = 0
+
+    /**
+     * 软解分级决策缓存：每次进 Activity 只读一次 /proc/meminfo。
+     * 详见 [computeSoftDecodeTier]。
+     */
+    private val softDecodeTier: SoftDecodeDecision by lazy { computeSoftDecodeTier() }
+
+    /** 上一次已经打过日志的分级决策（同一决策不重复刷，见 [logSoftDecodeDecision]）。 */
+    private var softDecisionLogged: SoftDecodeDecision? = null
+
     /**
      * 切集抑制的安全兜底：STATE_READY / onPlayerError 理论上都会解除抑制，
      * 但为了防任何未知的卡死路径（如某些 ROM 回调丢失），切集时同时挂一个
@@ -459,6 +499,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
+            // 画幅变化 = 解码器刚被重配（换档 / 首播升级 / 重建播放器）：从这一刻起给停滞看门狗
+            // 一个宽限期，别把「新解码器还没出第一帧」的 1~2s 空窗判成画面停滞。
+            videoPipelineRebuiltAt = System.currentTimeMillis()
             // tkhd 解析结果优先（解密时已拿到，含旋转元数据）；无 tkhd 时回退 ExoPlayer 回调
             if (tkhdWidth > 0 && tkhdHeight > 0) {
                 if (tkhdRotation == 90 || tkhdRotation == 270) {
@@ -496,10 +539,37 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun onRenderedFirstFrame() {
             firstFrameRendered = true
+            // 取流归因：首帧耗时只记第一次（切档重建不会再算一次起播）
+            if (hgFirstFrameMs < 0L && hgPlayStartedAt > 0L) {
+                hgFirstFrameMs = System.currentTimeMillis() - hgPlayStartedAt
+            }
             lastVideoFrameAt = System.currentTimeMillis()
+            videoPipelineRebuiltAt = lastVideoFrameAt
+            stallQuietUntil = 0L
+            stallFrameConfirm = 0
             AppLog.d("PlayerActivity", "首帧渲染 编码=" + currentVariantCodec + playbackTag())
+            // 取流归因：首帧出来立刻打一条 state=firstframe（不再等退出才打总账）
+            emitHgPlaySummary("firstframe", "rendered")
             // 真正出画面的那一刻才收起转圈（无感切集的核心：有画面就不该有 loading）
             hideLoading()
+        }
+
+        /**
+         * 拖动 / seek / 换档后时间轴会跳变，画面在跳变瞬间本来就是空的：
+         * 重置「画面链路刚重建」基准，让看门狗进入 [HG_WARMUP_MS] 宽限期。
+         * 没有这一步时，用户在 1.0x 下拖一下进度条就可能触发一次「仅画面停滞」误判。
+         */
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            val now = System.currentTimeMillis()
+            videoPipelineRebuiltAt = now
+            lastVideoFrameAt = now
+            stallSampleAt = now
+            stallSamplePos = newPosition.positionMs
+            stallFrameConfirm = 0
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -555,7 +625,8 @@ class PlayerActivity : AppCompatActivity() {
                     playCurrent()
                     return
                 }
-                showError("视频文件异常，请检查设备存储空间后重试（" + error.errorCodeName + "）")
+                showError("视频文件异常，请检查设备存储空间后重试（" + error.errorCodeName + "）",
+                        reason = "io_corrupt")
                 return
             }
 
@@ -592,6 +663,9 @@ class PlayerActivity : AppCompatActivity() {
                 // 瞬时失败先用同样的档重试一次，才是对代价最小的响应。
                 if (vid != null && autoDecodeRetryVid != vid) {
                     autoDecodeRetryVid = vid
+                    // 持久化解码否决记账：第一次失败只累计；同一集再失败时由下面的
+                    // 二级 disableHevc 再记一次，两次即达阈值落盘（重启后仍只挑 H.264）。
+                    noteHevcDecodeFailure("decode_retry1:" + error.errorCodeName)
                     AppLog.d("PlayerActivity", "解码失败(" + error.errorCodeName
                             + ")，清缓存按原档重取流重试（暂不否决 HEVC）vid=" + vid)
                     toast("画面解码失败，正在重试")
@@ -603,7 +677,10 @@ class PlayerActivity : AppCompatActivity() {
                 if (vid != null && autoHevcSkipVid != vid) {
                     autoHevcSkipVid = vid
                     try {
-                        NetClient.disableHevc()
+                        // 传 this 落盘：累计阈值后即便进程重启也默认要 H.264
+                        // 注意此处是匿名 Listener 内部，必须显式限定外层 Activity
+                        NetClient.disableHevc(this@PlayerActivity,
+                                "decode_retry2:" + error.errorCodeName)
                     } catch (e: Throwable) {
                         AppLog.d("PlayerActivity", "disableHevc 失败: " + (e.message ?: ""))
                     }
@@ -616,20 +693,101 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // 三级：切软解重试一次
                 if (vid != null && autoSoftFailoverVid != vid && !decoderSoft) {
-                    // 守卫（B9）：低内存设备软解高分辨率 HEVC 预期
-                    // OutOfMemoryError（线上 1994MB 的 VIDAA 电视实测），不再白切一次，
-                    // 直接给可读错误终态。
-                    // 线上 6560MB 的 DWIN-380P 软解 1924p 能 READY（日志 18:58:31）——
-                    // 守卫按内存放宽：总内存 ≥3GB 允许高分辨率软解自救，播着卡也比报错强；
-                    // 读不到内存（-1）仍按低内存保守拒绝。低档位（≤480p）始终允许自救。
+                    // 守卫（B9）：低内存设备软解高分辨率 HEVC 预期 OutOfMemoryError
+                    // （线上 1994MB 的 VIDAA 电视软解 1080p 实测），不再白切一次。
+                    // 分级后：≥3GB 不限高；2~3GB 允许但强制 ≤720P + 低缓冲；
+                    // <2GB 仍拒绝自动软解，但先走 H.264 变体 / 整体降档，全部失败才报错。
                     val hevcCodec = currentVariantCodec.contains("bytevc1")
                             || currentVariantCodec.contains("h265")
                             || currentVariantCodec.contains("hevc")
-                    if (hevcCodec && currentVariantHeight > 480 && !softDecodeViable()) {
-                        AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
-                                + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
-                        showError(getString(R.string.decoder_hevc_soft_oom))
-                        return
+                    if (hevcCodec && currentVariantHeight > 480) {
+                        // ── 冲突裁决（integ/32bit-v5，2026-12-29）────────────────────────
+                        // fix/softdecode-lowmem 与 fix/hevc-lowmem-soft 改的是同一道守卫，
+                        // 语义互补而非互斥，故两套判定都保留，用 [HEVC_LOWMEM_SOFT_ENABLED]
+                        // 选路（默认 true = 走低内存分级放行）：
+                        //   路 B（true）：[decideHevcSoftFailover]——按「有无 HEVC 硬解 /
+                        //     height≤720p / 可用内存>400MB」放行软解，解决 2GB 机
+                        //     （MI PAD / Tegra K1）硬解没起来 + 软解被拦 = 黑屏；
+                        //   路 A（false）：[softDecodeTier]——按总内存三档
+                        //     （≥3GB 不限高 / 2~3GB ≤720P + 低缓冲 / <2GB 拒绝）。
+                        // 两路的「拒绝之后去处」也都保留：能走 H.264 变体 / 整体降档就先走
+                        // （[tryLowMemoryAlternatives]），替代全部用尽才报可读错误。
+                        // 结果：两根分支的原有行为都可达，没有为了消冲突删任何一方逻辑。
+                        if (HEVC_LOWMEM_SOFT_ENABLED) {
+                            // 路 B：低内存机 HEVC 分级软解放行（fix/hevc-lowmem-soft）
+                            val lowmem = decideHevcSoftFailover(currentVariantHeight)
+                            logSoftDecodeDecision("soft-failover-lowmem vid=" + vid
+                                    + " variant=" + currentVariantHeight + "p codec=" + currentVariantCodec)
+                            if (!lowmem.allow) {
+                                AppLog.e("PlayerActivity", "HgHevcLowmem decision=deny height="
+                                        + currentVariantHeight + " availMb=" + lowmem.availMb
+                                        + " hw=" + lowmem.hw + " reason=" + lowmem.reason
+                                        + " vid=" + vid, null)
+                                if (SOFT_DECODE_TIERED_ENABLED) {
+                                    AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                            + "p 软解被分级策略拒绝，走替代路径（H.264 变体/降档）vid=" + vid, null)
+                                    tryLowMemoryAlternatives(vid, softDecodeTier)
+                                } else {
+                                    AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                            + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
+                                    showError(getString(R.string.decoder_hevc_soft_oom), reason = "soft_oom")
+                                }
+                                return
+                            }
+                            if (lowmem.soft) {
+                                AppLog.d("PlayerActivity", "HgHevcLowmem decision=allow-soft height="
+                                        + currentVariantHeight + " availMb=" + lowmem.availMb
+                                        + " hw=" + lowmem.hw + " reason=" + lowmem.reason
+                                        + " vid=" + vid)
+                            }
+                            // 中档限高（fix/softdecode-lowmem 的 2~3GB ≤720P 仍生效）：
+                            // 当前 HEVC 档高于软解限高 → 先降档再软解（硬解已证明不行）
+                            val capHeight = softDecodeTier.maxHeight
+                            if (capHeight > 0 && currentVariantHeight > capHeight) {
+                                AppLog.d("PlayerActivity", "HEVC " + currentVariantHeight
+                                        + "p 超软解限高 " + capHeight + "p，改为 ≤"
+                                        + capHeight + "p 软解 vid=" + vid)
+                                autoSoftFailoverVid = vid
+                                decoderSoft = true
+                                updateDecoderLabel()
+                                toast(getString(R.string.decoder_auto_soft_capped, capHeight))
+                                currentEpisodeFailed = false
+                                rebuildPlayer()
+                                return
+                            }
+                        } else {
+                            // 路 A：按总内存三档分级（fix/softdecode-lowmem）
+                            val decision = softDecodeTier
+                            logSoftDecodeDecision("soft-failover vid=" + vid
+                                    + " variant=" + currentVariantHeight + "p codec=" + currentVariantCodec)
+                            if (!decision.allow) {
+                                if (!SOFT_DECODE_TIERED_ENABLED) {
+                                    // 总开关关闭：严格回到旧行为（直接给可读错误终态）
+                                    AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                            + "p 软解预期 OOM（低内存设备，已重取流仍下发 HEVC），跳过软解自救 vid=" + vid, null)
+                                    showError(getString(R.string.decoder_hevc_soft_oom),
+                                            reason = "soft_oom")
+                                    return
+                                }
+                                AppLog.e("PlayerActivity", "HEVC " + currentVariantHeight
+                                        + "p 软解被分级策略拒绝（RAM<2GB 预期 OOM），走替代路径 vid=" + vid, null)
+                                tryLowMemoryAlternatives(vid, decision)
+                                return
+                            }
+                            // 中档：当前 HEVC 档高于软解限高 → 先降档再软解（硬解已证明不行）
+                            if (decision.maxHeight > 0 && currentVariantHeight > decision.maxHeight) {
+                                AppLog.d("PlayerActivity", "HEVC " + currentVariantHeight
+                                        + "p 超软解限高 " + decision.maxHeight + "p，改为 ≤"
+                                        + decision.maxHeight + "p 软解 vid=" + vid)
+                                autoSoftFailoverVid = vid
+                                decoderSoft = true
+                                updateDecoderLabel()
+                                toast(getString(R.string.decoder_auto_soft_capped, decision.maxHeight))
+                                currentEpisodeFailed = false
+                                rebuildPlayer()
+                                return
+                            }
+                        }
                     }
                     autoSoftFailoverVid = vid
                     AppLog.d("PlayerActivity", "解码失败(" + error.errorCodeName
@@ -644,7 +802,7 @@ class PlayerActivity : AppCompatActivity() {
                     return
                 }
             }
-            showError(describePlaybackError(error))
+            showError(describePlaybackError(error), reason = "decode")
         }
     }
 
@@ -678,6 +836,40 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile
     private var lastDecoderName = ""
 
+    // ============ 「仅画面停滞」修复（fix/stall-render）新增状态 ============
+
+    /**
+     * 逐帧心跳的帧序号（与 [lastVideoFrameAt] 配套）。
+     * 只看时间戳分不清「回调没来」和「回调来了但同一帧重复上屏」；有了序号，
+     * 自救前可以先确认解码器**确实一帧新画面都没输出**（见 [checkVideoStallFixed]）。
+     */
+    @Volatile
+    private var videoFrameSeq = 0L
+
+    /** 「仅画面」帧停的连续确认次数：500ms 轮询一次，确认 [HG_FRAME_CONFIRM_SAMPLES] 次才动作。 */
+    private var stallFrameConfirm = 0
+
+    /** 首次确认帧停时的播放位置，用来区分「仅画面冻结」（位置还在走）与「整体冻结」。 */
+    private var stallFrameConfirmPos = 0L
+
+    /** 递进式自救已走到第几级（0 = 本集还没动过），见 [escalateStall]。 */
+    private var stallLadderStep = 0
+
+    /** 当前自救阶梯属于哪一集（[vidList] 里的 vid）：换集才清零，同集内重建继续往下一级走。 */
+    private var stallLadderVid = ""
+
+    /** 「换 Surface」这一级只做一次（换过还不行就只能重进播放器了）。 */
+    private var stallSurfaceSwapped = false
+
+    /** 自救动作后的静默期：给新解码器出首帧的时间，期间不判定停滞。 */
+    private var stallQuietUntil = 0L
+
+    /** 画面链路（解码器 / Surface / 画幅）最近一次被重建的时间，宽限见 [HG_WARMUP_MS]。 */
+    private var videoPipelineRebuiltAt = 0L
+
+    /** 自救阶梯已耗尽并打过日志，之后不再每 500ms 刷一行。 */
+    private var stallGaveUp = false
+
     /** 软解降速提示是否已经弹过（每次进入播放器只提醒一次，不每集都弹）。 */
     private var softSpeedCapNotified = false
 
@@ -702,6 +894,7 @@ class PlayerActivity : AppCompatActivity() {
     private val frameHeartbeat = androidx.media3.exoplayer.video.VideoFrameMetadataListener {
             _, _, _, _ ->
         lastVideoFrameAt = System.currentTimeMillis()
+        videoFrameSeq++
     }
 
     private val frameAnalytics = object : AnalyticsListener {
@@ -788,13 +981,277 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    /** 当前实际下发的片源是不是 HEVC（bytevc1/h265/hevc/hvc1）。 */
+    private fun isHevcSource(): Boolean {
+        val c = currentVariantCodec.lowercase()
+        return c.contains("bytevc1") || c.contains("h265")
+                || c.contains("hevc") || c.contains("hvc1")
+    }
+
     /**
-     * 高分辨率软解自救是否值得尝试：总内存 ≥3GB（线上 6560MB 的 DWIN-380P
-     * 软解 1924p HEVC 能 READY，日志 18:58:31）；读不到内存（-1）时保守拒绝。
-     * 阈值依据：1994MB 的 VIDAA 电视软解 1080p 实测 OOM，3769MB 的小米电视余量充足。
+     * 持久化解码否决记账：只有 HEVC 片源才计。
+     *
+     * <p>H.264 失败与 HEVC 兼容性无关，计进去会误伤一台其实能硬解 HEVC 的机器。
+     * 同一设备累计 [HevcVeto.HEVC_VETO_FAIL_THRESHOLD] 次后 [HevcVeto] 落盘，
+     * 之后取流默认只要 H.264，进程重启/TTL 内都生效。
+     * <p>软解自救的放行门槛（本函数与之无关，见 [softDecodeViable] /
+     * [decideHevcSoftFailover]）：fix/hevc-lowmem-soft 在原「总内存 ≥3GB」之上
+     * 补了低内存分级放行，原阈值保留在 [decideHevcSoftFailover] 的第③步。
      */
-    private fun softDecodeViable(): Boolean {
-        return DeviceInfo.totalMemoryMb() >= 3 * 1024
+    private fun noteHevcDecodeFailure(reason: String) {
+        if (!isHevcSource()) return
+        try {
+            HevcVeto.noteFailure(this, reason)
+        } catch (e: Throwable) {
+            AppLog.d("PlayerActivity", "HevcVeto.noteFailure 失败: " + (e.message ?: ""))
+        }
+    }
+    /** 软解分级决策结果。[maxHeight] = 0 表示不额外限制。 */
+    private class SoftDecodeDecision(
+        val allow: Boolean,
+        val tier: String,
+        val ramMb: Long,
+        val maxHeight: Int,
+        val reason: String
+    )
+
+    /**
+     * 软解分级决策（32 位低内存机型「只有 HEVC 片源」死路修复）。
+     *
+     * 旧策略「RAM < 3GB 一律禁止软解」把这类机器直接判死：硬解失败 →
+     * 二级自愈排除 HEVC 重取流 → 服务端仍只下发 HEVC → 三级软解被守卫拦下 →
+     * 只剩报错，连降级都没有。改为分级：
+     *  - RAM ≥ 3GB：允许软解、不限高（原行为；线上 6560MB 的 DWIN-380P
+     *    软解 1924p HEVC 能 READY）；
+     *  - 2GB ≤ RAM < 3GB：允许软解，但强制 ≤720P（见 [softDecodeMaxHeight]）
+     *    且软解时用低缓冲 LoadControl（见 [buildPlayer]）——32 位进程里整集缓冲
+     *    与解码帧、下载/解密缓冲叠加，是低内存 OOM 的主要推手之一；
+     *  - RAM < 2GB（含读不到内存 -1）：禁止自动软解（1994MB 的 VIDAA 电视
+     *    软解 1080p 实测 OOM），但不再直接报错，改走
+     *    [tryLowMemoryAlternatives]：先选 H.264 变体，再整体降到 ≤480P。
+     *
+     * 高分辨率软解自救是否值得尝试，只由这里判定；[SOFT_DECODE_TIERED_ENABLED]
+     * 置 false 即整段回退到旧的「≥3GB」单阈值行为。
+     */
+    private fun computeSoftDecodeTier(): SoftDecodeDecision {
+        val ram = try {
+            DeviceInfo.totalMemoryMb()
+        } catch (_: Throwable) {
+            -1L
+        }
+        if (!SOFT_DECODE_TIERED_ENABLED) {
+            val ok = ram >= SOFT_DECODE_RAM_HIGH_MB
+            return SoftDecodeDecision(
+                ok,
+                if (ok) SOFT_DECODE_TIER_HIGH else SOFT_DECODE_TIER_LOW,
+                ram, 0,
+                if (ok) "tiered=off 内存充足" else "tiered=off 旧策略<3GB 一律拒绝"
+            )
+        }
+        // 读不到总内存（-1）时保持旧策略的保守结论：不当作高内存机
+        return when {
+            ram >= SOFT_DECODE_RAM_HIGH_MB -> SoftDecodeDecision(
+                true, SOFT_DECODE_TIER_HIGH, ram, 0, "内存充足，软解不限高"
+            )
+            ram >= SOFT_DECODE_RAM_MID_MB -> SoftDecodeDecision(
+                true, SOFT_DECODE_TIER_MID, ram, SOFT_DECODE_MID_MAX_HEIGHT,
+                "2~3GB 仅允许≤" + SOFT_DECODE_MID_MAX_HEIGHT + "p 软解 + 低缓冲"
+            )
+            ram > 0 -> SoftDecodeDecision(
+                false, SOFT_DECODE_TIER_LOW, ram, 0,
+                "<2GB 软解高清档会 OOM，改走 H.264 变体/降档"
+            )
+            else -> SoftDecodeDecision(
+                false, SOFT_DECODE_TIER_LOW, ram, 0, "读不到总内存，按旧策略保守拒绝"
+            )
+        }
+    }
+
+    /**
+     * 打印分级决策，真机取证用（[AppLog] 固定格式，便于 grep 统计）：
+     * `HgSoftDecode decision=allow tier=mid ram=1928MB maxHeight=720 reason=...`
+     * 同一决策只打一次；[event] 非空表示关键分支，强制打。
+     */
+    private fun logSoftDecodeDecision(event: String = "") {
+        val d = softDecodeTier
+        if (event.isEmpty() && d === softDecisionLogged) return
+        softDecisionLogged = d
+        AppLog.d("PlayerActivity", "HgSoftDecode decision=" + (if (d.allow) "allow" else "deny")
+                + " tier=" + d.tier
+                + " ram=" + (if (d.ramMb > 0) d.ramMb else "unknown") + "MB"
+                + " maxHeight=" + d.maxHeight
+                + " reason=" + d.reason
+                + (if (event.isEmpty()) "" else " event=" + event))
+    }
+
+    /**
+     * 是否允许软解（分级决策 allow；旧调用点语义不变）。
+     *
+     * 三级自愈里 HEVC 片源的「切软解」守卫另有 [decideHevcSoftFailover]
+     * （fix/hevc-lowmem-soft 的低内存分级放行，开关 [HEVC_LOWMEM_SOFT_ENABLED]）；
+     * 它的第③步仍然回落本函数，所以两条判定不是替代关系，而是「先分级、再回落」。
+     */
+    private fun softDecodeViable(): Boolean = softDecodeTier.allow
+
+    /**
+     * 当前软解状态下的像素高上限（0 = 不额外限制），并进 [maxVariantHeight]。
+     * 中档强制 720；低档只对「用户手动开软解」生效，压到 480（自动软解已被拒绝）。
+     */
+    private fun softDecodeMaxHeight(): Int {
+        if (!SOFT_DECODE_TIERED_ENABLED) return 0
+        if (!decoderSoft && !softDecoding) return 0
+        val d = softDecodeTier
+        return if (d.allow) d.maxHeight else SOFT_DECODE_LOW_FALLBACK_HEIGHT
+    }
+
+    /**
+     * 低内存档（RAM < 2GB）拒绝 HEVC 高清软解后的**可执行替代**（代价从低到高）：
+     *  ① H.264 变体：否决 HEVC 后重取流（与二级自愈共用 NetClient.disableHevc
+     *     运行期否决位，服务端变体排序会把 HEVC 排到最后）；
+     *  ② 整体降到 ≤480P 再试（连 H.264 高清也放弃）；
+     *  ③ 都没有才报「设备不支持该清晰度」。
+     */
+    private fun tryLowMemoryAlternatives(vid: String, decision: SoftDecodeDecision) {
+        if (autoHevcSkipVid != vid) {
+            autoHevcSkipVid = vid
+            try {
+                NetClient.disableHevc()
+            } catch (e: Throwable) {
+                AppLog.d("PlayerActivity", "disableHevc 失败: " + (e.message ?: ""))
+            }
+            AppLog.d("PlayerActivity", "HgSoftDecode fallback=avc vid=" + vid + "（已否决 HEVC，重取流）")
+            currentEpisodeFailed = false
+            replayCurrentEpisode()
+            toast(getString(R.string.decoder_retry_avc))
+            return
+        }
+        if (lowMemAltCapHeight == 0) {
+            lowMemAltCapHeight = SOFT_DECODE_LOW_FALLBACK_HEIGHT
+            AppLog.d("PlayerActivity", "HgSoftDecode fallback=p" + SOFT_DECODE_LOW_FALLBACK_HEIGHT
+                    + " vid=" + vid + "（无可用 H.264，整体降档重试）")
+            currentEpisodeFailed = false
+            deleteAllCachedClearFiles(vid)
+            replayCurrentEpisode()
+            return
+        }
+        AppLog.e("PlayerActivity", "HgSoftDecode fallback=exhausted vid=" + vid
+                + " ram=" + (if (decision.ramMb > 0) decision.ramMb else "unknown") + "MB", null)
+        showError(getString(R.string.decoder_quality_unsupported), reason = "quality_unsupported")
+    }
+
+    /**
+     * HEVC 软解自救的分级放行结论（供三级自愈与结构化日志使用）。
+     *
+     * @param allow 是否放行（允许切软解再试一次）
+     * @param soft true=仅因「低内存机分级放行」而放行（日志 decision=allow-soft）
+     * @param hw 本机是否有可用的 HEVC 硬解解码器
+     * @param availMb 当前可用内存（MB，读不到为 -1）
+     * @param reason 结构化日志原因码：hw-hevc / lowmem-soft / height<=480 /
+     *               totalmem-3g / flag-off / height>720 / avail<=400mb / avail-unknown
+     */
+    private class HevcSoftDecision(
+        val allow: Boolean,
+        val soft: Boolean,
+        val hw: Boolean,
+        val availMb: Long,
+        val reason: String
+    )
+
+    /**
+     * HEVC「切软解自救」分级判定（2026-12-29 低内存机修复）。
+     *
+     * 旧逻辑（本文件原 628 行）：HEVC 且 >480p 时只认 [softDecodeViable]（总内存 ≥3GB），
+     * 2GB 机器一律拒绝——硬解初始化失败 + 软解被拦 = 黑屏，且日志里解码器 0 次初始化
+     * （MI PAD / Tegra K1 / 32 位包，线上 4 份日志）。
+     *
+     * 新顺序（严格按此顺序短路）：
+     *  ① 本机有 HEVC 硬解解码器 → 放行（硬解优先；软解只是「硬解这条路失败后」的兜底）；
+     *  ② 硬解不可用，但 [HEVC_LOWMEM_SOFT_ENABLED]、height ≤ [HEVC_LOWMEM_MAX_HEIGHT]、
+     *     可用内存 > [HEVC_LOWMEM_MIN_FREE_MB] → 放行（软解，老机器也能播到 720p）；
+     *  ③ 否则按旧逻辑：≤480p 或总内存 ≥3GB 放行，其余拒绝。
+     *
+     * 说明：height ≤0（元数据缺失）按「未知」处理，仍走 ②/③——原实现只在 >480p 时才
+     * 进这道门，故 ≤480p 分支与旧行为等价，不会因本函数多拦一档。
+     */
+    private fun decideHevcSoftFailover(height: Int): HevcSoftDecision {
+        val hw = hasHevcHardwareDecoder()
+        val availMb = availableMemoryMb()
+        // ① 硬解可用：放行（与旧逻辑一致，旧逻辑对硬解集也从不拦）
+        if (hw) return HevcSoftDecision(true, false, hw, availMb, "hw-hevc")
+        // ② 低内存分级：开关 + 高度封顶 + 可用内存余量（严格大于，留出页缓存/解码器上下文）
+        if (HEVC_LOWMEM_SOFT_ENABLED
+            && height <= HEVC_LOWMEM_MAX_HEIGHT
+            && availMb > HEVC_LOWMEM_MIN_FREE_MB
+        ) {
+            return HevcSoftDecision(true, true, hw, availMb, "lowmem-soft")
+        }
+        // ③ 旧逻辑：低档位（≤480p）始终允许；总内存 ≥3GB 允许高分辨率软解
+        if (height <= 480) return HevcSoftDecision(true, false, hw, availMb, "height<=480")
+        if (softDecodeViable()) return HevcSoftDecision(true, false, hw, availMb, "totalmem-3g")
+        val reason = when {
+            !HEVC_LOWMEM_SOFT_ENABLED -> "flag-off"
+            height > HEVC_LOWMEM_MAX_HEIGHT -> "height>" + HEVC_LOWMEM_MAX_HEIGHT
+            availMb < 0 -> "avail-unknown"
+            else -> "avail<=" + HEVC_LOWMEM_MIN_FREE_MB + "mb"
+        }
+        return HevcSoftDecision(false, false, hw, availMb, reason)
+    }
+
+    /**
+     * 本机是否有可用的 HEVC 硬解解码器。
+     *
+     * 口径与 [NetClient.deviceSupportsHevc] 保持一致：MediaCodecList 里存在
+     * `video/hevc`、非编码器、名字不含 google/software/sw./ffmpeg（即系统软解不算）的
+     * 解码器；另外剔除 [HardwareRenderersFactory] 黑名单里「初始化后 native abort」的
+     * 厂商解码器（选了它必崩，等于没有硬解）。
+     * 结果缓存到 [hevcHwSupportCache]（MediaCodecList 查询实测 ~11ms，一次会话只查一次）。
+     */
+    private fun hasHevcHardwareDecoder(): Boolean {
+        hevcHwSupportCache?.let { return it }
+        var ok = false
+        try {
+            val infos = android.media.MediaCodecList(
+                android.media.MediaCodecList.REGULAR_CODECS
+            ).codecInfos
+            for (info in infos) {
+                if (info.isEncoder) continue
+                val name = info.name.lowercase()
+                if (name.contains("google") || name.contains("software")
+                    || name.contains("sw.") || name.contains("ffmpeg")
+                ) {
+                    continue // 软解，不计入硬解能力
+                }
+                if (HardwareRenderersFactory.isKnownCrashing(name)) continue // 硬解工厂同样不选它
+                if (info.supportedTypes.any { "video/hevc".equals(it, ignoreCase = true) }) {
+                    ok = true
+                    break
+                }
+            }
+        } catch (e: Throwable) {
+            ok = false
+        }
+        AppLog.d("PlayerActivity", "HEVC 硬解探测=" + ok)
+        hevcHwSupportCache = ok
+        return ok
+    }
+
+    /**
+     * 当前可用内存（MB）。
+     *
+     * 用 ActivityManager.MemoryInfo.availMem（系统估算的「可分配 + 可回收」内存），
+     * 比 /proc/meminfo 的 MemFree 更贴近解码器实际能拿到的量；读不到返回 -1，
+     * 调用方按保守处理（不因「读不到」而放行）。
+     * 之所以不扩 [DeviceInfo]：本次改动范围限定在 PlayerActivity.kt，且该口径只服务本判定。
+     */
+    private fun availableMemoryMb(): Long {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return -1L
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            if (mi.availMem > 0) mi.availMem / (1024L * 1024L) else -1L
+        } catch (e: Throwable) {
+            -1L
+        }
     }
 
     /**
@@ -960,7 +1417,8 @@ class PlayerActivity : AppCompatActivity() {
             buildPlayer()
         } catch (t: Throwable) {
             AppLog.e("PlayerActivity", "创建播放器失败（系统库冲突=" + sysRisk + "）", t)
-            showError("本机系统组件与播放器冲突，暂时无法播放。请把电视系统升级到最新版后重试")
+            showError("本机系统组件与播放器冲突，暂时无法播放。请把电视系统升级到最新版后重试",
+                    reason = "player_init")
             return
         }
         player!!.setVideoSurfaceView(surfaceView)
@@ -1040,18 +1498,9 @@ class PlayerActivity : AppCompatActivity() {
         epBtnPrev.setOnClickListener { switchEpGroup(-1) }
         epBtnNext.setOnClickListener { switchEpGroup(1) }
 
-        surfaceView.setOnClickListener {
-            // 手机端没有菜单键：菜单展开时点画面先收起菜单，其余情况维持点按暂停
-            when {
-                menuPanel.visibility == View.VISIBLE -> hideMenu()
-                // 失败提示带「重试」时，点画面/按确定键直接重播。
-                // 注意：遥控器确定键会先被这个 click 监听消费（不会走到 onKeyDown），
-                // 所以这里必须优先判定错误态，否则 OK 键会被当成「暂停/继续」。
-                errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE ->
-                    retryPlayback()
-                else -> togglePlayPause()
-            }
-        }
+        // 手机端没有菜单键：菜单展开时点画面先收起菜单，其余情况维持点按暂停。
+        // 判定抽到 [onSurfaceTap]：停滞自救第 4 级会换一块新的 SurfaceView，监听要能复用。
+        surfaceView.setOnClickListener { onSurfaceTap() }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
@@ -1118,7 +1567,7 @@ class PlayerActivity : AppCompatActivity() {
         if (vidList.isEmpty()) {
             // 没有可播内容：提示而不是 finish()，避免用户看到"莫名其妙退回选集"
             releaseSwitchGuard()
-            showError(getString(R.string.empty))
+            showError(getString(R.string.empty), reason = "empty_list")
             return
         }
         if (currentPos < 0 || currentPos >= vidList.size) {
@@ -1127,6 +1576,14 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         val vid = vidList[currentPos]
+
+        // 取流归因：上一集若还挂着未打的总账（比如切集没走 onDestroy），先补打一条
+        if (hgEpisodeActive) emitHgPlaySummary("end", "switch")
+        hgEpisodeActive = true
+        hgFirstFrameLogged = false
+        hgPlayStartedAt = System.currentTimeMillis()
+        hgFirstFrameMs = -1L
+        App.netClient.hgSessionReset()
 
         // 取消上一次未完成的取流/解密请求，避免旧响应晚到覆盖新集
         playJob?.cancel()
@@ -1184,6 +1641,18 @@ class PlayerActivity : AppCompatActivity() {
         lastVideoFrameAt = 0L
         stallSamplePos = 0L
         stallSampleAt = 0L
+        stallFrameConfirm = 0
+        stallQuietUntil = 0L
+        videoPipelineRebuiltAt = 0L
+        // 自救阶梯按「集」清零，而不是按「每次 playCurrent」：自救动作自己就会
+        // rebuildPlayer→playCurrent，若在这里无脑清零，梯队在「降档→重建→又被判停滞→
+        // 再降档」里原地循环，等价于 8 连救那个 bug 的另一种形态。
+        if (stallLadderVid != vid) {
+            stallLadderVid = vid
+            stallLadderStep = 0
+            stallSurfaceSwapped = false
+            stallGaveUp = false
+        }
 
         updateEpisodeInfo()
         // 无感切集：不立刻弹转圈，延迟 400ms 仍没出画面再显示（见 scheduleLoading）。
@@ -1252,11 +1721,20 @@ class PlayerActivity : AppCompatActivity() {
                             + " 依据=" + (if (decoderSoft) "手动软解" else "本集解码器为软解")
                             + " vid=" + vid)
                 }
+                // 分级决策取证：内存档位直接决定「能不能软解 / 软解到多少 P」，
+                // 每集起播打一条（同一决策只打一次，见 logSoftDecodeDecision）。
+                logSoftDecodeDecision()
+                if (softDecodeMaxHeight() > 0 || lowMemAltCapHeight > 0) {
+                    AppLog.d("PlayerActivity", "HgSoftDecode 取流上限="
+                            + (if (limit > 0) limit.toString() + "P" else "不限")
+                            + " tier=" + softDecodeTier.tier
+                            + " vid=" + vid)
+                }
                 val video = withContext(Dispatchers.IO) {
                     // 显式选档（非「自动」）时允许试本机探测判为不可用的编码：
                     // 有些 ROM 谎报/查询失败会把 1080P 电视判成「无 HEVC」，
                     // 只留 H.264 的 360 档，用户看到「锁 360、手动切没用」。
-                    App.netClient.videoModel(vid, limit, qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(vid, limit, qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 if (gen != playGen) return@launch
                 // 记录服务端实际给出的档位（服务端可能没有所请求档，会回退到最接近的）
@@ -1330,7 +1808,15 @@ class PlayerActivity : AppCompatActivity() {
                                 "网络异常：域名解析失败，请检查电视的网络或 DNS 设置后重试"
                             else -> e.message ?: getString(R.string.load_failed)
                         },
-                        canRetry = limited || e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG)
+                        canRetry = limited || e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG,
+                        reason = when {
+                            limited -> "limited"
+                            e.message == NetClient.DEVICE_IDENTITY_FAILED_MSG -> "identity"
+                            isMemoryError(e) -> "memory"
+                            e.message?.contains("无法解析主机") == true
+                                    || e.message?.contains("UnknownHost") == true -> "dns"
+                            else -> "start_fail"
+                        })
             }
         }
     }
@@ -1356,7 +1842,13 @@ class PlayerActivity : AppCompatActivity() {
             softTierDown(from)
         }
         // 画面停滞自适应降档优先于其它上限（取更小者）
-        val capped = if (stallCapHeight > 0 && (soft <= 0 || stallCapHeight < soft)) stallCapHeight else soft
+        var capped = if (stallCapHeight > 0 && (soft <= 0 || stallCapHeight < soft)) stallCapHeight else soft
+        // 软解分级限高：RAM 2~3GB 强制 ≤720P，低内存档手动软解压到 480P（见 computeSoftDecodeTier）。
+        // 只约束软解状态；硬解的显式清晰度不受影响。
+        val tierCap = softDecodeMaxHeight()
+        if (tierCap > 0 && (capped <= 0 || tierCap < capped)) capped = tierCap
+        // 低内存替代②：H.264 高清也放不出来时整体降到 ≤480P 再试（见 tryLowMemoryAlternatives）
+        if (lowMemAltCapHeight > 0 && (capped <= 0 || lowMemAltCapHeight < capped)) capped = lowMemAltCapHeight
         // 首播降档：临时压到 720P，等后台备好高档再切回（见 maybeStartStartupBoost）
         if (startupCapHeight > 0 && (capped <= 0 || startupCapHeight < capped)) return startupCapHeight
         return capped
@@ -1414,7 +1906,18 @@ class PlayerActivity : AppCompatActivity() {
             QualityMode.P1080 -> "1080"
             QualityMode.ORIGIN -> "full"
         }
-        if (!softCapActive()) return base
+        if (!softCapActive()) {
+            // 软解分级限高 / 低内存替代降档同样改变实际码率：档位标记必须跟着变，
+            // 否则同一「自动/显式档」会误命中更高码率的旧缓存（与软解降档同一原因）。
+            val tierCap = softDecodeMaxHeight()
+            val altCap = lowMemAltCapHeight
+            val mark = when {
+                altCap > 0 -> "a" + altCap
+                tierCap > 0 -> "t" + tierCap
+                else -> null
+            }
+            return if (mark != null) base + "_" + mark else base
+        }
         // 软解降档后的文件与实际内容不一致时不能复用旧档缓存（否则降档形同虚设），
         // 标记里带上实际请求上限；AUTO 的基准随本集高度浮动，同样必须带数值。
         val cap = maxVariantHeight()
@@ -2021,6 +2524,51 @@ class PlayerActivity : AppCompatActivity() {
         return currentVariantHeight
     }
 
+    /**
+     * 取流归因：一集播放打一条总账 HgPlaySummary（字段口径见 docs/qa/32bit/applog-enrich.md）。
+     * 三处打点：state=firstframe（首帧渲染即刻打）/ end（onDestroy、用户返回、切集前）/
+     * fail（失败退出）。计数器只由 NetClient 在每轮取流时累加，这里只读，所以重复调用
+     * 不会重复计数；hgEpisodeActive 闸门保证同一集不会打出两条「终结」总账。
+     * firstFrameMs 未出首帧写 -1；codec 归一成 h264/h265/av1；resolution 写 "<N>P" 或 "-"。
+     */
+    private fun emitHgPlaySummary(state: String, reason: String = "-") {
+        if (!hgEpisodeActive) return
+        if (state == "firstframe") {
+            // 首帧行打完本集还要继续播：只守卫这一行，不动 hgEpisodeActive
+            if (hgFirstFrameLogged) return
+            hgFirstFrameLogged = true
+        } else {
+            hgEpisodeActive = false
+        }
+        val height = actualQualityHeight()
+        val line = App.netClient.hgPlaySummary(
+            state,
+            reason,
+            hgFirstFrameMs,
+            hgCodecLabel(currentVariantCodec),
+            if (height > 0) "${height}P" else "-"
+        )
+        AppLog.d("HgPlaySummary", line)
+    }
+
+    private fun hgCodecLabel(codec: String?): String {
+        val c = codec?.lowercase(Locale.ROOT) ?: return "-"
+        return when {
+            c.contains("hevc") || c.contains("265") -> "h265"
+            c.contains("av01") || c.contains("av1") -> "av1"
+            c.contains("264") -> "h264"
+            else -> hgSafeCodec(c)
+        }
+    }
+
+    private fun hgSafeCodec(codec: String): String {
+        // 只留字母数字，避免任何奇怪字符进日志
+        val sb = StringBuilder()
+        for (ch in codec) if (ch.isLetterOrDigit()) sb.append(ch)
+        val s = sb.toString()
+        return if (s.isEmpty()) "-" else s.take(12)
+    }
+
     private fun updateQualityLabel() {
         val label = getString(QUALITY_MODES[qualityIndex].labelRes)
         val soft = if (softCapActive()) "（软解降档）" else ""
@@ -2055,6 +2603,22 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
+     * 低内存软解用的 LoadControl：小缓冲 + 不回看缓冲（见 [SOFT_DECODE_LOW_BUFFER_MS]）。
+     * 注意 ExoPlayer 没有「解码线程数」公开 API，线程数由系统解码器自己决定；
+     * 这里能压的是「缓冲里的码流体积」，配合软解限高 720 一起降低峰值内存。
+     */
+    private fun lowMemoryLoadControl(): DefaultLoadControl =
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                SOFT_DECODE_LOW_BUFFER_MS,
+                SOFT_DECODE_LOW_BUFFER_MAX_MS,
+                SOFT_DECODE_LOW_BUFFER_FOR_PLAYBACK_MS,
+                SOFT_DECODE_LOW_BUFFER_FOR_REBUFFER_MS
+            )
+            .setBackBuffer(0, false)
+            .build()
+
+    /**
      * 创建播放器。软解时用自定义 RenderersFactory 只保留 Audio/Video 软解码器；
      * 硬解时用系统默认（MediaCodec 优先，软解兜底）。
      */
@@ -2072,6 +2636,13 @@ class PlayerActivity : AppCompatActivity() {
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
         if (decoderSoft) {
             builder.setRenderersFactory(SoftwareRenderersFactory(this))
+            // 分级策略：<3GB 软解必须收小缓冲——默认整集缓冲 50s，与解码帧、
+            // 下载/解密缓冲在 32 位进程地址空间里叠加，是低内存 OOM 的主要推手之一。
+            // 总开关关闭时不改缓冲，严格保持旧行为。
+            if (SOFT_DECODE_TIERED_ENABLED && softDecodeTier.tier != SOFT_DECODE_TIER_HIGH) {
+                builder.setLoadControl(lowMemoryLoadControl())
+                logSoftDecodeDecision("soft-buffer tier=" + softDecodeTier.tier)
+            }
         } else {
             // 硬解：默认解码器优先 + 剔除已知会 SIGABRT 的厂商解码器
             // （MITV4 的 OMX.amlogic.hevc.decoder.awesome 初始化成功、约 1s 后
@@ -2129,7 +2700,7 @@ class PlayerActivity : AppCompatActivity() {
         currentEpisodeFailed = true
         AppLog.d("PlayerActivity", "【检验环节4】STATE_READY 无视频轨（audio-only），快速失败")
         try { player?.stop() } catch (_: Exception) {}
-        showError(getString(R.string.play_error_no_video_track))
+        showError(getString(R.string.play_error_no_video_track), reason = "no_video_track")
     }
 
     /**
@@ -2194,7 +2765,8 @@ class PlayerActivity : AppCompatActivity() {
             AppLog.e("PlayerActivity", "AV1 集 " + (AV1_FIRST_FRAME_TIMEOUT_MS / 1000)
                     + "s 未渲染首帧（有声黑屏）vid=" + this.vidList.getOrNull(this.currentPos), null)
             player?.pause()
-            showError("该集片源是 AV1，本机解码器只出声音不出画面，请按上下键换一集", true)
+            showError("该集片源是 AV1，本机解码器只出声音不出画面，请按上下键换一集", true,
+                    reason = "av1_no_frame")
         }, AV1_FIRST_FRAME_TIMEOUT_MS)
     }
 
@@ -2242,6 +2814,15 @@ class PlayerActivity : AppCompatActivity() {
         // 切回硬解时倍速不再受限，文案里的「（软解上限 1.5x）」要同步消失（O-06）
         updateSpeedLabel()
         val label = getString(if (decoderSoft) R.string.menu_decoder_soft else R.string.menu_decoder_hard)
+        // 手动切回硬解＝用户显式要求再试 HEVC：清掉落盘的持久否决，否则取流会一直
+        // 只要 H.264，用户看到的现象就是「切硬解没用」。
+        if (!decoderSoft) {
+            try {
+                if (HevcVeto.clear(this)) toast(getString(R.string.hevc_veto_cleared))
+            } catch (e: Throwable) {
+                AppLog.d("PlayerActivity", "HevcVeto.clear 失败: " + (e.message ?: ""))
+            }
+        }
         toast(getString(R.string.menu_decoder_switched, label))
         rebuildPlayer()
     }
@@ -2534,7 +3115,7 @@ class PlayerActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val video = withContext(Dispatchers.IO) {
-                    App.netClient.videoModel(vid, target, qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(vid, target, qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 // ⚠️ 不能走 prepareClearFile：它按 vid+档位缓存，720P 起播时已经把
                 // clear_<vid>_auto720.mp4 写好了，这里会直接命中缓存返回 720P 文件，
@@ -2598,7 +3179,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // 预取窗口内也不做同剧下一集：feed 模式下一步必然是换剧
                 val video = withContext(Dispatchers.IO) {
-                    App.netClient.videoModel(first.vid, maxVariantHeight(), qualityIndex != QUALITY_AUTO)
+                    App.netClient.videoModel(first.vid, maxVariantHeight(), qualityIndex != QUALITY_AUTO, detailSeriesId())
                 }
                 withContext(Dispatchers.IO) {
                     for (v in video.variants) {
@@ -2682,7 +3263,7 @@ class PlayerActivity : AppCompatActivity() {
                         AppLog.d("PlayerActivity", "预加载 pos=$pos vid=$vid")
                         val video = withContext(Dispatchers.IO) {
                             App.netClient.videoModel(vid, maxVariantHeight(),
-                                    qualityIndex != QUALITY_AUTO)
+                                    qualityIndex != QUALITY_AUTO, detailSeriesId())
                         }
                         withContext(Dispatchers.IO) {
                             // ⚠️ 与 prepareClearFile 保持一致：明文变体（encrypted=false）
@@ -2919,6 +3500,8 @@ class PlayerActivity : AppCompatActivity() {
         autoHevcSkipVid = null
         autoSoftFailoverVid = null
         ioRetriedVid = null
+        // 低内存替代降档只对「本次播放」有效，切集即清（见 tryLowMemoryAlternatives）
+        lowMemAltCapHeight = 0
         // 清理「新预取窗口之外」的明文临时文件。
         // 关键：不能整目录删——新窗口（当前集起 PREFETCH_AHEAD 集）里若已有
         // 预加载文件，删掉会让缓存永远命中不了（预加载失效、切集又变卡）。
@@ -3330,7 +3913,12 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showError(message: String, canRetry: Boolean = false) {
+    /**
+     * 失败退出：展示错误面板，并打一条 state=fail 的取流归因总账（reason 为机器可读的失败档位）。
+     * 同一集若已打过终结总账（hgEpisodeActive=false），这里不会再重复打。
+     */
+    private fun showError(message: String, canRetry: Boolean = false, reason: String = "error") {
+        emitHgPlaySummary("fail", reason)
         errorText.text = getString(R.string.play_error, message)
         errorPanel.visibility = View.VISIBLE
         errorRetry.visibility = if (canRetry) View.VISIBLE else View.GONE
@@ -3569,6 +4157,11 @@ class PlayerActivity : AppCompatActivity() {
      * 每集最多重建 [STALL_MAX_REBUILDS] 次，超限不再动（源本身坏掉时避免无限重建闪屏）。
      */
     private fun checkVideoStall(p: ExoPlayer) {
+        if (HG_STALL_FIX) checkVideoStallFixed(p) else checkVideoStallLegacy(p)
+    }
+
+    /** 旧判定（[HG_STALL_FIX] = false 时的回滚路径），行为与 2.1.6.4 完全一致。 */
+    private fun checkVideoStallLegacy(p: ExoPlayer) {
         val now = System.currentTimeMillis()
         val pos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
         // 暂停 / 缓冲 / 拖动进度条 / 切集准备期：画面与进度本来就不该动，重置基准
@@ -3636,6 +4229,10 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         if (stallRecoveries >= 2) {
+            // 反复停滞＝解码器长期喂不上帧。HEVC 在 32 位/partial 硬解机型
+            // （mipad/Tegra K1）上就是这种形态：声音照走、画面停住、重启才好。
+            // 按「停滞超阈值」计入持久否决，避免每次冷启动再踩一遍。
+            noteHevcDecodeFailure("stall:" + frameFrozenMs + "ms:" + lastDecoderName)
             if (stallRebuilds >= STALL_MAX_REBUILDS) {
                 AppLog.d("PlayerActivity", "画面反复停滞，已重建 " + stallRebuilds + " 次，停止自救")
                 return
@@ -3655,6 +4252,237 @@ class PlayerActivity : AppCompatActivity() {
         try {
             p.seekTo(pos)
         } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * 修复版停滞判定（[HG_STALL_FIX] = true 时生效），相对 [checkVideoStallLegacy] 只改「判定」，
+     * 不改「看什么信号」：
+     *
+     * 1. **不该有帧的时段一律不算停滞**：拖动、切集、首帧未到、解码器/画幅刚重建、自救静默期
+     *    都重置基准。旧实现只判「暂停 / 非 READY」，于是换档、首播升级（720P→1080P 切回高清）、
+     *    seek 之后的 1~2s 正常空窗会被 1s 阈值判成停滞——applog-old2 首帧渲染后 1.76s 就报了
+     *    一次「帧停=1341ms 类型=仅画面」，紧接着同一集又渲染了一次 1080x1920 首帧，正好复现。
+     * 2. **「仅画面」要 4s（[HG_STALL_FRAME_MS]）才动，或位置前进下连续两次确认**：500ms 采样
+     *    很容易落在「刚丢完一批帧、下一批还没上屏」的瞬间，1.0x/1.5x 都一样。
+     * 3. **位置不走就不算「仅画面」**：进度也冻住说明是整体卡死，走 hard 分支（同样放宽到
+     *    [HG_STALL_HARD_MS]），不在缓冲/起播尾巴里抢跑做动作；真在缓冲（isLoading）再给
+     *    [HG_BUFFER_GRACE_MS] 宽限，慢网不被当成死锁。
+     *
+     * 动作交给 [escalateStall]（递进式、每级一次），不再「每 6s 重新数一次自救次数」。
+     */
+    private fun checkVideoStallFixed(p: ExoPlayer) {
+        val now = System.currentTimeMillis()
+        val pos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
+        // ① 本来就不该有帧的时段
+        if (!p.isPlaying || p.playbackState != Player.STATE_READY
+                || tracking || switchingEpisode
+                || (!firstFrameRendered && videoFrameSeq == 0L)
+                || now - videoPipelineRebuiltAt < HG_WARMUP_MS
+                || now < stallQuietUntil) {
+            lastVideoFrameAt = now
+            stallSamplePos = pos
+            stallSampleAt = now
+            stallFrameConfirm = 0
+            return
+        }
+        if (lastVideoFrameAt == 0L) lastVideoFrameAt = now
+        if (stallSampleAt == 0L) stallSampleAt = now
+        if (pos != stallSamplePos) {
+            stallSamplePos = pos
+            stallSampleAt = now
+        }
+
+        val frameFrozenMs = now - lastVideoFrameAt
+        val posFrozenMs = now - stallSampleAt
+        // ② 整体冻结（进度也不走）
+        val hard = posFrozenMs >= HG_STALL_HARD_MS
+        if (!hard && frameFrozenMs < HG_STALL_FRAME_MS) {
+            stallFrameConfirm = 0
+            return
+        }
+        // 真在缓冲（isLoading）时进度停是正常的：给 8s，慢网别当死锁
+        if (hard && p.isLoading && posFrozenMs < HG_BUFFER_GRACE_MS) return
+        // ③ 「仅画面」：位置必须真的在前进，且连续两次采样都冻住才动作
+        if (!hard) {
+            if (pos <= stallFrameConfirmPos) return
+            if (stallFrameConfirm == 0) {
+                stallFrameConfirm = 1
+                stallFrameConfirmPos = pos
+                return
+            }
+            stallFrameConfirm++
+            if (stallFrameConfirm < HG_FRAME_CONFIRM_SAMPLES) return
+        }
+        stallFrameConfirm = 0
+
+        val cause = "帧停=${frameFrozenMs}ms 进度停=${posFrozenMs}ms 位置=$pos" +
+                " 解码器=$lastDecoderName 硬解=${!decoderSoft && !softDecoding}" +
+                " 档=${currentVariantHeight}P 类型=${if (hard) "整体冻结" else "仅画面"}"
+        escalateStall(p, cause, hard)
+    }
+
+    /**
+     * 递进式自救：**每级只做一次**，做不动就跳下一级，4 级走完就彻底停手。
+     *
+     *  1. `decoder-reinit`：摘掉再挂回输出 Surface。Media3 看到 Surface 变化会重配渲染器，
+     *     等价于在同集内重建解码器，但保留取流/解密缓存，代价最小；
+     *  2. `tier-down-…`：降一档（只在「自动」清晰度下做，用户显式选的档不悄悄降）；
+     *  3. `soft-decode`：切软解并重建播放器，绕开楔死的厂商 OMX 硬解；
+     *  4. `surface-rebuild`：换一块全新的 SurfaceView 再重建播放器——旧 Surface 的
+     *     BufferQueue 被解码器写坏时，复用同一块 Surface 重建也会继续黑屏。
+     *
+     * 旧实现（[checkVideoStallLegacy]）的形态是「第 1 次原地 seek、第 2 次才重建播放器」，
+     * 而 `STALL_RESCUE_ENABLED=false` 时**一个动作都不做**，只在 6s 间隔里反复打日志：
+     * applog2 第 1 集 720P 连打 8 条、42 秒画面全程冻着，就是这么来的。
+     */
+    private fun escalateStall(p: ExoPlayer, cause: String, hard: Boolean) {
+        if (stallGaveUp) return
+        if (stallLadderStep >= HG_LADDER_STEPS) {
+            stallGaveUp = true
+            AppLog.d("PlayerActivity", "HgStallFix action=give-up cause=" + cause + playbackTag())
+            return
+        }
+        val now = System.currentTimeMillis()
+        lastStallRecoverAt = now
+        stallRecoveries++
+        var action = "none"
+        while (stallLadderStep < HG_LADDER_STEPS) {
+            when (stallLadderStep) {
+                0 -> {
+                    stallLadderStep = 1
+                    action = "decoder-reinit"
+                    reinitVideoDecoder()
+                    break
+                }
+                1 -> {
+                    stallLadderStep = 2
+                    val next = stallTierDown()
+                    if (next > 0) {
+                        action = "tier-down-" + currentVariantHeight + "P-to-" + next + "P"
+                        applyStallTierDown(next)
+                        break
+                    }
+                }
+                2 -> {
+                    stallLadderStep = 3
+                    if (!decoderSoft && softDecodeViable()) {
+                        action = "soft-decode"
+                        applyStallSoftDecode()
+                        break
+                    }
+                }
+                else -> {
+                    stallLadderStep = HG_LADDER_STEPS
+                    if (!stallSurfaceSwapped) {
+                        action = "surface-rebuild"
+                        applyStallSurfaceRebuild()
+                    }
+                    break
+                }
+            }
+        }
+        // 动作之后给新解码器出首帧的时间：这段静默期里判定直接短路，避免「自救→立刻又判停滞」
+        stallQuietUntil = now + if (hard) HG_HARD_QUIET_MS else HG_QUIET_MS
+        videoPipelineRebuiltAt = now
+        lastVideoFrameAt = now
+        stallSampleAt = now
+        stallSamplePos = try { p.currentPosition } catch (_: Exception) { stallSamplePos }
+        stallFrameConfirm = 0
+        AppLog.d("PlayerActivity", "HgStallFix action=" + action + " cause=" + cause
+                + " level=" + stallLadderStep + playbackTag())
+    }
+
+    /**
+     * 第 1 级：摘掉再挂回输出 Surface，让渲染器重配解码器（保留取流与解密缓存）。
+     * 挂回延后 [HG_SURFACE_REATTACH_DELAY_MS]：立刻挂回时 Media3 可能把两次 Surface 变化
+     * 合并成一次空操作，解码器反而不会真的重建。
+     */
+    private fun reinitVideoDecoder() {
+        val p = player ?: return
+        try { p.setVideoSurfaceView(null) } catch (_: Exception) {}
+        handler.postDelayed({
+            val q = player ?: return@postDelayed
+            if (isFinishing || isDestroyed) return@postDelayed
+            try {
+                q.setVideoSurfaceView(surfaceView)
+                q.playWhenReady = true
+            } catch (_: Exception) {
+            }
+        }, HG_SURFACE_REATTACH_DELAY_MS)
+    }
+
+    /**
+     * 停滞降档的目标档：只在「自动」清晰度下生效（与 [softCapActive] 同款约定——
+     * 480/720/1080/原画是用户显式选择，必须尊重）。不适用时返回 0，由 [escalateStall] 跳到下一级。
+     */
+    private fun stallTierDown(): Int {
+        if (qualityIndex != QUALITY_AUTO) return 0
+        val tierNow = if (currentVariantHeight > 0) currentVariantHeight else maxVariantHeight()
+        if (tierNow <= 0) return 0
+        // 优先挑「本集真实下发过的」下一档；拿不到就按服务端常见档位递减
+        val next = availableHeights.filter { it in 1 until tierNow }.maxOrNull()
+                ?: nextTierDown(tierNow)
+        val floor = if (stallCapHeight > 0) stallCapHeight else Int.MAX_VALUE
+        if (next !in 1 until minOf(tierNow, floor)) return 0
+        return next
+    }
+
+    /** 第 2 级：降一档并重建播放器（等价于旧实现里 STALL_AUTO_DOWNGRADE 的那条路）。 */
+    private fun applyStallTierDown(next: Int) {
+        stallCapHeight = next
+        toast("画面卡顿，已自动降到 " + next + "P")
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /** 第 3 级：切软解并重建播放器（状态与持久化跟菜单 [cycleDecoder] 完全一致）。 */
+    private fun applyStallSoftDecode() {
+        decoderSoft = true
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean(PREF_DECODER_SOFT, true).apply()
+        softDecoding = false
+        updateDecoderLabel()
+        updateQualityLabel()
+        updateSpeedLabel()
+        val label = getString(R.string.menu_decoder_soft)
+        toast(getString(R.string.menu_decoder_switched, label))
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /** 第 4 级：换一块全新的 SurfaceView 再重建播放器。 */
+    private fun applyStallSurfaceRebuild() {
+        replaceSurfaceView()
+        try { recordHistory(force = true) } catch (_: Exception) {}
+        rebuildPlayer()
+    }
+
+    /**
+     * 把 [surfaceView] 换成全新实例：厂商解码器楔死时，那块 Surface 的 BufferQueue 可能已经
+     * 「解码器侧还占着、App 侧再也收不到帧」，此时复用同一块 Surface 重建播放器照样黑屏。
+     * 替换后字段指向新实例，后续 [buildPlayer]/[rebuildPlayer] 的 setVideoSurfaceView
+     * 与生命周期回调都自动跟到新 Surface。
+     */
+    private fun replaceSurfaceView() {
+        val parent = surfaceView.parent as? android.view.ViewGroup ?: return
+        val lp = surfaceView.layoutParams
+        parent.removeView(surfaceView)
+        val fresh = SurfaceView(this)
+        fresh.layoutParams = lp
+        fresh.isClickable = true
+        fresh.setOnClickListener { onSurfaceTap() }
+        parent.addView(fresh, 0)
+        surfaceView = fresh
+    }
+
+    /** 画面点击（点暂停 / 收菜单 / 错误态重播）：换过 SurfaceView 之后同样要能用。 */
+    private fun onSurfaceTap() {
+        when {
+            menuPanel.visibility == View.VISIBLE -> hideMenu()
+            errorPanel.visibility == View.VISIBLE && errorRetry.visibility == View.VISIBLE ->
+                retryPlayback()
+            else -> togglePlayPause()
         }
     }
 
@@ -4101,6 +4929,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // 一次播放结束：先落取流总账（state=end），再关播放器；失败退出那条已在 showError 打过，
+        // hgEpisodeActive 已置 false，这里不会重复打。
+        emitHgPlaySummary("end", "exit")
         scope.cancel()
         handler.removeCallbacksAndMessages(null)
         recordHistory(force = true)
@@ -4119,8 +4950,65 @@ class PlayerActivity : AppCompatActivity() {
         /** HEVC 解码器枚举缓存（MediaCodecList 查询实测 11ms，重建播放器不必重查） */
         private var hevcCandidatesCache: List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>? = null
 
+        /**
+         * 低内存机 HEVC 分级软解放行（2026-12-29）。
+         *
+         * 【问题】线上老设备（MI PAD / 小米平板1，Tegra K1，2GB RAM，32 位包）播 HEVC
+         * 失败，4 份日志里解码器 0 次初始化——硬解没起来，而三级自愈的软解兜底被
+         * 「总内存 <3GB 一律拒绝」的门槛拦死，用户只看到黑屏/报错。
+         *
+         * 【取值依据】
+         *  - 720p：[HEVC_LOWMEM_MAX_HEIGHT]。线上 Konka T963（Android 9）1080p HEVC 软解
+         *    每 2~3 秒丢 50~80 帧（音画严重不同步），而低端 SoC（A15/A53 级 4 核）软解
+         *    720p HEVC（约 1.5~2.5 Mbps）24~30fps 够用；且 1080p 的 hvcC 上下文 + 帧池
+         *    在 2GB 机上直接触发 OOM（1994MB VIDAA 电视实测）。所以封顶 720p，
+         *    1080p 及以上仍走旧逻辑（只有总内存 ≥3GB 才放行）。
+         *  - 400MB：[HEVC_LOWMEM_MIN_FREE_MB]。软解一路要额外吃 hvcC 上下文、
+         *    10 帧左右的 YUV420 帧池（720p 约 1.4MB/帧）与 media 缓冲；availMem 低于
+         *    400MB 时低内存机的 lowmemorykiller 会先杀本进程，放行只会变成「放行后立刻
+         *    被杀」的假成功。400MB 是「够撑起 720p 软解且留一档回收余量」的保守线。
+         *  - 默认开：[HEVC_LOWMEM_SOFT_ENABLED]。这就是本次修复本身；置 false 只关掉
+         *    「② 低内存分级放行」这一条（③ 仍与旧门槛等价），要完整回到旧行为请
+         *    git revert 本次提交（回滚方式见 docs/qa/32bit/hevc-lowmem-soft.md）。
+         */
+        private const val HEVC_LOWMEM_SOFT_ENABLED = true
+
+        /** 低内存分级放行的最大视频高度（像素）：720p，超出仍按旧逻辑判定。 */
+        private const val HEVC_LOWMEM_MAX_HEIGHT = 720
+
+        /** 低内存分级放行要求的最小可用内存（MB，ActivityManager.MemoryInfo.availMem，严格大于）。 */
+        private const val HEVC_LOWMEM_MIN_FREE_MB = 400L
+
+        /** HEVC 硬解能力探测缓存（null=未探测；与 [hevcCandidatesCache] 同源，省一次 ~11ms 查询）。 */
+        private var hevcHwSupportCache: Boolean? = null
+
         /** 允许做高清升级的最低总内存（MB）：低端盒子升级只会更卡 */
         private const val BOOST_MIN_MEMORY_MB = 2048L
+
+        // ===== 软解分级策略常量（改策略只动这一块，见 computeSoftDecodeTier） =====
+
+        /**
+         * 总开关。false = 完全恢复旧行为（RAM ≥3GB 才允许自动软解，否则直接报
+         * decoder_hevc_soft_oom）。回滚方式：把这里改成 false 重新编译即可。
+         */
+        private const val SOFT_DECODE_TIERED_ENABLED = true
+        /** 高档阈值（MB）：≥3GB 允许软解且不限高（现行为）。 */
+        private const val SOFT_DECODE_RAM_HIGH_MB = 3L * 1024
+        /** 中档阈值（MB）：2GB ≤ RAM < 3GB 允许软解，但强制 ≤[SOFT_DECODE_MID_MAX_HEIGHT]。 */
+        private const val SOFT_DECODE_RAM_MID_MB = 2L * 1024
+        /** 中档软解限高（像素高）：32 位 2GB 机只允许 720P 及以下。 */
+        private const val SOFT_DECODE_MID_MAX_HEIGHT = 720
+        /** 低档替代②（像素高）：H.264 变体也没有/仍失败时整体降到该档再试。 */
+        private const val SOFT_DECODE_LOW_FALLBACK_HEIGHT = 480
+        /** 低内存软解 LoadControl：最小缓冲 / 最大缓冲 / 起播缓冲 / 重缓冲（ms）。 */
+        private const val SOFT_DECODE_LOW_BUFFER_MS = 5_000
+        private const val SOFT_DECODE_LOW_BUFFER_MAX_MS = 15_000
+        private const val SOFT_DECODE_LOW_BUFFER_FOR_PLAYBACK_MS = 1_000
+        private const val SOFT_DECODE_LOW_BUFFER_FOR_REBUFFER_MS = 2_000
+        /** 分级档位名（只用于日志取证，grep 稳定字符串）。 */
+        private const val SOFT_DECODE_TIER_HIGH = "high"
+        private const val SOFT_DECODE_TIER_MID = "mid"
+        private const val SOFT_DECODE_TIER_LOW = "low"
 
         /**
          * 播放停滞判定阈值（见 [checkVideoStall]）：播放中超过这么久没有新帧渲染、
@@ -4163,6 +5051,48 @@ private const val VIDEO_STALL_MS = 1000L
 
         /** 每集最多「弃缓存 + 重建播放器」的次数，超出就停止自救（源本身坏掉时防无限闪屏）。 */
         private const val STALL_MAX_REBUILDS = 2
+
+        // ============ 「仅画面停滞」修复（fix/stall-render）新增开关与阈值 ============
+
+        /**
+         * 本次修复总开关：true = 走 [checkVideoStallFixed] + [escalateStall]；
+         * false = 原样回到 [checkVideoStallLegacy]（1s 阈值 + 6s 间隔 + 受
+         * [STALL_RESCUE_ENABLED] 约束的旧自救），用于线上出问题时一键回滚。
+         */
+        private const val HG_STALL_FIX = true
+
+        /**
+         * 「仅画面」停滞判定阈值（ms）。
+         *
+         * 旧值 1000ms 与真实解码行为不符：换档、首播升级（720P→1080P 切回高清）、seek 之后
+         * 解码器重建本来就有 1~2s 空窗，1s 阈值必然误报。4s 仍远小于用户可感知的「卡死」（>8s），
+         * 也不会漏掉真正的硬解楔死（applog2 故障态帧停是 6000ms 起步）。
+         */
+        private const val HG_STALL_FRAME_MS = 4_000L
+
+        /** 「整体冻结」（进度也不走）判定阈值（ms）：缓冲/起播尾巴 1~2s 很常见，旧 1s 太急。 */
+        private const val HG_STALL_HARD_MS = 2_500L
+
+        /** 「仅画面」需要的连续确认次数（500ms 一次轮询）：两次 = 至少 1s 的稳定冻结。 */
+        private const val HG_FRAME_CONFIRM_SAMPLES = 2
+
+        /** 画面链路刚重建（首帧 / 画幅变化 / seek / 自救动作）后的判定宽限（ms）。 */
+        private const val HG_WARMUP_MS = 3_000L
+
+        /** 自救动作后的静默期（ms）：给新解码器出首帧的时间，期间不判停滞。 */
+        private const val HG_QUIET_MS = 6_000L
+
+        /** 整体冻结自救后的静默期（ms）：要重走取流+重建，给得更宽。 */
+        private const val HG_HARD_QUIET_MS = 10_000L
+
+        /** 真在缓冲（isLoading）时，进度冻结多少毫秒才当成死锁而不是慢网。 */
+        private const val HG_BUFFER_GRACE_MS = 8_000L
+
+        /** 递进式自救的总级数：重建解码器 → 降档 → 切软解 → 换 Surface，每级只做一次。 */
+        private const val HG_LADDER_STEPS = 4
+
+        /** 第 1 级「摘 Surface → 挂回」之间的间隔（ms），太短会被 Media3 合并成空操作。 */
+        private const val HG_SURFACE_REATTACH_DELAY_MS = 120L
 
         /**
          * 切集后等待上一集解码器会话释放的最小间隔（ms，从切集起点起算）。

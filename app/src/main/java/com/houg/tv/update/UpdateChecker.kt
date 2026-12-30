@@ -67,7 +67,8 @@ object UpdateChecker {
     const val NEW_HOST = "https://www.h\u006fnggu\u006f.kdns.fr"
 
     /**
-     * 硬编码源列表（按顺序尝试，任一成功即采用其返回）。
+     * 硬编码源列表。**语义已变更（2026-12，P0-2）：全部探测后取 versionCode 最大者**，
+     * 不再是「首个 2xx 即采用」——旧语义下 Gitee 的陈旧清单会直接终结整条链（见 [check]）。
      *
      * 实际使用的源 = 本列表 ∪ 上次成功清单里的 mirrors ∪ 上次命中的源（见 [sources]）。
      * 即使将来硬编码源全部失效，只要本地还存着一份旧清单，就能从 mirrors 自举到新源。
@@ -75,8 +76,12 @@ object UpdateChecker {
      * 历史教训：`*.workers.dev` 在国内遭**系统性 DNS 污染**（被投毒到 Facebook / Dropbox
      * 的 IP 段），任何国内网络都连不通，永远不要再加回源列表。
      *
-     * 顺序：`www.` 子域优先——它的解析实测稳定，而部分电视（如 VIDAA）上裸域
-     * `h\u006fnggu\u006f.kdns.fr` 会 DNS 解析失败，若排在前面会白等一轮超时才切到可用域。
+     * 顺序（2026-12 调整）：`www.` 子域 → jsDelivr → Gitee → 旧裸域。
+     *  - `www.` 子域优先：解析实测稳定，部分电视（如 VIDAA）上裸域 `h\u006fnggu\u006f.kdns.fr`
+     *    会 DNS 解析失败，若排前面会白等一轮超时才切到可用域；
+     *  - **Gitee 降为 jsDelivr 之后**：Gitee 仓库里的 update.json 曾长期停在 217 / 2.1.6.1
+     *    （审计 upgrade-chain-audit.md §P0-2 实测），它只配做兜底，不该比官方源/jsDelivr 先被采信；
+     *  - 顺序只决定「同版本时选谁」与预算分配，版本号仍是第一优先级（见 [check]）。
      */
     /**
      * Gitee 镜像（国内直连，实测 8.5MB/6.2s ≈ 1.4MB/s，比 EdgeOne 快百倍级）。
@@ -85,6 +90,10 @@ object UpdateChecker {
      * ⚠️ Gitee raw 对 **>10MB 的单文件返回 403**（`large file require login for access.`）：
      * 32 位包 9MB 能下，arm64 包 12.8MB 一律 403。所以它只能当 32 位包的首选，
      * arm64 必须靠下面的 jsDelivr/GitHub 或 EdgeOne（见 [download] 的候选排序）。
+     *
+     * ⚠️ 清单新鲜度不可信：仓库的 update.json 曾长期停在 217 / 2.1.6.1（发版脚本默认
+     * 不同步 Gitee，要 `-SyncGitee` 才同步），因此它排在 jsDelivr 之后，且**不再**能
+     * 凭「首个 2xx」把整条检查链锁死（见 [check]）。
      */
     const val GITEE_MIRROR = "https://gitee.com/cheng-xue-official/gengxin/raw/master"
 
@@ -99,7 +108,11 @@ object UpdateChecker {
     const val GITHUB_MIRROR =
         "https://raw.githubusercontent.com/chengxue-official/hongguoA/main/public"
 
-    private val HOSTS = listOf(NEW_HOST, GITEE_MIRROR, JSDELIVR_MIRROR, HOST)
+    /**
+     * 源列表（P0-2 修复后的顺序）：官方主源 → jsDelivr → Gitee → 旧裸域。
+     * Gitee 退到 jsDelivr 之后——它的清单可能就是 217，排前面只会喂给客户端过期版本。
+     */
+    private val HOSTS = listOf(NEW_HOST, JSDELIVR_MIRROR, GITEE_MIRROR, HOST)
 
     /** 清单与自举源的持久化（成功读到清单后落盘，供下次检查与日志地址使用）。 */
     private const val PREFS = "update_checker"
@@ -123,7 +136,26 @@ object UpdateChecker {
     /** 重试前的等待，避免连续撞上同一段网络抖动。 */
     private const val RETRY_DELAY_MS = 400L
 
+    /**
+     * 整次检查更新的总耗时上限（毫秒）。到点立刻用「已经拿到的最大 versionCode」收工。
+     *
+     * 为什么需要：改为「全部源都探一遍」后，最坏情况是 4 个源各自吃满 connectTimeout(8s)
+     * ≈ 32s，比旧实现的「首个成功即返回」还慢。8s 后必须给用户/启动流程一个确定答案。
+     * 单次请求的超时值（HttpClientProvider: connect 8s / read 20s；下载 client 60s）
+     * **一律不动**，这里只是在外层加一个总预算。
+     */
+    private const val CHECK_BUDGET_MS = 8_000L
+
+    /** 单个源在预算内至少分到的时间片：低于它就不值得再发请求（直接判为预算耗尽）。 */
+    private const val MIN_PER_SOURCE_MS = 1_200L
+
     private const val TAG = "UpdateChecker"
+
+    /**
+     * 源选择状态行的日志 tag。需求要求「一行 AppLog 记录各源状态（url/http/vc/耗时）」，
+     * 独立成 "Update" 便于 `logcat -s Update` 直接过滤，不打散原有 "UpdateChecker" 日志族。
+     */
+    private const val TAG_SOURCE = "Update"
 
     /** 拉起安装器前的最小合法 APK 体积：小于此值基本可判定为空包/写盘截断的坏包。 */
     private const val MIN_APK_BYTES = 64 * 1024L
@@ -145,16 +177,64 @@ object UpdateChecker {
         /** 清单镜像（完整 update.json URL），下次检查时并入源列表（自举）。 */
         val mirrors: List<String> = emptyList(),
         /** 日志上传地址（随清单热切换）。空 = 调用方沿用内置默认。 */
-        val logApi: String = ""
+        val logApi: String = "",
+        /**
+         * 64 位进程被迫回落 32 位包的原因（清单缺 apk64 / 缺 sha256_64）；空 = 未回落。
+         *
+         * 交给 [install]：本机若是 64 位专属（SUPPORTED_ABIS 里没有 armeabi-v7a），装
+         * 32 位包必报 `INSTALL_FAILED_NO_MATCHING_ABIS`，用户只看到「应用未安装」（审计 P1-2）。
+         */
+        val abiFallbackReason: String = ""
     )
 
     /** 检查结果：hasUpdate=有新版本；message=给用户的提示。 */
     data class CheckResult(val hasUpdate: Boolean, val remote: Remote?, val message: String)
 
     /**
+     * 单次源探测的结果（只用于日志与选源，不对外）。
+     *
+     * 为什么要留这个结构：旧实现「首个 2xx 即 return」，出错时只知道最后一个域名的超时，
+     * 各源到底回了几几年几月的清单、谁快谁慢，日志里一概没有——P0-2 就是这么潜伏下来的。
+     */
+    private data class Probe(
+        val host: String,
+        /** HTTP 状态码；0 = 没拿到响应（DNS/连接/超时）。 */
+        val http: Int = 0,
+        val versionCode: Int = -1,
+        val note: String = "",
+        val elapsedMs: Long = 0,
+        val text: String = "",
+        val remote: Remote? = null
+    ) {
+        /** 状态行里每源一段：url、http、vc、耗时（需求要求的四要素）。 */
+        fun describe(): String {
+            val vc = remote?.versionCode?.toString() ?: "-"
+            return "url=" + updateUrl(host) +
+                    " http=" + (if (http == 0) "n/a" else http.toString()) +
+                    " vc=" + vc +
+                    " 耗时=" + elapsedMs + "ms" +
+                    (if (note.isEmpty()) "" else " 备注=" + note)
+        }
+    }
+
+    /**
      * 同步检查更新（网络操作，调用方需切 IO 线程）。
-     * 依次尝试 [sources]，每个源试 [ATTEMPTS_PER_HOST] 次（边缘偶发抖动重试即恢复），
-     * 任一成功即采用，并把清单原文落盘（供 mirrors 自举与 logApi 热切换）；全部失败才报错。
+     *
+     * **源选择策略（2026-12 重写，P0-2）**：旧实现按 [sources] 顺序逐个试，**首个 2xx 即
+     * 采用并 return**。Gitee 镜像的清单停在 217 / 2.1.6.1 时，主源一挂客户端就会拿 217 与
+     * 本机的 220 比大小 → 判「已是最新」→ 后面可能已经更新的 jsDelivr 再不尝试，用户被钉死。
+     * 现在的规则：
+     *  1. 逐源探测（[ATTEMPTS_PER_HOST] 次只用于网络异常，非 2xx / 清单坏立刻换源），
+     *     **收集**所有 2xx 清单，不做短路 return；
+     *  2. 取 versionCode **最大**的那份为准；同 versionCode 时 HTTPS 优先 → 官方源优先 →
+     *     源序靠前者优先；
+     *  3. 整次检查有总预算 [CHECK_BUDGET_MS]，每个源的切片按「剩余预算 / 剩余源数」现算，
+     *     一个慢源吃不掉后面镜像的机会，到点即用已拿到的最大者；
+     *  4. 落盘的清单也换成选中的那份（mirrors / logApi 自举随之取最新）。
+     *
+     * 另：无论成功失败都会打**一行** `Update` tag 的状态日志（各源 url/http/vc/耗时），
+     * 只在「选中的清单不比本机新却另有更高版本源」（防御告警）与「所有源都失败」时
+     * 才会额外被 QA 关注；**不弹任何额外 UI**。
      *
      * ⚠️ 错误信息必须**聚合**各次尝试的真实原因，绝不能只留最后一条——
      * 旧版 lastErr 被后一个域名覆盖，报错永远显示兜底域名的超时，
@@ -163,57 +243,174 @@ object UpdateChecker {
      * @param currentVersionCode 本机安装的 versionCode
      */
     fun check(context: Context, currentVersionCode: Int): CheckResult {
+        val startAt = System.currentTimeMillis()
+        val deadline = startAt + CHECK_BUDGET_MS
+        val hosts = sources(context).filter { it.isNotBlank() && it.startsWith("http") }
+        val probes = ArrayList<Probe>(hosts.size)
         val errors = ArrayList<String>()
-        for (host in sources(context)) {
-            if (host.isBlank() || !host.startsWith("http")) continue
-            for (attempt in 1..ATTEMPTS_PER_HOST) {
+
+        for (idx in hosts.indices) {
+            val host = hosts[idx]
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining < MIN_PER_SOURCE_MS / 2) {
+                // 预算见底：剩下的源直接记「未尝试」，别让整次检查无限拖长
+                for (j in idx until hosts.size) probes.add(Probe(hosts[j], note = "总预算耗尽，未尝试"))
+                break
+            }
+            // 时间片：剩余预算平摊给「本轮及之后」的源。主源整段 TCP 超时（8s）时，
+            // 后面三个镜像仍然各有一次机会——旧实现里这种超时会把整条链一起吞掉。
+            val sliceMs = maxOf(MIN_PER_SOURCE_MS, remaining / (hosts.size - idx))
+            val sliceEnd = System.currentTimeMillis() + minOf(sliceMs, remaining)
+            probes.add(probeHost(host, sliceEnd, deadline, errors))
+        }
+
+        val ok = probes.filter { it.remote != null }
+        // 排序：versionCode 降序 → HTTPS 优先 → 官方源优先 → 源序靠前（同版本时）
+        val best = ok.sortedWith(
+            compareByDescending<Probe> { it.remote!!.versionCode }
+                .thenByDescending { if (it.host.startsWith("https", ignoreCase = true)) 1 else 0 }
+                .thenByDescending { if (isOfficialHost(it.host)) 1 else 0 }
+                .thenBy { p -> hosts.indexOf(p.host).let { if (it < 0) Int.MAX_VALUE else it } }
+        ).firstOrNull()
+
+        if (best == null) {
+            // 全部源失败：一行状态（url/http/vc/耗时）+ 聚合原因，保留「不许只留最后一条」的教训
+            AppLog.d(TAG_SOURCE, statusOf(probes, null, currentVersionCode, "全部源失败"))
+            val msg = "检查失败：" + (if (errors.isEmpty()) "无可用源" else errors.joinToString("；"))
+            AppLog.d(TAG, msg)
+            return CheckResult(false, null, msg)
+        }
+
+        val remote = best.remote!!
+        // 落盘「选中的那份」清单：mirrors 自举 / logApi 热切换都应取最新，而不是首个 2xx 的旧清单
+        if (best.text.isNotEmpty()) rememberManifest(context, best.text, best.host)
+        AppLog.d(
+            TAG, "检查更新成功 选中=" + best.host + " 远端=" + remote.versionName +
+                    "(" + remote.versionCode + ") 总耗时=" + (System.currentTimeMillis() - startAt) + "ms"
+        )
+
+        // 防御告警：选中的清单不比本机新，却存在另一源 2xx 且 versionCode 更大。
+        // 取最大者之后理论上不可能同时成立；真出现说明选源逻辑有 bug（或清单在探测途中被换），
+        // 必须把各源状态留进日志，否则又只能靠猜。
+        val newerElsewhere = ok.any { it !== best && it.remote!!.versionCode > remote.versionCode }
+        val anomaly = remote.versionCode <= currentVersionCode && newerElsewhere
+        AppLog.d(
+            TAG_SOURCE,
+            statusOf(
+                probes, best, currentVersionCode,
+                if (anomaly) "防御告警：选中清单不比本机新，但另有源版本更高，检查选源逻辑" else "OK"
+            )
+        )
+        return if (remote.versionCode > currentVersionCode) {
+            CheckResult(true, remote, "发现新版本 v" + remote.versionName)
+        } else {
+            CheckResult(false, remote, "已是最新版本 v" + remote.versionName)
+        }
+    }
+
+    /** 一行汇总：本机 vc、选中源、每个源的四要素状态。 */
+    private fun statusOf(probes: List<Probe>, selected: Probe?, current: Int, head: String): String {
+        val sb = StringBuilder()
+        sb.append('[').append(head).append("] 本机vc=").append(current)
+        sb.append(" 选中=").append(
+            if (selected == null) "无"
+            else selected.host + "(vc=" + (selected.remote?.versionCode ?: -1) + ")"
+        )
+        for (p in probes) sb.append(" || ").append(p.describe())
+        return sb.toString()
+    }
+
+    /** 内置官方源（EdgeOne 自定义域）：同版本时优先采信它，而不是第三方镜像。 */
+    private fun isOfficialHost(host: String): Boolean {
+        val h = host.trimEnd('/')
+        return h.equals(NEW_HOST.trimEnd('/'), ignoreCase = true) ||
+                h.equals(HOST.trimEnd('/'), ignoreCase = true)
+    }
+
+    /**
+     * 探测单个源：在 [sliceEnd] / [hardDeadline] 之间把 OkHttp 的 **整次调用超时**收紧到
+     * 剩余预算（不改全局 client 的超时值），返回探测结果。
+     *
+     * 重试（[ATTEMPTS_PER_HOST]）只给网络异常；HTTP 非 2xx 与清单格式错误直接换源——
+     * 同一个 URL 再试三次也不会把 404 变成 200。
+     */
+    private fun probeHost(
+        host: String,
+        sliceEnd: Long,
+        hardDeadline: Long,
+        errors: MutableList<String>
+    ): Probe {
+        val begin = System.currentTimeMillis()
+        var lastHttp = 0
+        var lastNote = ""
+        for (attempt in 1..ATTEMPTS_PER_HOST) {
+            val now = System.currentTimeMillis()
+            val leftInSlice = sliceEnd - now
+            val leftTotal = hardDeadline - now
+            if (leftInSlice <= 0 || leftTotal <= 0) {
+                lastNote = if (lastNote.isEmpty()) "超时（预算内未取到清单）" else lastNote
+                break
+            }
+            val callMs = minOf(leftInSlice, leftTotal)
+            try {
+                val req = Request.Builder().url(updateUrl(host))
+                    .header("Cache-Control", "no-cache") // 确保拿到最新 update.json 而非缓存
+                    .build()
+                val call = HttpClientProvider.get().newCall(req)
+                // 整次调用（解析+连接+TLS+读完 body）都卡在预算内；OkHttp 3.12 支持
+                // Call.timeout()，个别 ROM 裁掉时忽略即可，外层还有硬截止时间兜着。
                 try {
-                    val req = Request.Builder().url(updateUrl(host))
-                        .header("Cache-Control", "no-cache") // 确保拿到最新 update.json 而非缓存
-                        .build()
-                    val resp = HttpClientProvider.get().newCall(req).execute()
-                    try {
-                        if (!resp.isSuccessful) {
-                            errors.add("$host HTTP ${resp.code()}")
-                            break // 该域名持续非 2xx，换下一个域名
-                        }
-                        val text = resp.body()?.string() ?: ""
-                        val remote = parse(text, host)
-                        if (remote == null) {
-                            // 单个源清单坏掉不能终止整条自举链：主源被投毒/截断时
-                            // 后面的镜像才是救命的那一个。记录原因后换下一个源。
-                            errors.add("$host 清单格式错误")
-                            AppLog.d(TAG, "清单格式错误 host=$host，改试下一个源")
-                            break
-                        }
-                        // 落盘清单原文：mirrors 下次并入源列表，logApi 供日志上传热切换
-                        rememberManifest(context, text, host)
-                        AppLog.d(TAG, "检查更新成功 host=$host 第${attempt}次 远端=${remote.versionName}")
-                        return if (remote.versionCode > currentVersionCode) {
-                            CheckResult(true, remote, "发现新版本 v${remote.versionName}")
-                        } else {
-                            CheckResult(false, remote, "已是最新版本 v${remote.versionName}")
-                        }
-                    } finally {
-                        resp.close()
+                    call.timeout().timeout(callMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                }
+                val resp = call.execute()
+                try {
+                    lastHttp = resp.code()
+                    val elapsed = System.currentTimeMillis() - begin
+                    if (!resp.isSuccessful) {
+                        errors.add("$host HTTP ${resp.code()}")
+                        // 非 2xx 是确定性结果，换源，不重试同一地址
+                        return Probe(host, lastHttp, -1, "HTTP ${resp.code()}", elapsed)
                     }
-                } catch (e: Exception) {
-                    // 网络被重置/SSL 中断/DNS 失败等：聚合真实原因后重试
-                    val why = e.message ?: e.javaClass.simpleName
-                    errors.add("$host 第${attempt}次 $why")
-                    AppLog.d(TAG, "检查更新失败 host=$host 第${attempt}次: $why")
-                    if (attempt < ATTEMPTS_PER_HOST) {
+                    val text = resp.body()?.string() ?: ""
+                    val remote = parse(text, host)
+                    if (remote == null) {
+                        // 单个源清单坏掉不能终止整条自举链：主源被投毒/截断时
+                        // 后面的镜像才是救命的那一个。记录原因后换下一个源。
+                        errors.add("$host 清单格式错误")
+                        AppLog.d(TAG, "清单格式错误 host=$host，改试下一个源")
+                        return Probe(host, lastHttp, -1, "清单格式错误", elapsed)
+                    }
+                    return Probe(
+                        host = host, http = lastHttp, versionCode = remote.versionCode,
+                        note = "第${attempt}次", elapsedMs = elapsed, text = text, remote = remote
+                    )
+                } finally {
+                    resp.close()
+                }
+            } catch (e: Exception) {
+                // 网络被重置/SSL 中断/DNS 失败/调用超时：聚合真实原因后重试
+                val why = e.message ?: e.javaClass.simpleName
+                errors.add("$host 第${attempt}次 $why")
+                AppLog.d(TAG, "检查更新失败 host=$host 第${attempt}次: $why")
+                lastNote = why
+                if (attempt < ATTEMPTS_PER_HOST) {
+                    // 退避也要留在时间片里，别把预算睡光
+                    val backoff = minOf(RETRY_DELAY_MS, maxOf(0L, sliceEnd - System.currentTimeMillis()))
+                    if (backoff > 0) {
                         try {
-                            Thread.sleep(RETRY_DELAY_MS)
+                            Thread.sleep(backoff)
                         } catch (_: InterruptedException) {
                         }
                     }
                 }
             }
         }
-        val msg = "检查失败：" + errors.joinToString("；")
-        AppLog.d(TAG, msg)
-        return CheckResult(false, null, msg)
+        return Probe(
+            host, lastHttp, -1,
+            if (lastNote.isEmpty()) "失败" else lastNote,
+            System.currentTimeMillis() - begin
+        )
     }
 
     private fun parse(text: String, host: String): Remote? = try {
@@ -221,8 +418,10 @@ object UpdateChecker {
         // 64 位进程优先拿 64 位包。BUG-119：清单没给 sha256_64 时不取 64 位包——
         // 无 sha256 等于裸下载，CDN/镜像被换成任意 APK 也校验不出来；32 位包在
         // 64 位设备上照样能装，宁可回落带校验的 apk/sha256。
+        val proc64 = is64BitProcess()
+        val apk64Field = o.optString("apk64", "")
         val sha64 = o.optString("sha256_64", "").trim()
-        val use64 = is64BitProcess() && o.optString("apk64", "").isNotEmpty() && sha64.isNotEmpty()
+        val use64 = proc64 && apk64Field.isNotEmpty() && sha64.isNotEmpty()
         val apk = o.optString(if (use64) "apk64" else "apk", "")
         if (apk.isEmpty()) null
         else Remote(
@@ -233,7 +432,14 @@ object UpdateChecker {
             notes = o.optString("notes", ""),
             sha256 = if (use64) sha64 else o.optString("sha256", "").trim(),
             mirrors = parseMirrors(o.optJSONArray("mirrors")),
-            logApi = o.optString("logApi", "").trim()
+            logApi = o.optString("logApi", "").trim(),
+            // 记录「64 位进程被迫装 32 位包」的原因，install() 才能提前识别
+            // 64 位专属设备上必失败的安装（P1-2）
+            abiFallbackReason = when {
+                !proc64 || use64 -> ""
+                apk64Field.isEmpty() -> "清单缺 apk64，回落 32 位包"
+                else -> "清单缺 sha256_64，回落 32 位包"
+            }
         )
     } catch (e: Exception) {
         null
@@ -349,13 +555,19 @@ object UpdateChecker {
         val tmp = File(dir, "update.apk.part")
         val target = File(dir, "h\u006fnggu\u006f-${remote.versionName}.apk")
         val name = remote.apkUrl.substringAfterLast('/')
-        // 下载顺序：jsDelivr（实测双 ABI 都能全量取到，速度好）→ Gitee（国内最快但
-        // 对 >10MB 单文件 403，arm64 包会秒失败，不重试）→ 清单自带 URL（EdgeOne，
-        // 慢但稳）→ GitHub raw（国内常被墙，兜底）→ 自举源。
+        // 下载候选顺序（2026-12 调整，P0-2 同批）：
+        //   ① 清单命中源（官方/主源）——同源取包最不容易被换包，也最可能是最新那份；
+        //   ② 清单里的 mirrors（**按数组顺序**，自举源优先于我们内置的镜像）；
+        //   ③ jsDelivr（双 ABI 都能全量取到，速度好，但从第一降到官方源之后：
+        //      它一旦抽风就是 3×(连接+读) 的等待，旧顺序最坏能把用户干等几分钟）；
+        //   ④ Gitee（国内最快，但对 >10MB 单文件恒 403，arm64 秒失败不重试）；
+        //   ⑤ GitHub raw（国内常被墙，兜底）；
+        //   ⑥ sources() 派生的域名（内置域名 + 上次命中源，抗"清单变了但旧源还能用"）。
         val candidates = LinkedHashSet<String>().apply {
+            add(remote.apkUrl)
+            for (m in remote.mirrors) add(originOf(m).trimEnd('/') + "/" + name)
             add(JSDELIVR_MIRROR.trimEnd('/') + "/" + name)
             add(GITEE_MIRROR.trimEnd('/') + "/" + name)
-            add(remote.apkUrl)
             add(GITHUB_MIRROR.trimEnd('/') + "/" + name)
             for (h in sources(context)) add(originOf(h).trimEnd('/') + "/" + name)
         }
@@ -483,7 +695,9 @@ object UpdateChecker {
 
     /**
      * 唤起系统安装器安装已下载的 APK。
-     * @return true 表示成功唤起安装器（不代表用户点了安装）；false 表示无法唤起。
+     * @param abiFallbackReason 非空表示这次装的是「64 位进程被迫回落的 32 位包」
+     *        （见 [Remote.abiFallbackReason]）；空 = 正常选包。
+     * @return true 表示成功唤起安装器（不代表用户点了安装）；false 表示无法唤起/预检必失败。
      *
      * 注意：这里**不**检查 canRequestPackageInstalls()——小米等 ROM 上该 API 常年
      * 返回 false（即使「允许安装未知应用」已开），据此拦截会让用户永远装不上。
@@ -496,10 +710,38 @@ object UpdateChecker {
      *     file://（API 24 以下）——部分电视安装器只认文件路径；
      *  3. 带上 EXTRA_NOT_UNKNOWN_SOURCE：5.x/6.x ROM 不带会把「未知来源」
      *     直接判死，既不安装也不给授权入口。
+     *
+     * 2026-12 补强（审计 upgrade-chain-audit.md §P1-2「64 位包回落静默失败」）：
+     *  1. 进函数即打一行 AppLog（包名/体积/进程位数/是否 ABI 回落）——旧实现只在
+     *     startActivity 抛异常时记日志，拉起成功后系统报「应用未安装」
+     *     （INSTALL_FAILED_NO_MATCHING_ABIS）时 App 侧一片空白，排查只能靠猜；
+     *  2. 64 位专属设备（SUPPORTED_ABIS 里没有 armeabi-v7a/armeabi）装 32 位回落包
+     *     **必然失败**，提前拦下并明确告知，不再让用户白点一次；
+     *  3. 三条入口全失败时写 AppLog + Toast「安装被系统拦截，请允许安装未知来源」，
+     *     UI 侧（[UpdateDialog]）另外补一次分厂商引导。
      */
-    fun install(context: Context, apk: File): Boolean {
+    fun install(context: Context, apk: File, abiFallbackReason: String = ""): Boolean {
+        val proc64 = is64BitProcess()
+        AppLog.d(
+            TAG, "开始安装 APK=" + apk.name + " 大小=" + apk.length() + "B" +
+                    " 进程64=" + proc64 + " ABI回落=" + abiFallbackReason.ifEmpty { "否" }
+        )
         if (!apk.isFile || apk.length() < MIN_APK_BYTES) {
+            AppLog.d(TAG, "安装包不可用（不存在或小于 ${MIN_APK_BYTES}B）: " + apk.absolutePath)
             toast(context, "安装包不存在或已损坏，请重新下载")
+            return false
+        }
+        if (abiFallbackReason.isNotEmpty() && proc64 && !deviceSupports32BitAbi()) {
+            // 装上去也是 INSTALL_FAILED_NO_MATCHING_ABIS，直接说清楚，别让用户去点一次注定失败的安装
+            AppLog.d(
+                TAG, "拒绝安装：本机为 64 位专属（SUPPORTED_ABIS=" +
+                        try {
+                            Build.SUPPORTED_ABIS.joinToString("/")
+                        } catch (_: Throwable) {
+                            "?"
+                        } + "），32 位包必报 NO_MATCHING_ABIS；原因：" + abiFallbackReason
+            )
+            toast(context, "本机只支持 64 位应用，请等待 64 位安装包发布")
             return false
         }
         val mime = "application/vnd.android.package-archive"
@@ -519,7 +761,10 @@ object UpdateChecker {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             }
-            if (launch(context, view)) return true
+            if (launch(context, view)) {
+                afterLaunched(context, "content:// ACTION_VIEW", abiFallbackReason)
+                return true
+            }
 
             // ② 兼容入口：部分电视 ROM 只实现了 ACTION_INSTALL_PACKAGE
             val installPackage = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
@@ -528,7 +773,10 @@ object UpdateChecker {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             }
-            if (launch(context, installPackage)) return true
+            if (launch(context, installPackage)) {
+                afterLaunched(context, "content:// ACTION_INSTALL_PACKAGE", abiFallbackReason)
+                return true
+            }
         }
 
         // ③ 老系统兜底：API < 24 还能把 file:// 交给别的应用。
@@ -547,7 +795,10 @@ object UpdateChecker {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
                 }
-                if (launch(context, i)) return true
+                if (launch(context, i)) {
+                    afterLaunched(context, "file:// 外部目录", abiFallbackReason)
+                    return true
+                }
             }
             // 最后再试原始私有路径：个别 ROM 的安装器以系统权限运行，读得到
             // /data/data，只是不认 content://。失败照旧走下面的提示。
@@ -556,10 +807,48 @@ object UpdateChecker {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             }
-            if (launch(context, raw)) return true
+            if (launch(context, raw)) {
+                afterLaunched(context, "file:// 私有缓存", abiFallbackReason)
+                return true
+            }
         }
 
-        toast(context, "无法启动安装器：请在电视的文件管理器/U盘中安装本应用的更新包")
+        // 三条入口全断：旧实现只 Toast 一句就 return false，日志里什么都没有（P1-2）。
+        // 现在把入口失败写进 AppLog，并按需求给一句可操作的提示；分厂商引导在 UpdateDialog。
+        AppLog.d(
+            TAG, "安装失败：content:// ACTION_VIEW / ACTION_INSTALL_PACKAGE / file:// " +
+                    "三条入口全部拉不起来（ROM 拦截或被「未知来源」策略拦下）"
+        )
+        toast(context, "安装被系统拦截，请允许安装未知来源后重试")
+        return false
+    }
+
+    /** 拉起成功后的统一收尾：留一行日志；ABI 回落包额外提示一次（系统随后可能弹「应用未安装」）。 */
+    private fun afterLaunched(context: Context, entry: String, abiFallbackReason: String) {
+        AppLog.d(TAG, "已唤起安装器（入口=$entry）")
+        if (abiFallbackReason.isNotEmpty()) {
+            AppLog.d(
+                TAG, "注意：本次装的是 32 位包（$abiFallbackReason）；" +
+                        "若系统随后提示「应用未安装」即为 INSTALL_FAILED_NO_MATCHING_ABIS"
+            )
+            toast(context, "正在安装 32 位包；若提示「应用未安装」，说明本机只支持 64 位应用")
+        }
+    }
+
+    /** 本机是否还支持 32 位（armeabi-v7a / armeabi）原生库；64 位专属设备返回 false。 */
+    private fun deviceSupports32BitAbi(): Boolean {
+        val abis = try {
+            Build.SUPPORTED_ABIS
+        } catch (_: Throwable) {
+            null
+        }
+        // 拿不到 ABI 列表时按「支持」处理：宁可照旧拉起安装器，也不要误拦正常设备
+        if (abis == null || abis.isEmpty()) return true
+        for (abi in abis) {
+            if (abi.equals("armeabi-v7a", ignoreCase = true) || abi.equals("armeabi", ignoreCase = true)) {
+                return true
+            }
+        }
         return false
     }
 

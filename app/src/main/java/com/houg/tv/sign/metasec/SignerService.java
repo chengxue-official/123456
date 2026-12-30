@@ -29,6 +29,11 @@ public class SignerService extends Service {
 
     public static final int MSG_SIGN = 1;
     public static final int MSG_STATE = 2;
+    /**
+     * 主进程改完 settings 容器后要求本进程退出：native 的 SharedPreferences 快照只在进程
+     * 启动那一刻读一次，容器改了不换进程等于没改（getToken() 仍 null → 不发 X-Ladon）。
+     */
+    public static final int MSG_RESET = 3;
 
     public static final String K_URL = "url";
     public static final String K_BODY = "body";
@@ -72,7 +77,12 @@ public class SignerService extends Service {
                     out.putBoolean(K_READY, MetasecSigner.ready());
                     out.putBoolean(K_APLIST, MetasecSigner.isApListReady());
                     out.putBoolean(K_OK, true);
+                    // 顺手刷新 files/.msdata/ap_ready 的时间戳（60s 节流、不阻塞）：
+                    // 主进程的跨进程观测靠「值 + 时效」，只要本进程活着状态就不该过期。
+                    MetasecSigner.refreshApReadyFile("state");
                     reply(msg, MSG_STATE, out);
+                } else if (msg.what == MSG_RESET) {
+                    doReset();
                 }
             }
         };
@@ -92,6 +102,26 @@ public class SignerService extends Service {
         } catch (Throwable ignore) {
         }
         super.onDestroy();
+    }
+
+    /**
+     * 容器被主进程纠正后主动退出本进程。
+     *
+     * <p>为什么是「自己退」而不是主进程按 pid 杀：pid 可能被系统复用，杀错目标就是事故；
+     * 本进程自杀永远对，且复用本仓既有的进程管理写法（CrashLogger 里同款
+     * {@code Process.killProcess(myPid())}），不引入新的守护/监督机制。
+     * 退出动作走 SIGKILL 自尽：ApplicationExitInfo 里是 reason=SIGNALED(SIGKILL)，
+     * 不含 SIGSEGV/SIGABRT 等原生崩溃关键字，不会被 recoverFromCrash 记成一次原生死亡。
+     */
+    private void doReset() {
+        Log.i(TAG, "SIGNER-SVC reset：settings 容器已改，退出以重读 prefs 快照 pid="
+                + android.os.Process.myPid());
+        try {
+            android.os.Process.killProcess(android.os.Process.myPid());
+        } catch (Throwable t) {
+            Log.w(TAG, "SIGNER-SVC reset killProcess 失败，退回 System.exit " + t);
+        }
+        System.exit(0);
     }
 
     private void doSign(Message msg) {
@@ -115,6 +145,9 @@ public class SignerService extends Service {
             logIdentity(url);
             out.putBoolean(K_READY, MetasecSigner.ready());
             out.putBoolean(K_APLIST, MetasecSigner.isApListReady());
+            // init 成功那一刻 MetasecSigner 已强制写过一次 ap_ready；这里补一次带节流的刷新，
+            // 覆盖「本次 init 失败 / 尚未就绪」的结论，也把时间戳顶到最近一次 binder 往返。
+            MetasecSigner.refreshApReadyFile("sign");
             if (url == null) {
                 // 预热/轮询：只跑 init，不签名。
                 out.putBoolean(K_OK, false);

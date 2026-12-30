@@ -3,6 +3,7 @@ package com.houg.tv
 import android.app.Application
 import com.houg.tv.data.SearchHistory
 import com.houg.tv.data.WatchHistory
+import com.houg.tv.net.HevcVeto
 import com.houg.tv.net.HttpClientProvider
 import com.houg.tv.net.NetClient
 import com.houg.tv.sign.DeviceRegister
@@ -51,6 +52,15 @@ object App {
         searchHistory = SearchHistory(app)
         // 开启日志文件持久化（全量、跨启动保留），必须在第一笔日志之前
         AppLog.attach(app)
+        // [exp/abi-consistency] 32 位取流 ABI 四变体实验开关：启动即读
+        // /sdcard/Android/data/com.houg.tv/files/exp.flag（0..3，缺省 0），进程内只读一次
+        com.houg.tv.net.AbiExp.warm(app)
+        // 取流归因：进程启动打一条环境行（HgEnv），云端拿到 applog 即可确认版本/ABI/机型。
+        // 开关在 NetClient.HG_REQ_SUMMARY，关掉返回 null 即不写。
+        NetClient.hgEnvLine()?.let { AppLog.d("HgEnv", it) }
+        // HEVC 解码否决持久化：扫上一次启动的日志判断是不是解码器把进程拖死的，
+        // 并载入已落盘的否决标记（冷启动后取流仍只挑 H.264）。必须在 AppLog.attach 之后。
+        HevcVeto.attach(app)
         // 全局崩溃捕获：之前用户反馈"点进去闪退回选集界面"却无迹可查，
         // 装上它之后任何未被捕获的异常都会落到日志文件，便于远程定位。
         CrashLogger.install(app)
@@ -89,11 +99,29 @@ class TvApplication : Application() {
         super.onCreate()
         // :signer 子进程只跑 metasec 签名（SignerService），不要在这里重复整套 App 初始化：
         // 否则子进程也会建 NetClient、跑注册、开看门狗，既浪费又可能把主进程状态搅乱。
-        if (isSignerProcess()) return
+        if (isSignerProcess()) {
+            // 但日志必须落盘：原先这里直接 return，AppLog.attach 从未执行，子进程里的
+            // MetasecSigner.log() 只写 android.util.Log（线上抓不到 logcat），于是
+            // 2.1.6.4(220) 真机日志里一行 metasec 初始化都没有，崩在哪一步完全无痕。
+            // attachSecondary 只做单行 O_APPEND 追加：不建内存缓冲、不轮转、不 rename。
+            AppLog.attachSecondary(this)
+            AppLog.signer("HgSigner attach proc=:signer pid=" + android.os.Process.myPid()
+                    + " bits=" + AppLog.abiBits())
+            return
+        }
         App.init(this)
-        // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，这里会把 metasec 永久停用，
-        // 之后取流直接走自研签名链 —— 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
+        // 升级自愈：签名停用哨兵带版本戳，当前 versionCode 高于上次运行版本号时清掉哨兵。
+        // 线上 2.1.6.4 的存量用户 prefs 里已落了 sign_disabled=true（无版本戳），
+        // 不清就永远 supported=false → builtin 链(Medusa 652B) → 网关 200 空体。
+        com.houg.tv.sign.metasec.MetasecSigner.onUpgradeCheck(this)
+        // 崩溃哨兵自检：上个进程若死在 metasec 的 native 签名段，第 1 次只做本会话规避
+        // （不动落盘标记），第 2 次才带版本戳落盘停用 —— 之后取流走自研签名链，
+        // 线上 32 位机型（MI PAD/q201）取流即闪退只能这样止血。
         com.houg.tv.sign.metasec.MetasecSigner.recoverFromCrash(this)
+        // 把哨兵状态压成一行 HgSignSentinel state=… 写进 applog：现场只有用户上传的
+        // applog（logcat 拿不到），要能一眼看出这台机器是「落盘停用 / 本会话否决 /
+        // 原生崩溃计数到阈值 / init 超时」中的哪一种，否则只能靠猜。
+        com.houg.tv.sign.metasec.MetasecSigner.logStartupState()
         // [metasec] 官方签名器预热：init 在 :signer 子进程里做（主进程不碰 native，崩了无感）。
         // AP 列表采集由 native 定时器在 init 后约 17.5s 触发，越早 init 首播等待越短。
         Thread {

@@ -45,10 +45,25 @@ public final class XGorgon {
         }
     }
 
-    public static final String USER_AGENT =
-        "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
-      + "Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 "
-      + "QuicVersion:c67e9834 2025-09-08)";
+    /**
+     * 取流 / 内容接口 UA。
+     *
+     * <p>2026-12-29 起与真机硬件字段同源（{@link RealDeviceFields#videoUa()}）：原来这里
+     * 写死 "Android 16; zh_CN; 25053RT47C; Build/BP2A…"，而同一批请求的 query 用的是真机
+     * 机型/系统（SignedRequest 的 device_type/os_version），UA 与 query 自相矛盾，网关有
+     * 判不一致回 200 + 0 字节的外观。XGorgon 签名本身只用 query/body/时间戳，UA 不进签名，
+     * 所以这里只换取值来源、不改算法。开关 {@link RealDeviceFields#UA_CONSISTENT} 关闭时
+     * 逐字回到旧常量。
+     *
+     * <p>★ 合并裁决（fix/ua-consistency × 统一档案实验）：合集线原有的
+     * {@code DeviceProfile.UNIFY_PROFILE} 分支整条保留在最外层——它决定「要不要把这份
+     * UA 也换成统一档案那一份」，与「UA 里的机型/系统跟 query 同源」是两个独立问题。
+     * 于是取值为：UNIFY_PROFILE 开 → 统一档案 UA（原行为）；关 → RealDeviceFields.videoUa()，
+     * 后者自己再受 UA_CONSISTENT 控制（关掉即回到旧常量）。
+     */
+    public static final String USER_AGENT = DeviceProfile.UNIFY_PROFILE
+            ? DeviceProfile.get().userAgentCronet()
+            : RealDeviceFields.videoUa();
 
     private XGorgon() {}
 

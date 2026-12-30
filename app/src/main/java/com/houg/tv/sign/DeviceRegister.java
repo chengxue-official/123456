@@ -85,9 +85,18 @@ public final class DeviceRegister {
             "https://is.snssdk.com",
     };
 
-    private static final String REGISTER_UA =
-            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; "
-                    + "Build/BP2A.250605.031.A3)";
+    /**
+     * 注册请求头 UA：与注册 body / query 的硬件字段同源（{@link RealDeviceFields#appUa()}）。
+     * 原来写死 "Android 16; zh_CN; 25053RT47C; Build/BP2A…"，与同一请求 body 里已换成真机的
+     * os_version/os_api/device_model/device_brand 自相矛盾（同一请求自称两块设备）。
+     *
+     * <p>★ 合并裁决（fix/ua-consistency × 统一档案实验）：UNIFY_PROFILE 开时仍先走统一档案 UA
+     * （原行为，{@link com.houg.tv.net.RealProfile#registerUa()}），否则走
+     * RealDeviceFields.appUa()；后者自身再受 {@link RealDeviceFields#UA_CONSISTENT} 控制。
+     */
+    private static final String REGISTER_UA = DeviceProfile.UNIFY_PROFILE
+            ? com.houg.tv.net.RealProfile.registerUa()
+            : RealDeviceFields.appUa();
 
     /** ttEncrypt 魔数（6 字节）。 */
     private static final byte[] MAGIC = {0x74, 0x63, 0x05, 0x10, 0x00, 0x00};
@@ -97,15 +106,24 @@ public final class DeviceRegister {
             "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
                     + "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
 
-    /** 与 SignedRequest 固定 query 画像保持一致（注册与业务请求须是同一台“设备”）。 */
-    private static final String PROFILE_MODEL = "25053RT47C";
-    private static final String PROFILE_BRAND = "Redmi";
-    private static final String PROFILE_MANUFACTURER = "Xiaomi";
-    private static final String PROFILE_CPU_ABI = "arm64-v8a";
-    private static final String PROFILE_OS_VERSION = "16";   // 必须字符串
-    private static final int PROFILE_OS_API = 36;
-    private static final String PROFILE_RESOLUTION = "1280*2772";
-    private static final int PROFILE_DPI = 520;
+    /**
+     * 注册画像：型号/品牌/厂商/系统版本/系统 API/分辨率/dpi 不再在这里写死，
+     * 真机取值统一走 {@link RealDeviceFields}（唯一硬件取值口，见 registerHeader 处）；
+     * 旧值留在 {@code RealDeviceFields.LEGACY_*}，只供 {@code TRUE_DEVICE_FIELDS_ALWAYS=false}
+     * 回滚时返回。历史值 {@code 25053RT47C / Redmi / Xiaomi / 16 / 36 / 1280*2772 / 520}
+     * 是散落的假机型硬编码，已收进 RealDeviceFields 的 LEGACY_*。
+     *
+     * <p>★ 2026-12-29（合并 fix/real-device-fields 到 32 位集成线）：这里只剩 cpu_abi 一项。
+     * 它刻意<b>不</b>跟随 {@link RealDeviceFields}（RealDeviceFields 不含 ABI），
+     * 取本机真实 ABI（{@code RealProfile.hostAbi()}）：32 位包连 {@code custom.host_bit}
+     * 都按真机报 32，cpu_abi 再写死 arm64-v8a 会让注册头内部自相矛盾——正是本线要消灭
+     * 的那一类问题（注册自称 64 位、实际跑在 armeabi-v7a 机顶盒上）。
+     * 0330ef2 原本主张此处写死 arm64-v8a（理由是纯 32 位电视上报真 ABI 会 200 空体），
+     * 但 fix32-abi 的实测结论（docs/qa/32bit/fix32-abi.md、abi32-truth.md）表明 host_abi
+     * 与 is_64_* 都不是空 body 的判别量，四个变体全部出流；故 32 位线保留真机 ABI。
+     * 若真机回归发现注册/取流空体，优先用 AbiExp 变体回滚，而不是改回假 ABI。
+     */
+    private static final String PROFILE_CPU_ABI = com.houg.tv.net.RealProfile.hostAbi();
     /** 与播放画像（PlaybackSigner/SignedRequest）保持一致：注册时声明为手机端。 */
     private static final String PROFILE_DRAGON_DEVICE_TYPE = "phone";
 
@@ -330,35 +348,46 @@ public final class DeviceRegister {
      */
     private static Result doRegister(OkHttpClient client, String url, boolean freshClientIds) throws Exception {
         long now = System.currentTimeMillis();
+        // 注册是这个 device_id 的「出身」：它上报的版本/机型/channel 必须与之后所有业务接口
+        // 完全一致，否则同进程两套画像（修复前：注册 74732/25053RT47C/API36，取流 74932/本机/API28）。
+        final DeviceProfile dp = DeviceProfile.UNIFY_PROFILE ? DeviceProfile.get() : null;
+        if (dp != null) dp.logOnce("register");
 
         JSONObject header = new JSONObject();
         header.put("display_name", "HG免费短剧");
         header.put("aid", 8662);
-        header.put("channel", "69310258a");
+        header.put("channel", dp != null ? dp.channel : "69310258a");
         header.put("package", "com.phoenix.read");
-        header.put("version_code", 74732);
-        header.put("app_version", "7.4.7.32");
+        header.put("version_code", DeviceProfile.UNIFY_PROFILE && dp != null
+                ? dp.versionCode : PlaybackSigner.versionCodeInt());
+        header.put("app_version", DeviceProfile.UNIFY_PROFILE && dp != null
+                ? dp.versionName : PlaybackSigner.msVersionName());
         header.put("sdk_version", "3.7.0-rc.34-fanqie-xiaoshuo");
         header.put("sdk_target_version", 29);
         header.put("git_hash", "3a88f4e");
         header.put("release_build", "b5e187f");
         header.put("os", "Android");
-        header.put("os_version", PROFILE_OS_VERSION); // 字符串！
-        header.put("os_api", PROFILE_OS_API);
-        header.put("device_model", PROFILE_MODEL);
-        header.put("device_brand", PROFILE_BRAND);
-        header.put("device_manufacturer", PROFILE_MANUFACTURER);
+        // 硬件字段：UNIFY_PROFILE 打开时与 DeviceProfile（注册/取流/内容同一画像）一致；
+        // 只有关掉统一画像时才落到 RealDeviceFields 的真机取值口。
+        // ★ 合并 fix/real-device-fields：兜底从 PROFILE_* 常量改为 RealDeviceFields.*
+        //   （唯一硬件取值口），display_density 也由写死的 "xxhdpi" 改为按密度桶实算。
+        //   两者读的是同一台真机，差异只在「Build 读不到时」的历史兜底值。
+        header.put("os_version", dp != null ? dp.osVersion : RealDeviceFields.osVersion()); // 字符串！
+        header.put("os_api", dp != null ? Integer.parseInt(dp.osApi) : RealDeviceFields.osApiInt());
+        header.put("device_model", dp != null ? dp.deviceType : RealDeviceFields.model());
+        header.put("device_brand", dp != null ? dp.deviceBrand : RealDeviceFields.brand());
+        header.put("device_manufacturer", dp != null ? dp.deviceManufacturer : RealDeviceFields.manufacturer());
         header.put("cpu_abi", PROFILE_CPU_ABI);
-        header.put("density_dpi", PROFILE_DPI);
-        header.put("display_density", "xxhdpi");
-        header.put("resolution", PROFILE_RESOLUTION);
+        header.put("density_dpi", dp != null ? Integer.parseInt(dp.dpi) : RealDeviceFields.dpiInt());
+        header.put("display_density", RealDeviceFields.densityClass());
+        header.put("resolution", dp != null ? dp.resolution : RealDeviceFields.resolution());
         header.put("language", "zh");
         header.put("timezone", 8);
         header.put("access", "wifi");
         header.put("carrier", "CHINA MOBILE");
         header.put("mcc_mnc", "46000");
-        header.put("rom", rom());
-        header.put("rom_version", romVersion());
+        header.put("rom", dp != null ? dp.romVersion : rom());
+        header.put("rom_version", dp != null ? dp.romVersion : romVersion());
         header.put("cdid", freshClientIds ? newUuid() : prefs().getString("cdid", newUuid()));
         header.put("sig_hash", "56a962410c494bbaf0b58dba20cae56f");
         header.put("openudid", freshClientIds ? random16() : openudid());
@@ -373,7 +402,8 @@ public final class DeviceRegister {
         header.put("device_platform", "android");
         JSONObject custom = new JSONObject();
         custom.put("account_region_src", "fallback");
-        custom.put("host_bit", 64);
+        // 真实位宽：32 位包（abiTarget=32）不再声明成 64 位设备。
+        custom.put("host_bit", com.houg.tv.net.RealProfile.is64Bit() ? 64 : 32);
         custom.put("account_region", "cn");
         custom.put("dragon_device_type", PROFILE_DRAGON_DEVICE_TYPE);
         header.put("custom", custom);
@@ -382,6 +412,11 @@ public final class DeviceRegister {
         header.put("is_system_app", 0);
         header.put("sdk_flavor", "china");
         header.put("guest_mode", 0);
+        // 身份日志（HgIdent）：注册是「这台设备是谁」的第一次声明，必须留一行，
+        // 线上才能比对「注册时的硬件值」与「取流 query 的硬件值」是不是同一台机器。
+        // 注册本身很便宜（缓存 + 60s 冷却），这里不做去重，每次注册都写。
+        RealDeviceFields.stamp(null,
+                RealDeviceFields.TRUE_DEVICE_FIELDS_ALWAYS ? "real" : "fake");
 
         JSONObject root = new JSONObject();
         root.put("magic_tag", "ss_app_log");
@@ -406,7 +441,9 @@ public final class DeviceRegister {
                 .header("passport-sdk-version", "5051452")
                 .header("x-neptune", "-8|50:51:59:30:40:47:49:39")
                 .header("x-ss-stub", XGorgon.ssStub(body))
-                .header("User-Agent", REGISTER_UA);
+                .header("User-Agent", DeviceProfile.UNIFY_PROFILE
+                        ? DeviceProfile.get().userAgentRegister()
+                        : REGISTER_UA);
         // 刻意不加签名头、不加 accept-encoding（见类注释 6）
 
         Response resp = client.newCall(rb.build()).execute();
@@ -842,21 +879,25 @@ public final class DeviceRegister {
         }
     }
 
+    /**
+     * rom：本机增量版本。
+     *
+     * <p>Build.VERSION.INCREMENTAL 落空时不再退回固定的 {@code eng.root.20231116.160340}
+     * （那是某台样机的私有构建号，冒充它等于继续报假档案），改用本机 Build.DISPLAY。
+     */
     private static String rom() {
         try {
             String inc = Build.VERSION.INCREMENTAL;
-            return (inc == null || inc.isEmpty()) ? "eng.root.20231116.160340" : inc;
+            if (inc != null && !inc.isEmpty()) return inc;
+            return com.houg.tv.net.RealProfile.buildId();
         } catch (Throwable t) {
-            return "eng.root.20231116.160340";
+            return com.houg.tv.net.RealProfile.buildId();
         }
     }
 
+    /** rom_version：本机机型 + {@code release-keys}（{@link com.houg.tv.net.RealProfile#romVersion()}）。 */
     private static String romVersion() {
-        try {
-            return PlaybackSignerV5.ascii(Build.MODEL, "25053RT47C") + " release-keys";
-        } catch (Throwable t) {
-            return "release-keys";
-        }
+        return com.houg.tv.net.RealProfile.romVersion();
     }
 
     private static byte[] gzip(byte[] data) throws Exception {
