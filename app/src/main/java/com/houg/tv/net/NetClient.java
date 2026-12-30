@@ -437,7 +437,7 @@ public final class NetClient {
      * 阶段继续，等待逻辑原样留给「确实发过 metasec」的空体路径）；
      * {@code false} = 一键回滚到「metasec 先发、空体后再等 AP 列表」。
      */
-    private static final boolean HG_APLIST_BUILTIN_FIRST = true;
+    private static final boolean HG_APLIST_BUILTIN_FIRST = false;
 
     /**
      * 首播前等待 metasec 初始化完成的上限（ms）。
@@ -452,7 +452,7 @@ public final class NetClient {
      * 子进程要跑 init + sign，冷启动首次约 1~3s；上限 8s 是为了「崩了别拖住首播」——
      * 超时按死亡处理，直接回自研链，用户最多多等一瞬，不会黑屏半分钟。
      */
-    private static final long ISO_SIGN_MAX_MS = 8_000L;
+    private static final long ISO_SIGN_MAX_MS = 14_000L;
 
     // ─────────────────── 签名头对数闸门（pairs/headers，2026-12-29） ───────────────────
     /**
@@ -3399,12 +3399,8 @@ public final class NetClient {
                 && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
                 && !apListBuiltinFirst) {
             try {
-                // ★ 治容器（docs/qa/32bit/pairs5-rootcause.md §4.2）：bind :signer 之前先把
-                // settings 容器「补齐 + 校正」。native 只读本进程启动那一刻的 SharedPreferences
-                // 快照，顺序错了后面所有签名头都白签；安装器若发生 repair，MetasecIso 会先把
-                // 已在跑的旧 :signer 请退出再 bind，保证新进程读到的是校正后的容器。
-                com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(
-                        com.houg.tv.App.INSTANCE.getInstance());
+                // settings 容器补齐统一由 MetasecIso.ensureSettingsInstalled 在 bind 前做
+                // （含旧 :signer 退出重读快照），此处不再重复 install。
                 // init 与 sign 全部关到 :signer 独立进程里跑（见 MetasecIso）：线上 32 位机型
                 // 在这段 native 里 SIGSEGV，主进程的 try/catch 与 UncaughtExceptionHandler
                 // 都拦不住，只能让崩溃发生在另一个进程里，主界面与播放器不受影响。

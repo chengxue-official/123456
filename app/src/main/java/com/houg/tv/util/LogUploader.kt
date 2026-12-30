@@ -124,11 +124,10 @@ object LogUploader {
         }
         val fullReport = buildReport(context) +
                 if (diag.isNotEmpty()) "\n\n===== 取流对拍 =====\n" + diag else ""
-        // 超过平台 body 上限时先截断（保留头部：设备信息在前，尾部多为重复堆栈）
-        val report = if (fullReport.length > MAX_UPLOAD_CHARS) {
-            fullReport.take(MAX_UPLOAD_CHARS) +
-                "\n……（日志过长，已截断，原始共 ${fullReport.length} 字符）……"
-        } else fullReport
+        // 超过平台 body 上限时保尾不保头：排障看的是最近一次失败现场，头部只是几小时前已恢复的开机日志。
+        // 设备信息单独保留，避免尾部截断后丢失机型/ABI/版本上下文。
+        val devHead = "===== 设备信息 =====\n" + DeviceInfo.describe(context) + "\n\n"
+        val report = ifTrunc(fullReport, devHead)
         val model = android.os.Build.MODEL.replace("\"", "'").replace("\n", " ")
         val time = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
 
@@ -320,6 +319,17 @@ object LogUploader {
     }
 
     /** 组装上报内容：设备信息 + 全量日志 + 接口信息（与 LogActivity 展示格式一致）。 */
+    private fun ifTrunc(fullReport: String, devHead: String): String {
+        if (fullReport.length <= MAX_UPLOAD_CHARS) return fullReport
+        val marker = "\n……（前段已省略，保留最新日志尾部，原始共 ${fullReport.length} 字符）……\n"
+        val tailBudget = (MAX_UPLOAD_CHARS - devHead.length - marker.length).coerceAtLeast(10_000)
+        var tail = fullReport.takeLast(tailBudget)
+        // 从整行边界开始，避免第一行只剩半截时间戳
+        val nl = tail.indexOf('\n')
+        if (nl in 0 until 400) tail = tail.substring(nl + 1)
+        return devHead + marker + tail
+    }
+
     private fun buildReport(context: Context): String {
         val logBody = AppLog.dumpFile().ifEmpty { "（暂无日志）" }
         return "===== 设备信息 =====\n" +

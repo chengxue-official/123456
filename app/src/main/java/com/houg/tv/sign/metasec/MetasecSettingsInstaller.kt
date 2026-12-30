@@ -11,10 +11,10 @@ import java.io.FileOutputStream
  * 缺这个容器时 getToken()==null、Medusa 短档(~851B)，取流 200 空体；
  * 写入后 Medusa 长档(~908B)、取流正常。必须在 MetasecSigner.init() 之前调用。
  *
- * 2026-12-30（docs/qa/32bit/pairs5-rootcause.md）：只「补缺键」不够。容器被 native 首轮
- * init 反写后，4 个关键键会带着空值/错值占位（键名在，native 就不再生成），于是
- * MSManagerUtils.getToken() 恒 null → 不发 X-Ladon → pairs=5 → 网关 200 空体。
- * 现在改成「补缺 + 校正」：空值或与 asset 不一致就按 asset 覆盖写回。
+ * 2026-12-30（2.1.7.2 修正）：只补缺键 + 修空值/过短 sdi；非空的 sdi 是 native 按本机
+ * 身份刷新出的有效值，绝不覆盖。旧逻辑「非空但 != asset 也覆盖」在 native 每次刷新 sdi 后
+ * 都把容器改回 asset 并置 pendingReset → 每次取流杀一次 :signer（MiTV-ANSP0 实测）。
+ * 现在只有真写了盘才置 pendingReset，由 MetasecIso 统一在 bind 前一次性重读快照。
  */
 object MetasecSettingsInstaller {
     private const val TAG = "MetasecPort"
@@ -24,8 +24,12 @@ object MetasecSettingsInstaller {
     private const val ASSET_DIR = "metasec/settings"
 
     /**
-     * 必须与 asset 逐字节一致的 4 个键：都是 native getToken() 的输入，
-     * 空值/错值等价于「没有」（native 看到键名在就不再重新生成）。
+     * 缺失或为空才补的 4 个键：都是 native getToken() 的输入，
+     * 空值等价于「没有」（native 看到键名在就不再重新生成）。
+     *
+     * 注意：**非空值绝不覆盖**。native 运行期会按当前设备刷新 `8662-0-sdi`，
+     * 旧逻辑「与 asset 不同就覆盖」把设备自己的 sdi 反复改回别的机器的 sdi，
+     * 每次都触发一次 :signer 退出重读（MiTV-ANSP0 实测每次取流都在杀子进程）。
      */
     private val REPAIR_KEYS = arrayOf(
         "8662-0-sdi",
@@ -33,6 +37,18 @@ object MetasecSettingsInstaller {
         "ptmr",
         "cb_value"
     )
+
+    /** sdi 正常是一长串 hex（asset 为 72 字符）；短到不成形才算坏值。 */
+    private const val SDI_MIN_LEN = 32
+
+    /** 容器已健康时的复检节流：每次取流都读一遍 xml + asset 只会刷日志和抢 IO。 */
+    private const val HEALTHY_RECHECK_MS = 60_000L
+
+    @Volatile
+    private var lastHealthyAt = 0L
+
+    @Volatile
+    private var loggedHealthy = false
 
     /** `<string name="k">v</string>` 的单条目形态：容器值是 hex/base64，值里不含 '<' / '&'。 */
     private val ENTRY_RE = Regex("<string name=\"([^\"]+)\"[^>]*>([^<]*)</string>")
@@ -78,13 +94,24 @@ object MetasecSettingsInstaller {
     fun install(context: Context): Boolean {
         var repaired = false
         try {
+            // 主 blob 尺寸不对属于真修复，不能被健康缓存跳过
+            val mlDir0 = File(context.filesDir, ".msdata/mssdk/ml")
+            val mainBlob0 = File(mlDir0, MAIN_BLOB)
+            val expected0 = assetLength(context, "ml_" + MAIN_BLOB.removePrefix("."))
+            if (mainBlob0.exists() && expected0 > 0L && mainBlob0.length() == expected0
+                    && lastHealthyAt > 0L
+                    && System.currentTimeMillis() - lastHealthyAt < HEALTHY_RECHECK_MS) {
+                return false
+            }
             // 必须先写正确的 shared_prefs（/data/data/<pkg>/shared_prefs/），不能写 files/shared_prefs/
             repaired = ensurePrefsXml(context)
             val mlDir = File(context.filesDir, ".msdata/mssdk/ml")
             val mainBlob = File(mlDir, MAIN_BLOB)
             val expectedMainSize = assetLength(context, "ml_" + MAIN_BLOB.removePrefix("."))
             if (mainBlob.exists() && expectedMainSize > 0L && mainBlob.length() == expectedMainSize) {
-                append("[BLOB] already present size=" + mainBlob.length())
+                if (repaired) {
+                    append("[BLOB] main blob present size=" + mainBlob.length() + " (prefs repaired)")
+                }
                 return repaired
             }
             if (!mlDir.exists()) mlDir.mkdirs()
@@ -134,7 +161,7 @@ object MetasecSettingsInstaller {
      * /data/data/<pkg>/shared_prefs/，结果 8 个键里 native 自建的 4 个把文件占位后，
      * sdi / risk_app_key_cache / ptmr / cb_value 永远缺失 → getToken() 恒 null。
      * 策略：文件不存在→全量写；已存在→① asset 有、容器没有的键补进去；② 4 个关键键
-     * 空值或与 asset 不一致就按 asset 覆盖（native 运行期不会再生成，留着错值等于没有）。
+     * 为空或 sdi 长度异常时按 asset 补回；native 已写出的非空值一律保留，不重写、不杀子进程。
      *
      * @return true = 本次真的写了盘
      */
@@ -147,10 +174,8 @@ object MetasecSettingsInstaller {
             val am = context.assets
             val assetText = String(am.open(ASSET_DIR + "/settings_xml").readBytes(), Charsets.UTF_8)
             val assetEntries = LinkedHashMap<String, String>()   // name -> 完整 <string …></string>
-            val assetValues = HashMap<String, String>()          // name -> 值
             for (m in ENTRY_RE.findAll(assetText)) {
                 assetEntries[m.groupValues[1]] = m.value
-                assetValues[m.groupValues[1]] = m.groupValues[2]
             }
             if (!dst.exists() || dst.length() == 0L) {
                 writeAtomic(dst, assetText.toByteArray(Charsets.UTF_8))
@@ -162,18 +187,26 @@ object MetasecSettingsInstaller {
             var cur = String(dst.readBytes(), Charsets.UTF_8)
             val curValues = HashMap<String, String>()
             for (m in ENTRY_RE.findAll(cur)) curValues[m.groupValues[1]] = m.groupValues[2]
-            // 补缺（原行为）+ 校正（新增）：4 键空值/错值一律按 asset 写回
+            // 补缺（原行为）+ 只修空值/坏值：非空的 native 刷新值原样保留
             val repair = LinkedHashMap<String, String>()   // name -> asset 完整条目
             for ((name, entry) in assetEntries) {
                 val have = curValues[name]
                 if (have == null) {
                     repair[name] = entry
-                } else if (REPAIR_KEYS.contains(name) && (have.isEmpty() || have != assetValues[name])) {
-                    repair[name] = entry
+                } else if (REPAIR_KEYS.contains(name)) {
+                    val bad = when (name) {
+                        "8662-0-sdi" -> have.trim().length < SDI_MIN_LEN
+                        else -> have.isEmpty()
+                    }
+                    if (bad) repair[name] = entry
                 }
             }
             if (repair.isEmpty()) {
-                append("[BLOB] settings_xml ok keys=" + curValues.size)
+                lastHealthyAt = System.currentTimeMillis()
+                if (!loggedHealthy) {
+                    loggedHealthy = true
+                    append("[BLOB] settings_xml ok keys=" + curValues.size + " (fill-missing/empty only)")
+                }
                 return false
             }
             for ((name, entry) in repair) {

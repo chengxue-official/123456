@@ -118,18 +118,18 @@ public final class MetasecSigner {
     public static final boolean SIGN_DEATH_NATIVE_ONLY = true;
 
     /**
-     * G7 开关与限时：:signer 的 init 段整体限时，默认 2500ms。
+     * G7 开关与限时：:signer 的 init 段整体限时。
      *
-     * <p>现象：init 与 sign 在 {@code SignerService} 的同一个 HandlerThread 上串行，native
-     * init 卡住（不是崩）时没人回收，后续每条 MSG_SIGN 都排在队尾 → 全部 binder 超时 →
-     * 2 次后永久停用，日志里只有一串 SIGNER-DIED why=timeout，分不清崩了还是卡了。
-     *
-     * <p>决策：init 交给独立守护线程，调用线程最多等 {@link #SIGN_INIT_TIMEOUT_MS}；超时
-     * 按本会话否决处理（不记死亡、不停用），并置 initTimedOut 防止二次 init 把 native
-     * 再撞一遍。开关关掉（或毫秒数 &lt;= 0）恢复旧行为：init 卡多久就等多久。
+     * <p>2.1.7.2 修正：旧值 2500ms 把慢机冷启动（dex 加载 + native init 常需 4~8s）一律
+     * 判成 init-timeout，并置旧的 initTimedOut / sessionVeto 标志永久锁死到进程重启
+     * （vivo Y66i A 13:00 整段取流 0ms 返回 signed=false 的元凶）。现在放宽到 10s，
+     * 且超时只是**有期限的退避**（{@link #INIT_RETRY_COOLDOWN_MS} 后可再试一次，
+     * 守护线程仍在跑时由 initInFlight 自然等待，绝不判死刑）。
      */
     public static final boolean SIGN_INIT_TIMEOUT_ENABLED = true;
-    public static final long SIGN_INIT_TIMEOUT_MS = 2500L;
+    public static final long SIGN_INIT_TIMEOUT_MS = 10_000L;
+    /** init 超时后的重试冷却（ms）：不是永不重试，冷却过后允许下一次 binder 调用再等一次。 */
+    public static final long INIT_RETRY_COOLDOWN_MS = 8_000L;
 
     /**
      * G8 开关：主进程在进 native（binder 往返）前同步 commit 写 risky_pending。
@@ -144,8 +144,11 @@ public final class MetasecSigner {
      */
     public static final boolean SIGN_RISKY_PENDING = true;
 
-    /** init 是否已在本进程超时过一次：超时后不再二次 init（那条原生线程可能还卡着）。 */
-    private static volatile boolean initTimedOut = false;
+    /** 上次 init 超时的时间戳：冷却期内不重复排队 init，过了冷却期允许重试。 */
+    private static volatile long lastInitTimeoutAt = 0L;
+    /** 上次 init 失败（非超时）的时间戳与冷却，防 150ms 轮询把 handler 线程打满。 */
+    private static volatile long lastInitFailAt = 0L;
+    private static final long INIT_FAIL_COOLDOWN_MS = 5_000L;
     /** init 守护线程是否在跑：并发调用时只允许一个 init 进 native。 */
     private static final java.util.concurrent.atomic.AtomicBoolean initInFlight =
             new java.util.concurrent.atomic.AtomicBoolean();
@@ -548,7 +551,7 @@ public final class MetasecSigner {
     public static final int SIGN_DEATH_LIMIT = 2;
 
     /** 单次 binder 签名的硬上限：超了就当子进程卡死在 native 里，绝不烧掉首播预算。 */
-    public static final long SIGN_SUBPROCESS_TIMEOUT_MS = 2500L;
+    public static final long SIGN_SUBPROCESS_TIMEOUT_MS = 12_000L;
 
     /**
      * 32 位是否允许调用 k3.a(100663297) —— 默认 false（永不调用）。
@@ -674,18 +677,40 @@ public final class MetasecSigner {
         return b32;
     }
 
-    /** 本进程本次会话否决 metasec：第一次死亡只做会话级规避（不落盘），第 2 次才停用。 */
-    private static volatile boolean sessionVeto = false;
+    /**
+     * 会话级否决改为**有期限退避**（毫秒时间戳，0=未否决）。
+     * 旧逻辑一次 nativeVeto/sessionVeto 就把整个进程锁死在 builtin 直到重启，
+     * 线上 0ms `signed=false alive=true` 全部由此造成。现在到期自动放行重试。
+     */
+    private static volatile long sessionVetoUntilMs = 0L;
 
-    /** 本次会话是否已否决 metasec（第一次死亡后为 true，进程重启自动失效）。 */
+    /** 当前是否处在会话级退避窗口内。 */
     public static boolean sessionVetoed() {
-        return sessionVeto;
+        long until = sessionVetoUntilMs;
+        if (until == 0L) return false;
+        if (System.currentTimeMillis() >= until) {
+            clearSessionVeto("expired");
+            return false;
+        }
+        return true;
     }
 
-    /** 第一次死亡：只做会话内规避 + 留证，绝不落盘（下次启动还会再试一次）。 */
+    /** 默认退避 60s（native 崩溃类）。 */
     public static void vetoThisSession(String why) {
-        sessionVeto = true;
-        log("HgSignSentinel action=session-veto reason=" + why);
+        vetoThisSession(why, 60_000L);
+    }
+
+    /** 退避指定毫秒：窗口内不重试 native，到期自动恢复。 */
+    public static void vetoThisSession(String why, long ms) {
+        long until = System.currentTimeMillis() + Math.max(1000L, ms);
+        sessionVetoUntilMs = until;
+        log("HgSignSentinel action=session-veto reason=" + why + " backoffMs=" + Math.max(1000L, ms));
+    }
+
+    public static void clearSessionVeto(String why) {
+        if (sessionVetoUntilMs == 0L) return;
+        sessionVetoUntilMs = 0L;
+        log("HgSignVeto clear reason=" + why);
     }
 
     /** 由主进程调用：本机判定 metasec 必崩，落盘停用（跨启动生效）。 */
@@ -739,9 +764,8 @@ public final class MetasecSigner {
             if (n >= CRASH_LIMIT) {
                 disableOnThisDevice("主进程 native 签名段连续 " + n + " 次消失（" + pending + "）");
             } else {
-                // 本次进程内规避：不再碰 native，取流直接走自研链，等下次启动再看。
-                hardUnsupported = true;
-                vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending);
+                // 有期限退避（5 分钟），不再置 hardUnsupported 把 supported() 永久打死。
+                vetoThisSession("native-crash#" + n + "/" + CRASH_LIMIT + " pending=" + pending, 300_000L);
             }
         } catch (Throwable ignore) {
         }
@@ -782,8 +806,8 @@ public final class MetasecSigner {
                     + " disabledVc=" + disabledVc
                     + " nowVc=" + appVersionCode()
                     + " crash=" + crashCount + "/" + CRASH_LIMIT
-                    + " veto=" + (sessionVeto ? 1 : 0)
-                    + " initTimeout=" + (initTimedOut ? 1 : 0)
+                    + " veto=" + (sessionVetoed() ? 1 : 0)
+                    + " initTimeout=" + (lastInitTimeoutAt > 0L ? 1 : 0)
                     + " deathMode=" + (SIGN_DEATH_NATIVE_ONLY ? "native-only" : "legacy")
                     + " initMs=" + (SIGN_INIT_TIMEOUT_ENABLED ? SIGN_INIT_TIMEOUT_MS : -1L)
                     + " risky=" + (SIGN_RISKY_PENDING ? 1 : 0));
@@ -801,7 +825,7 @@ public final class MetasecSigner {
     public static void clearSentinel(String why) {
         signDisabledCache = Boolean.FALSE;
         hardUnsupported = false;
-        sessionVeto = false;
+        sessionVetoUntilMs = 0L;
         try {
             android.content.SharedPreferences sp = guardPref();
             if (sp != null) {
@@ -887,6 +911,8 @@ public final class MetasecSigner {
      * <p>一旦确定不可用就永久缓存：重试没有意义（缺的是包内文件，不是时序）。
      */
     public static boolean supported() {
+        // :signer 子进程真正跑通了 init 时，清掉此前残留的非结构性 hardUnsupported（如超时/崩溃退避）。
+        if (hardUnsupported && initialized) hardUnsupported = false;
         return !hardUnsupported;
     }
 
@@ -985,8 +1011,13 @@ public final class MetasecSigner {
         return "1756337273341594"; // 尚未注册时的占位（注册完成后 init 会 rebind）
     }
 
-    /** 逐步初始化，每步落日志。返回 true = 全链成功。 */
-    public static synchronized boolean init(Context ctx) {
+    /**
+     * 逐步初始化，每步落日志。返回 true = 全链成功。
+     *
+     * <p>刻意不加 synchronized：本方法内部会 worker.join(SIGN_INIT_TIMEOUT_MS)，
+     * 持类锁等待会把所有并发的 synchronized sign() 全堵在门外。互斥由 initInFlight CAS 保证。
+     */
+    public static boolean init(Context ctx) {
         // 本机已判定 metasec 会杀进程：连 init 都不再碰，直接走自研链。
         initHlogLines.set(0);
         hlogCapped("init begin pid=" + android.os.Process.myPid()
@@ -1006,16 +1037,42 @@ public final class MetasecSigner {
             log("HgIso deny call=init reason=subprocess-only");
             return false;
         }
-        // 本次会话已死过一次（sessionVeto）：同样不碰 native，等下次启动再试。
-        if (sessionVeto) {
-            hardUnsupported = true;
-            log("HgSignSentinel action=skip-init reason=session-veto");
-            return false;
+        // 会话级否决已改为有期限退避：过期自动放行，绝不把整个会话锁死在 builtin。
+        if (sessionVetoUntilMs > 0L) {
+            if (System.currentTimeMillis() < sessionVetoUntilMs) {
+                return false;
+            }
+            clearSessionVeto("init-retry");
         }
-        // G7：本进程的 init 已经超时过一次。那条原生线程可能还卡在 native 里（没崩、没返回），
-        // 再排一条 init 只会把同一个 native 重入一遍，风险与收益都不划算。
-        if (initTimedOut) {
-            log("HgSignVeto reason=init-timeout-repeat pid=" + android.os.Process.myPid());
+        // G7：init 超时只进冷却，不做永久死刑。冷却期内若上一轮守护线程仍在跑，让本轮
+        // 在限定预算内等它完成（同一时刻最多一条 init 在跑），过了冷却期才允许重开。
+        if (lastInitTimeoutAt > 0L) {
+            long sinceTimeout = System.currentTimeMillis() - lastInitTimeoutAt;
+            if (sinceTimeout < INIT_RETRY_COOLDOWN_MS) {
+                if (!initInFlight.get()) {
+                    lastInitTimeoutAt = 0L;
+                } else {
+                    log("HgSignVeto reason=init-timeout-cooldown leftMs="
+                            + (INIT_RETRY_COOLDOWN_MS - sinceTimeout)
+                            + " pid=" + android.os.Process.myPid());
+                    return false;
+                }
+            } else if (initInFlight.get()
+                    && sinceTimeout < INIT_RETRY_COOLDOWN_MS * 3L) {
+                // 上一轮 init worker 还活着：只在 3 倍冷却（24s）内等它，超过视作卡死僵尸放行重试。
+                log("HgSignVeto reason=init-still-running-after-cooldown pid="
+                        + android.os.Process.myPid());
+                return false;
+            } else {
+                if (initInFlight.get()) {
+                    log("HgSignVeto reason=init-stale-reset pid=" + android.os.Process.myPid());
+                    initInFlight.set(false);
+                }
+                lastInitTimeoutAt = 0L;
+            }
+        }
+        if (lastInitFailAt > 0L && !initialized
+                && System.currentTimeMillis() - lastInitFailAt < INIT_FAIL_COOLDOWN_MS) {
             return false;
         }
         // 身份变了就重绑：应用启动时的 init 往往早于设备注册，绑的是官方兜底身份，
@@ -1077,12 +1134,21 @@ public final class MetasecSigner {
         }
         long cost = System.currentTimeMillis() - wt0;
         if (worker.isAlive()) {
-            // 超时不等于崩溃：native 可能只是慢。落 sessionVeto（重启恢复），不进死亡计数。
-            initTimedOut = true;
-            vetoThisSession("init-timeout");
+            // 超时不等于崩溃：只记退避时间戳（冷却后可重试），不置 hardUnsupported、不进死亡计数。
+            lastInitTimeoutAt = System.currentTimeMillis();
+            lastInitFailAt = lastInitTimeoutAt;
+            vetoThisSession("init-timeout", INIT_RETRY_COOLDOWN_MS);
             log("HgSignVeto reason=init-timeout cost=" + cost + "ms limit=" + SIGN_INIT_TIMEOUT_MS
-                    + "ms pid=" + android.os.Process.myPid());
+                    + "ms cooldownMs=" + INIT_RETRY_COOLDOWN_MS
+                    + " pid=" + android.os.Process.myPid());
             return false;
+        }
+        lastInitTimeoutAt = 0L;
+        if (!initialized) {
+            lastInitFailAt = System.currentTimeMillis();
+        } else {
+            lastInitFailAt = 0L;
+            clearSessionVeto("init-ok");
         }
         hlog("init wait cost=" + cost + "ms ok=" + initialized);
         return initialized;
@@ -1093,7 +1159,7 @@ public final class MetasecSigner {
      *
      * <p>为什么这里不加 synchronized：G7 的限时路径要在守护线程里跑它；若它自己再抢类锁，
      * 持锁等结果的调用线程与工作线程会互相等死。互斥由 initInFlight（同一时刻只允许一个
-     * init 进 native）与 initTimedOut（超时后不再 init）保证。
+     * init 进 native）与 lastInitTimeoutAt（超时后冷却一段时间再试）保证。
      */
     private static boolean initSlow(Context ctx, String wantDid, String wantIid) {
         boundDid = wantDid;
@@ -1283,7 +1349,7 @@ public final class MetasecSigner {
      * 失败返回 null（上层回退自研）。
      */
     public static synchronized Map<String, String> sign(String url, Map<String, String> headers, byte[] body) {
-        if (signDisabled() || sessionVeto) return null;
+        if (signDisabled() || sessionVetoed()) return null;
         // 最后一道闸：主进程直连 native 是本机唯一的「点播放就闪退」来源。
         // 任何绕过 MetasecIso 的调用都在这里被打回，只留 logcat/AppLog 证据。
         if (SIGN_IN_SUBPROCESS_ONLY && !inSignerProcess()) {
@@ -1935,7 +2001,8 @@ public final class MetasecSigner {
 
     /** 只让启动/初始化/身份变更加进 AppLog，签名探测明细仅留 logcat。 */
     private static boolean critical(String s) {
-        return s.startsWith("INIT DONE") || s.startsWith("init FAIL")
+        return s.startsWith("SIGNER-SVC") || s.startsWith("SIGNER-RESET")
+                || s.startsWith("INIT DONE") || s.startsWith("init FAIL")
                 || s.startsWith("HgSignSentinel")
                 || s.startsWith("SIGN-DISABLED")
                 || s.startsWith("MSManagerUtils.init=") || s.startsWith("IDENTITY ")
@@ -1952,6 +2019,7 @@ public final class MetasecSigner {
                 // 主进程只拿得到一份 applog.txt，这两行是「试没试、崩没崩」的唯一回溯。
                 || s.startsWith("HgBranchB")
                 || s.startsWith("HgSignDeath") || s.startsWith("HgSignVeto")
+                || s.startsWith("HgSignSentinel") || s.startsWith("HgSignCrash")
                 // 身份拼装日志（com.houg.tv.sign.RealDeviceFields，前缀 HgIdent）：
                 // 取流身份是线上排查第一现场，从 metasec 侧经过同一个前缀时也要进 AppLog。
                 || s.startsWith("HgIdent")

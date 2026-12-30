@@ -88,6 +88,7 @@ public class SignerService extends Service {
         };
         messenger = new Messenger(worker);
         Log.i(TAG, "SIGNER-SVC 就绪（独立进程 :signer）");
+        appLog("SIGNER-SVC 就绪 pid=" + android.os.Process.myPid());
     }
 
     @Override
@@ -116,6 +117,7 @@ public class SignerService extends Service {
     private void doReset() {
         Log.i(TAG, "SIGNER-SVC reset：settings 容器已改，退出以重读 prefs 快照 pid="
                 + android.os.Process.myPid());
+        appLog("SIGNER-RESET 退出重读 prefs 快照 pid=" + android.os.Process.myPid());
         try {
             android.os.Process.killProcess(android.os.Process.myPid());
         } catch (Throwable t) {
@@ -178,7 +180,37 @@ public class SignerService extends Service {
                 + " pairs=" + (out.getBundle(K_PAIRS) == null ? 0 : out.getBundle(K_PAIRS).size())
                 + " cost=" + (System.currentTimeMillis() - t0) + "ms"
                 + (out.getBoolean(K_OK) ? "" : " err=" + out.getString(K_ERR)));
+        long now = System.currentTimeMillis();
+        if (!out.getBoolean(K_OK)) {
+            String err = out.getString(K_ERR, "?");
+            synchronized (SignerService.class) {
+                if (!err.equals(lastFailErr) || now - lastFailLogAt >= 10_000L) {
+                    lastFailErr = err;
+                    lastFailLogAt = now;
+                    appLog("SIGNER-SVC sign ok=false err=" + err
+                            + " cost=" + (System.currentTimeMillis() - t0) + "ms"
+                            + " urlNull=" + (msg.getData() == null
+                                    || msg.getData().getString(K_URL) == null));
+                }
+            }
+        } else if (now - lastOkLogAt >= 60_000L) {
+            lastOkLogAt = now;
+            appLog("SIGNER-SVC sign ok=true pairs=" + out.getBundle(K_PAIRS).size()
+                    + " cost=" + (System.currentTimeMillis() - t0) + "ms"
+                    + " aplist=" + out.getBoolean(K_APLIST));
+        }
         reply(msg, MSG_SIGN, out);
+    }
+
+    private static volatile long lastOkLogAt = 0L;
+    private static volatile long lastFailLogAt = 0L;
+    private static volatile String lastFailErr = "";
+
+    private static void appLog(String s) {
+        try {
+            com.houg.tv.util.AppLog.INSTANCE.signer(s);
+        } catch (Throwable ignore) {
+        }
     }
 
     /**
