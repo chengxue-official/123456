@@ -3399,6 +3399,12 @@ public final class NetClient {
                 && !com.houg.tv.sign.metasec.MetasecSigner.signDisabled()
                 && !apListBuiltinFirst) {
             try {
+                // ★ 治容器（docs/qa/32bit/pairs5-rootcause.md §4.2）：bind :signer 之前先把
+                // settings 容器「补齐 + 校正」。native 只读本进程启动那一刻的 SharedPreferences
+                // 快照，顺序错了后面所有签名头都白签；安装器若发生 repair，MetasecIso 会先把
+                // 已在跑的旧 :signer 请退出再 bind，保证新进程读到的是校正后的容器。
+                com.houg.tv.sign.metasec.MetasecSettingsInstaller.install(
+                        com.houg.tv.App.INSTANCE.getInstance());
                 // init 与 sign 全部关到 :signer 独立进程里跑（见 MetasecIso）：线上 32 位机型
                 // 在这段 native 里 SIGSEGV，主进程的 try/catch 与 UncaughtExceptionHandler
                 // 都拦不住，只能让崩溃发生在另一个进程里，主界面与播放器不受影响。
@@ -3430,6 +3436,34 @@ public final class NetClient {
                 + " abi32=" + com.houg.tv.sign.metasec.MetasecSigner.is32bitAbi()
                 + " gate=" + (com.houg.tv.sign.metasec.MetasecSigner.PAIRS_GATE_ABI_AWARE
                         ? "abi-aware" : "6hdr-strict"));
+        // ★ 缺头定名 + 一次性重签（docs/qa/32bit/pairs5-rootcause.md §4.3）：
+        // 线上日志里没有一行打印过「到底缺了哪个头」，只能靠 headers=20/pairs=5 的计数猜。
+        // 这里把缺失头名变成事实（只列头名，不含任何签名值），并在同一次播放里补签一次：
+        // 故意只补一次——补不到就交给下面既有的 pairs6 闸门/空体重取/回退链，
+        // 绝不在这里循环重签（根因报告 §4.1：等 AP 列表 17.5s 仍 ready=false 那套已知无效）。
+        boolean missingResignDone = false;
+        if (msHeaders != null && !msHeaders.isEmpty()) {
+            String msMissing = missingSecHeaders(msHeaders);
+            if (!msMissing.isEmpty()) {
+                AppLog.INSTANCE.d(TAG, "HgSigner missing=" + msMissing
+                        + " pairs=" + msHeaders.size() + " stage=v5-sign");
+            }
+            if (!msMissing.isEmpty() && msHeaders.size() < PAIRS6_MIN_PAIRS) {
+                missingResignDone = true;
+                Map<String, String> oneShot = metasecResign6(msUrl, msBase, gzipPayload, deadline,
+                        "v5-missing-once", 1);
+                if (isMetasecSigned(oneShot)) {
+                    msHeaders = oneShot;
+                    msSigned = true;
+                    String stillMissing = missingSecHeaders(oneShot);
+                    AppLog.INSTANCE.d(TAG, "HgSigner resign once missing=" + stillMissing
+                            + " pairs=" + oneShot.size()
+                            + (stillMissing.isEmpty() ? "" : " 仍缺头，交既有闸门/回退链"));
+                } else {
+                    AppLog.INSTANCE.d(TAG, "HgSigner resign once 未拿到 metasec 三件套，交回退链");
+                }
+            }
+        }
         // 归因用的档案标签（HgReq profile 列，与 HgEnv 对齐）
         String hgProfile = hgProfileLabel(flavor);
         // ★ 发送前的签名头对数闸门（PAIRS6_GUARD_ENABLED）：pairs=5（20 头）的请求在 17 份
@@ -3437,7 +3471,7 @@ public final class NetClient {
         // 「等 AP 列表 → 重签 → 回退自研」的预算一起烧掉（用户侧就是转圈 20s+ 然后失败）。
         // 这里先按 400ms 间隔重取最多 3 次（总窗口 ≤3s），仍不足才降级发送。
         // 2026-12-29 46 份云日志复核：pairs=5 的 800 次里 798 次空体，门槛不按 ABI 放宽。
-        if (PAIRS6_GUARD_ENABLED && msSigned) {
+        if (PAIRS6_GUARD_ENABLED && msSigned && !missingResignDone) {
             String deficient = pairs6Deficiency(msHeaders);
             if (!deficient.isEmpty()) {
                 AppLog.INSTANCE.d(TAG, "HgPairs insufficient pairs=" + msHeaders.size()
