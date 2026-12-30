@@ -106,6 +106,10 @@
     <!-- 详情页：相关推荐 -->
     <string name="related_section_title">相关推荐</string>
 
+    <!-- 详情页：主播放入口（封面点击与「立即播放」按钮共用；不复用 home_play，避免牵连首页 Hero） -->
+    <string name="detail_play">立即播放</string>
+    <string name="detail_play_wait">选集还在加载，请稍候</string>
+
     <!-- 清空 -->
     <string name="clear">清空</string>
     <string name="clear_history_confirm">确定清空全部观看历史吗？</string>

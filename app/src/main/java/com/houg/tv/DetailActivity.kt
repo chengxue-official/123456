@@ -70,6 +70,16 @@ class DetailActivity : AppCompatActivity() {
                 .error(android.R.color.darker_gray)
                 .into(cover)
         }
+        // 播放入口：本页原先只有「第 N 集」文本，点封面/按旧坐标点全部落空（该区域无监听，
+        // 不导航、不报错、不打日志），见 docs/qa/32bit/playnav-repro.md。
+        // 现在封面整块可点 + 标题区右下明确的「立即播放」按钮，两者同一行为：
+        // 有观看进度 → 续播上次那集；无进度 → 第 1 集。
+        cover.setOnClickListener { playPrimary() }
+        findViewById<View>(R.id.detail_play)?.let { btn ->
+            btn.setOnClickListener { playPrimary() }
+            // 首帧就有焦点锚点：选集数据回来之前，遥控按 OK 也能看到落点
+            btn.post { btn.requestFocus() }
+        }
 
         updateFavoriteButton()
         findViewById<View>(R.id.btn_favorite).setOnClickListener { toggleFavorite() }
@@ -150,12 +160,17 @@ class DetailActivity : AppCompatActivity() {
                 recycler.adapter = episodeAdapter
                 // 焦点：优先落在「继续观看」，否则落在上次看的集，最后才落第 1 集
                 recycler.post {
-                    if (lastEp > 0 && resumeBtn.visibility == View.VISIBLE) {
-                        resumeBtn.requestFocus()
-                    } else {
-                        val idx = episodes.indexOfFirst { it.index == lastEp }.coerceAtLeast(0)
-                        val holder = recycler.findViewHolderForAdapterPosition(idx)
-                        if (holder != null) holder.itemView.requestFocus() else recycler.requestFocus()
+                    val playBtn = findViewById<View>(R.id.detail_play)
+                    when {
+                        // 有续播：焦点落到「继续观看 第 N 集」（与主播放入口同一行为）
+                        lastEp > 0 && resumeBtn.visibility == View.VISIBLE -> resumeBtn.requestFocus()
+                        // 否则默认焦点落在「立即播放」：遥控按 OK 即播，位置首帧即终值
+                        playBtn != null && playBtn.visibility == View.VISIBLE -> playBtn.requestFocus()
+                        else -> {
+                            val idx = episodes.indexOfFirst { it.index == lastEp }.coerceAtLeast(0)
+                            val holder = recycler.findViewHolderForAdapterPosition(idx)
+                            if (holder != null) holder.itemView.requestFocus() else recycler.requestFocus()
+                        }
                     }
                 }
                 updateFavoriteButton()
@@ -169,6 +184,8 @@ class DetailActivity : AppCompatActivity() {
                         getString(R.string.empty)
                     }
                     statusText.visibility = View.VISIBLE
+                    // 无集可播：隐藏主播放入口，避免点了只弹「还在加载」
+                    findViewById<View>(R.id.detail_play)?.visibility = View.GONE
                 }
             } catch (e: Exception) {
                 // 「已下架」类业务异常直接显示；网络类异常显示通用重试文案
@@ -176,6 +193,7 @@ class DetailActivity : AppCompatActivity() {
                 statusText.text = if (msg.contains("下架")) msg
                     else getString(R.string.load_failed)
                 statusText.visibility = View.VISIBLE
+                findViewById<View>(R.id.detail_play)?.visibility = View.GONE
             } finally {
                 progress.visibility = View.GONE
             }
@@ -270,6 +288,21 @@ class DetailActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * 详情页主播放入口：封面整块点击与「立即播放」按钮共用。
+     * 有观看进度（WatchHistory.lastEpisode）→ 起上次那集，播放器自动 seek；否则第 1 集。
+     * 选集数据还没回来时给明确提示，不再静默——静默正是「点了没反应、不能播放」的观感来源。
+     */
+    private fun playPrimary() {
+        val sorted = episodes.sortedBy { it.index }
+        if (sorted.isEmpty()) {
+            Toast.makeText(this, R.string.detail_play_wait, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val resume = if (lastEp > 0) sorted.firstOrNull { it.index == lastEp } else null
+        playEpisode(resume ?: sorted.first())
     }
 
     /** 「继续观看」：直接进入上次那集，播放器会自动 seek 到上次位置。 */
