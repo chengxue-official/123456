@@ -3162,10 +3162,15 @@ public final class NetClient {
         // 25 秒——那正好等于整个 APP_CHANNEL_BUDGET_MS，会把预算全烧在等待上。
         // ★ 2026-12-29 AP 列表闸门：这个标志以前只在 crashTrace 里打印、不参与决策，于是
         // 「签名器未就绪」被当成「可以首发 metasec」——见 HG_APLIST_BUILTIN_FIRST 的注释。
+        // ★ 2026-12-30 跨进程观测（fix/aplist-ready）：init/sign 只跑在 :signer，主进程的
+        // apListReady 字段结构性恒 false。isApListReady() 现在会回落读子进程写的
+        // files/.msdata/ap_ready（10 分钟保鲜），apListReadySrc() 只标注来源 proc/file/none。
+        // 纯读盘、不 bind、不等待，取流预算一毫秒都不占。
         boolean hgApListReady = com.houg.tv.sign.metasec.MetasecSigner.isApListReady();
+        String hgApListSrc = com.houg.tv.sign.metasec.MetasecSigner.apListReadySrc();
         crashTrace("metasec sign 前 supported=" + com.houg.tv.sign.metasec.MetasecSigner.supported()
                 + " ready=" + com.houg.tv.sign.metasec.MetasecSigner.ready()
-                + " apListReady=" + hgApListReady);
+                + " apListReady=" + hgApListReady + " src=" + hgApListSrc);
         // 「是否首选 metasec」与「是否等 AP」解耦：未就绪就直接用 builtin 发这一枪，
         // 取流预算里一毫秒都不等；等待逻辑（waitApListAndResign*）原样保留，只服务
         // 「确实发过 metasec」的空体路径。开关关掉即逐字节回到旧顺序。
@@ -3263,19 +3268,20 @@ public final class NetClient {
         // 归因口径：signer/pairs 取实际发出的那套头（只数个数，不输出内容）
         String hgSigner = hgSignerLabel(headers, msSigned);
         int hgPairs = msSigned ? msHeaders.size() : hgSigPairs(headers);
-        // 本条的路线归因（可 grep 的 HgApList 前缀）：AP 列表未就绪 → 这次首发直接 builtin。
-        // 带上 vc/abi/pairs/route，便于从云日志与同一时间的 metasec len=0 逐条对照。
-        if (apListBuiltinFirst) {
-            String hgApListLine = "HgApList ready=" + hgApListReady + " -> builtin vc="
-                    + com.houg.tv.BuildConfig.VERSION_CODE
-                    + " abi=" + com.houg.tv.BuildConfig.ABI_TARGET
-                    + " pairs=" + hgPairs
-                    + " route=" + route
-                    + " signer=" + hgSigner
-                    + " isoApListReady=" + com.houg.tv.sign.metasec.MetasecIso.apListReady();
-            AppLog.INSTANCE.d(TAG, hgApListLine);
-            crashTrace(hgApListLine);
-        }
+        // 本条的路线归因（可 grep 的 HgApList 前缀）：ready/src 说明这次凭什么决定
+        // 「首选 metasec」还是「首发直接 builtin」，后几项是同一时刻的路线/头数/子进程状态。
+        // 一律落一行（不再只在 builtin-first 时打）：开关语义是否正确，全靠这行对时序。
+        String hgApListLine = "HgApList ready=" + hgApListReady
+                + " src=" + hgApListSrc
+                + (apListBuiltinFirst ? " -> builtin" : " -> metasec")
+                + " vc=" + com.houg.tv.BuildConfig.VERSION_CODE
+                + " abi=" + com.houg.tv.BuildConfig.ABI_TARGET
+                + " pairs=" + hgPairs
+                + " route=" + route
+                + " signer=" + hgSigner
+                + " isoApListReady=" + com.houg.tv.sign.metasec.MetasecIso.apListReady();
+        AppLog.INSTANCE.d(TAG, hgApListLine);
+        crashTrace(hgApListLine);
         // 首发的两种失败形态分开记：空体（first == null）与业务码（V5BizException）。
         if (budgetExhausted(deadline, SINGLE_SEND_MIN_MS, "v5Send(首发)")) return null;
         JSONObject first = null;
