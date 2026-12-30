@@ -92,6 +92,12 @@
                     android:scaleType="centerCrop"
                     android:background="@color/surface_light" />
 
+                <!-- 焦点态用专用 btn_pri_play_bg（focused=#FF6B57 + 2dp 亮边）：
+                     btn_pri_bg 的 focused #E8473A 与常态 #D93A2B 同色系，遥控器上看不出焦点。
+                     不再写 android:nextFocusDown="@+id/episode_recycler"：
+                     FocusFinder 命中显式 id 就直接返回、不做几何回退，选集未回来/为空时
+                     RV 无子项 ⇒ 按键被吃掉（死键）。改由 DetailActivity 在列表确实有子项时
+                     动态 setNextFocusDownId()，否则保持 NO_ID 交回几何搜索。 -->
                 <TextView
                     android:id="@+id/detail_play"
                     android:layout_width="wrap_content"
@@ -101,14 +107,13 @@
                     android:gravity="center"
                     android:paddingStart="18dp"
                     android:paddingEnd="18dp"
-                    android:background="@drawable/btn_pri_bg"
+                    android:background="@drawable/btn_pri_play_bg"
                     android:text="@string/detail_play"
                     android:textColor="@color/white"
                     android:textSize="14sp"
                     android:textStyle="bold"
                     android:focusable="true"
-                    android:clickable="true"
-                    android:nextFocusDown="@+id/episode_recycler" />
+                    android:clickable="true" />
             </FrameLayout>
 
             <TextView
@@ -183,14 +188,41 @@
                     android:layout_gravity="center"
                     android:visibility="gone" />
 
-                <TextView
-                    android:id="@+id/status_text"
+                <!-- 空/失败态整块：文案 + 可聚焦的「重试」。
+                     旧实现只有 status_text，兜底用 recycler.requestFocus() —— RV 自身不可聚焦，
+                     恒返回 false，等于假兜底；页面只剩「返回」，遥控器「能按但没事可做」。 -->
+                <LinearLayout
+                    android:id="@+id/episode_status"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_gravity="center"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="15sp"
-                    android:visibility="gone" />
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/status_text"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/btn_retry"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="16dp"
+                        android:paddingStart="28dp"
+                        android:paddingEnd="28dp"
+                        android:gravity="center"
+                        android:background="@drawable/button_bg"
+                        android:text="@string/error_retry"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:focusable="true"
+                        android:clickable="true"
+                        android:visibility="gone" />
+                </LinearLayout>
             </FrameLayout>
 
             <!-- 同系列其他季（有兄弟季时显示，点击跳到对应季详情页） -->
